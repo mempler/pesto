@@ -8,12 +8,12 @@ use id_arena::Id;
 use pesto_common::File;
 use pesto_common::InFile;
 use pesto_syntax::TextRange;
+use pesto_syntax::ast;
 use pesto_syntax::ast::AssignOp;
 use pesto_syntax::ast::AstPtr;
 use pesto_syntax::ast::BinaryOp;
 use pesto_syntax::ast::SyntaxNodePtr;
 use pesto_syntax::ast::UnaryOp;
-use pesto_syntax::ast::{self};
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 

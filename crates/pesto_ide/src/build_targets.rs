@@ -6,9 +6,9 @@ use pesto_common::parse;
 use pesto_syntax::T;
 use pesto_syntax::TextRange;
 use pesto_syntax::TextSize;
+use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstToken;
-use pesto_syntax::ast::{self};
 
 use crate::Database;
 use crate::FilePosition;
@@ -20,7 +20,6 @@ pub(crate) struct BuildTargetInfo {
     pub(crate) package: String,
     pub(crate) name: String,
     pub(crate) rule_kind: String,
-    #[allow(dead_code)]
     pub(crate) call_range: TextRange,
     pub(crate) name_range: TextRange,
     pub(crate) name_literal_range: TextRange,
@@ -93,11 +92,10 @@ fn leading_comment_doc(source: &str, stmt_start: TextSize) -> Option<String> {
             }
             break;
         }
-        if let Some(comment) = trimmed.strip_prefix('#') {
-            lines.push(comment.trim_start());
-        } else {
+        let Some(comment) = trimmed.strip_prefix('#') else {
             break;
-        }
+        };
+        lines.push(comment.trim_start());
     }
     if lines.is_empty() {
         None

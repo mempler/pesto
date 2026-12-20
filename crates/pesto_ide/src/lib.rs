@@ -104,7 +104,7 @@ pub(crate) struct Database {
     loader: Arc<dyn FileLoader>,
     gcx: Arc<GlobalContext>,
     prelude_file: Option<FileId>,
-    #[allow(clippy::rc_buffer)]
+    #[expect(clippy::rc_buffer)]
     all_workspace_targets: Arc<Vec<String>>,
     module_registry: Arc<dyn ModuleRegistry>,
 }
@@ -190,14 +190,14 @@ impl Db for Database {
 
         if let ResolvedPath::BuildTarget {
             build_file,
-            ref mut contents,
+            contents,
             ..
-        } = resolved_path
-            && let Entry::Vacant(entry) = self.files.entry(build_file)
+        } = &mut resolved_path
+            && let Entry::Vacant(entry) = self.files.entry(*build_file)
         {
             entry.insert(File::new(
                 self,
-                build_file,
+                *build_file,
                 FileInfo {
                     api_context: APIContext::Build,
                     is_external: false,

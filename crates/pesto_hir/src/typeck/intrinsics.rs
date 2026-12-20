@@ -7,13 +7,13 @@ use crate::Db;
 use crate::Name;
 use crate::def::Argument;
 use crate::def::InternedString;
+use crate::typeck;
 use crate::typeck::Binders;
 use crate::typeck::DictLiteral;
 use crate::typeck::Substitution;
 use crate::typeck::Tuple as TupleVariants;
 use crate::typeck::Ty;
 use crate::typeck::TyKind;
-use crate::typeck::{self};
 
 #[salsa::tracked]
 pub(crate) struct Intrinsics {

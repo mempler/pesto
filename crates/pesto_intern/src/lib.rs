@@ -3,9 +3,9 @@
 //!
 //! Eventually this should probably be replaced with salsa-based interning.
 
+use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
-use std::fmt::{self};
 use std::hash::BuildHasherDefault;
 use std::hash::Hash;
 use std::hash::Hasher;

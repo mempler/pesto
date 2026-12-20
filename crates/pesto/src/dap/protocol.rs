@@ -1,6 +1,6 @@
+use std::io;
 use std::io::BufRead;
 use std::io::Write;
-use std::io::{self};
 
 use serde::Deserialize;
 use serde_json::Value;

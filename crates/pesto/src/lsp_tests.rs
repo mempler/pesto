@@ -107,7 +107,7 @@ struct TempWorkspace {
 impl TempWorkspace {
     fn new(name: &str) -> Self {
         let base = std::env::var_os("TEST_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
-        let root = base.join(format!("pesto_lsp_test_{}_{}", name, std::process::id()));
+        let root = base.join(format!("pesto_lsp_test_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         Self { root }
@@ -166,7 +166,7 @@ impl TestClient {
             match self.conn.receiver.recv().unwrap() {
                 Message::Response(resp) if resp.id == id => match resp.response_result {
                     Ok(result) => return serde_json::from_value(result).unwrap(),
-                    Err(err) => panic!("LSP request {} failed: {:?}", R::METHOD, err),
+                    Err(err) => panic!("LSP request {} failed: {err:?}", R::METHOD),
                 },
                 Message::Notification(_) | Message::Request(_) | Message::Response(_) => {}
             }

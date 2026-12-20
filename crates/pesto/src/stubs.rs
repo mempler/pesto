@@ -8,8 +8,8 @@ use pesto_bazel::builtin::ApiContext;
 use pesto_bazel::builtin::Callable;
 use pesto_bazel::builtin::Param;
 use pesto_bazel::builtin::Value;
+use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
-use pesto_syntax::ast::{self};
 
 pub(crate) fn load_stub_builtins(paths: &[PathBuf]) -> Builtins {
     let mut builtins = Builtins::default();

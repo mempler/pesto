@@ -100,7 +100,7 @@ fn collect_test_cases(dir: &'static str) -> Result<Vec<TestCase>, Box<dyn error:
         let Some(test_name) = stripped.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if let Some(ref filter) = filter
+        if let Some(filter) = &filter
             && !test_name.contains(filter)
         {
             continue;

@@ -23,7 +23,7 @@ pub fn decode_rules(build_language_output: &[u8]) -> anyhow::Result<Builtins> {
                  }| {
                     Value {
                         name,
-                        doc: documentation.unwrap_or_else(String::new),
+                        doc: documentation.unwrap_or_default(),
                         callable: Some(Callable {
                             param: attribute
                                 .into_iter()

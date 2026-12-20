@@ -2,8 +2,8 @@ use pesto_common::Db as _;
 use pesto_common::parse;
 use pesto_hir::Semantics;
 use pesto_syntax::T;
+use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
-use pesto_syntax::ast::{self};
 
 use crate::Database;
 use crate::FilePosition;

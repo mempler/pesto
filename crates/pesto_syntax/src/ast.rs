@@ -8,8 +8,8 @@ pub use rowan::ast::AstNode;
 pub use rowan::ast::AstPtr;
 
 use crate::StarlarkLanguage;
+use crate::SyntaxKind;
 use crate::SyntaxKind::*;
-use crate::SyntaxKind::{self};
 use crate::SyntaxNode;
 use crate::SyntaxNodeChildren;
 use crate::SyntaxToken;

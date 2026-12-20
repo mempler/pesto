@@ -8,11 +8,11 @@ use pesto_common::line_index;
 use pesto_syntax::SyntaxNode;
 use pesto_syntax::SyntaxToken;
 use pesto_syntax::TextRange;
+use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstPtr;
 use pesto_syntax::ast::AstToken;
 use pesto_syntax::ast::SyntaxNodePtr;
-use pesto_syntax::ast::{self};
 
 use crate::Db;
 use crate::TypeRef;
@@ -959,7 +959,7 @@ fn parse_stardoc_args(doc: &str) -> rustc_hash::FxHashMap<String, (Option<TypeRe
         let indent = raw_line.chars().take_while(|c| c.is_whitespace()).count();
 
         if trimmed.is_empty() {
-            if let Some(ref name) = current_param
+            if let Some(name) = &current_param
                 && let Some((_, entry)) = map.get_mut(name)
                 && !entry.is_empty()
                 && !entry.ends_with('\n')
@@ -997,7 +997,7 @@ fn parse_stardoc_args(doc: &str) -> rustc_hash::FxHashMap<String, (Option<TypeRe
             continue;
         }
 
-        if in_args_section && let Some(ref name) = current_param {
+        if in_args_section && let Some(name) = &current_param {
             if indent > current_indent {
                 if let Some((_, entry)) = map.get_mut(name) {
                     if !entry.is_empty() && !entry.ends_with('\n') && !entry.ends_with(' ') {

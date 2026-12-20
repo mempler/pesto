@@ -1,15 +1,13 @@
 [package]
 name = "pesto_syntax"
 version = "0.1.0"
-edition = "2024"
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+edition.workspace = true
 
 [dependencies]
-pesto_lexer = { path = "../pesto_lexer" }
+pesto_lexer.workspace = true
 pesto_parser = { path = "../pesto_parser" }
 rowan = "0.17.0"
-line-index = "0.1.2"
+line-index.workspace = true
 
 [lints]
 workspace = true

@@ -764,16 +764,16 @@ pub struct Callable(CallableInner);
 
 impl Callable {
     pub fn name(&self, db: &dyn Db) -> Name {
-        match self.0 {
-            CallableInner::HirDef(ref def) => def.func().name(db),
+        match &self.0 {
+            CallableInner::HirDef(def) => def.func().name(db),
             CallableInner::IntrinsicFunction(func, _) => func.name(db),
             CallableInner::BuiltinFunction(func) => func.name(db),
             CallableInner::Rule(_) => Name::new_inline("rule"),
-            CallableInner::Provider(ref provider) => provider
+            CallableInner::Provider(provider) => provider
                 .name(db)
                 .cloned()
                 .unwrap_or_else(|| Name::new_inline("provider")),
-            CallableInner::ProviderRawConstructor(ref name, _) => name.clone(),
+            CallableInner::ProviderRawConstructor(name, _) => name.clone(),
             CallableInner::Tag(_) => Name::new_inline("tag"),
             CallableInner::Macro(_) => Name::new_inline("macro"),
             CallableInner::Subrule(_) => Name::new_inline("subrule"),
@@ -785,24 +785,24 @@ impl Callable {
     }
 
     pub fn ty(&self, db: &dyn Db) -> Type {
-        match self.0 {
-            CallableInner::HirDef(ref def) => TyKind::Function(def.clone()).intern(),
-            CallableInner::IntrinsicFunction(func, ref subst) => TyKind::IntrinsicFunction(
-                func,
+        match &self.0 {
+            CallableInner::HirDef(def) => TyKind::Function(def.clone()).intern(),
+            CallableInner::IntrinsicFunction(func, subst) => TyKind::IntrinsicFunction(
+                *func,
                 subst
                     .clone()
                     .unwrap_or_else(|| Substitution::new_identity(func.num_vars(db))),
             )
             .intern(),
-            CallableInner::BuiltinFunction(func) => TyKind::BuiltinFunction(func).intern(),
-            CallableInner::Rule(ref rule) => TyKind::Rule(rule.clone()).intern(),
-            CallableInner::Provider(ref provider) => TyKind::Provider(provider.clone()).intern(),
-            CallableInner::ProviderRawConstructor(ref name, ref provider) => {
+            CallableInner::BuiltinFunction(func) => TyKind::BuiltinFunction(*func).intern(),
+            CallableInner::Rule(rule) => TyKind::Rule(rule.clone()).intern(),
+            CallableInner::Provider(provider) => TyKind::Provider(provider.clone()).intern(),
+            CallableInner::ProviderRawConstructor(name, provider) => {
                 TyKind::ProviderRawConstructor(name.clone(), provider.clone()).intern()
             }
-            CallableInner::Tag(ref tag_class) => TyKind::Tag(Arc::clone(tag_class)).intern(),
-            CallableInner::Macro(ref makro) => TyKind::Macro(makro.clone()).intern(),
-            CallableInner::Subrule(ref subrule) => TyKind::Subrule(Arc::clone(subrule)).intern(),
+            CallableInner::Tag(tag_class) => TyKind::Tag(Arc::clone(tag_class)).intern(),
+            CallableInner::Macro(makro) => TyKind::Macro(makro.clone()).intern(),
+            CallableInner::Subrule(subrule) => TyKind::Subrule(Arc::clone(subrule)).intern(),
         }
         .into()
     }
@@ -816,31 +816,29 @@ impl Callable {
     }
 
     pub fn doc(&self, db: &dyn Db) -> Option<String> {
-        match self.0 {
-            CallableInner::HirDef(ref def) => def.func().doc(db).map(|doc| doc.to_string()),
+        match &self.0 {
+            CallableInner::HirDef(def) => def.func().doc(db).map(|doc| doc.to_string()),
             CallableInner::BuiltinFunction(func) => Some(func.doc(db).clone()),
             CallableInner::IntrinsicFunction(func, _) => Some(func.doc(db).clone()),
-            CallableInner::Rule(ref rule) => rule.doc.as_ref().map(Box::to_string),
-            CallableInner::Provider(ref provider)
-            | CallableInner::ProviderRawConstructor(_, ref provider) => match provider {
+            CallableInner::Rule(rule) => rule.doc.as_ref().map(Box::to_string),
+            CallableInner::Provider(provider)
+            | CallableInner::ProviderRawConstructor(_, provider) => match provider {
                 Provider::Builtin(provider) => Some(provider.doc(db).clone()),
                 Provider::Custom(provider) => provider.doc.map(|doc| doc.value(db).to_string()),
             },
-            CallableInner::Tag(ref tag_class) => {
+            CallableInner::Tag(tag_class) => {
                 tag_class.doc.as_ref().map(|doc| doc.value(db).to_string())
             }
-            CallableInner::Macro(ref makro) => {
-                makro.doc.as_ref().map(|doc| doc.value(db).to_string())
-            }
-            CallableInner::Subrule(ref subrule) => {
+            CallableInner::Macro(makro) => makro.doc.as_ref().map(|doc| doc.value(db).to_string()),
+            CallableInner::Subrule(subrule) => {
                 subrule.doc.as_ref().map(|doc| doc.value(db).to_string())
             }
         }
     }
 
     pub fn file(&self) -> Option<File> {
-        match self.0 {
-            CallableInner::HirDef(ref def) => def.stmt().map(|stmt| stmt.file),
+        match &self.0 {
+            CallableInner::HirDef(def) => def.stmt().map(|stmt| stmt.file),
             _ => None,
         }
     }
@@ -862,10 +860,10 @@ impl Callable {
     }
 
     pub fn rule_attrs_source(&self, db: &dyn Db) -> Option<InFile<ast::DictExpr>> {
-        let attrs_expr = match self.0 {
-            CallableInner::Rule(ref rule) => rule.attrs.as_ref()?.expr?,
-            CallableInner::Macro(ref makro) => makro.attrs.as_ref()?.expr?,
-            CallableInner::Tag(ref tag) => tag.attrs_expr?,
+        let attrs_expr = match &self.0 {
+            CallableInner::Rule(rule) => rule.attrs.as_ref()?.expr?,
+            CallableInner::Macro(makro) => makro.attrs.as_ref()?.expr?,
+            CallableInner::Tag(tag) => tag.attrs_expr?,
             _ => return None,
         };
 

@@ -1,6 +1,6 @@
+use std::fmt;
 use std::fmt::Display;
 use std::fmt::Write;
-use std::fmt::{self};
 
 use crate::Db;
 use crate::Name;
@@ -313,7 +313,7 @@ impl DisplayWithDb for TyKind {
                     Protocol::Sequence(ty) => ("Sequence", ty),
                     Protocol::Callable => return f.write_str("callable"),
                 };
-                return write!(f, "{}[{}]", name, ty.display(db).alt());
+                return write!(f, "{name}[{}]", ty.display(db).alt());
             }
             Self::Union(tys) => {
                 return delimited(db, f, tys, " | ");

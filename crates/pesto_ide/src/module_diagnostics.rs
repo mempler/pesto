@@ -49,7 +49,7 @@ pub(crate) fn module_diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnost
         };
         if let Some(reason) = meta.yank_reason(version) {
             let message = if reason.is_empty() {
-                format!("{}@{} is yanked in the registry", dep.name, version)
+                format!("{}@{version} is yanked in the registry", dep.name)
             } else {
                 format!(
                     "{}@{} is yanked in the registry: {}",
@@ -102,7 +102,7 @@ pub(crate) fn module_diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnost
         };
         if let Some(reason) = meta.yank_reason(version) {
             let message = if reason.is_empty() {
-                format!("{}@{} is yanked in the registry", ov.module_name, version)
+                format!("{}@{version} is yanked in the registry", ov.module_name)
             } else {
                 format!(
                     "{}@{} is yanked in the registry: {}",

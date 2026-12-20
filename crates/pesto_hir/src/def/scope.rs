@@ -121,7 +121,7 @@ impl FunctionDef {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(clippy::struct_field_names)]
+#[expect(clippy::struct_field_names)]
 pub(crate) struct Scope {
     pub(crate) defs: FxHashMap<Name, Vec<ScopeDef>>,
     pub(crate) execution_scope: ExecutionScopeId,
@@ -148,7 +148,7 @@ impl From<StmtId> for ScopeHirId {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(clippy::struct_field_names)]
+#[expect(clippy::struct_field_names)]
 pub(crate) struct Scopes {
     pub(crate) scopes: Arena<Scope>,
     pub(crate) scopes_by_hir_id: FxHashMap<ScopeHirId, ScopeId>,
@@ -226,7 +226,7 @@ impl Scopes {
             .copied()
     }
 
-    pub(crate) fn scope_chain(&self, scope: Option<ScopeId>) -> impl Iterator<Item = ScopeId> + '_ {
+    pub(crate) fn scope_chain(&self, scope: Option<ScopeId>) -> impl Iterator<Item = ScopeId> {
         std::iter::successors(scope, |scope| self.scopes[*scope].parent)
     }
 }

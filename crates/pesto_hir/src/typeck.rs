@@ -1,8 +1,8 @@
 use std::cell::Cell;
 use std::fmt::Write;
 use std::iter;
+use std::panic;
 use std::panic::UnwindSafe;
-use std::panic::{self};
 use std::sync::Arc;
 
 use crossbeam::atomic::AtomicCell;
@@ -808,7 +808,6 @@ impl Ty {
             .unwrap_or_else(|| TyKind::BuiltinType(fallback_label_type(db), None).intern())
     }
 
-    #[allow(unused)]
     fn is_any(&self) -> bool {
         self.kind() == &TyKind::Any
     }
@@ -979,13 +978,13 @@ impl From<TagParam> for ParamInner {
 
 impl Param {
     pub fn name(&self, db: &dyn Db) -> Option<Name> {
-        match self.0 {
+        match &self.0 {
             ParamInner::Param { func, index } => {
                 let module = module(db, func.file(db));
-                Some(module[func.params(db)[index]].name().clone())
+                Some(module[func.params(db)[*index]].name().clone())
             }
             ParamInner::IntrinsicParam { parent, index } => {
-                let param = &parent.params(db)[index];
+                let param = &parent.params(db)[*index];
 
                 param.name().cloned().or_else(|| {
                     Some(match param {
@@ -998,33 +997,30 @@ impl Param {
                     })
                 })
             }
-            ParamInner::BuiltinParam { parent, index } => match &parent.params(db)[index] {
+            ParamInner::BuiltinParam { parent, index } => match &parent.params(db)[*index] {
                 BuiltinFunctionParam::Simple { name, .. }
                 | BuiltinFunctionParam::ArgsList { name, .. }
                 | BuiltinFunctionParam::KwargsDict { name, .. } => Some(name.clone()),
             },
-            ParamInner::RuleParam(RuleParam::Keyword { ref name, .. }) => Some(name.clone()),
-            ParamInner::RuleParam(RuleParam::BuiltinKeyword(ref kind, index)) => Some(
+            ParamInner::RuleParam(RuleParam::Keyword { name, .. }) => Some(name.clone()),
+            ParamInner::RuleParam(RuleParam::BuiltinKeyword(kind, index)) => Some(
                 common_attributes_query(db)
-                    .get(db, kind.clone(), index)
+                    .get(db, kind.clone(), *index)
                     .0
                     .clone(),
             ),
             ParamInner::RuleParam(RuleParam::Kwargs) => Some(Name::new_inline("kwargs")),
-            ParamInner::ProviderParam {
-                ref provider,
-                index,
-            } => Some(match provider {
-                Provider::Builtin(provider) => provider.params(db)[index].name(),
+            ParamInner::ProviderParam { provider, index } => Some(match provider {
+                Provider::Builtin(provider) => provider.params(db)[*index].name(),
                 Provider::Custom(provider) => provider
                     .fields
                     .as_ref()
                     .expect("expected provider fields")
-                    .fields[index]
+                    .fields[*index]
                     .name
                     .clone(),
             }),
-            ParamInner::TagParam(TagParam::Keyword { ref name, .. }) => Some(name.clone()),
+            ParamInner::TagParam(TagParam::Keyword { name, .. }) => Some(name.clone()),
             ParamInner::TagParam(TagParam::Kwargs) => Some(Name::new_inline("kwargs")),
         }
     }
@@ -1100,30 +1096,33 @@ impl Param {
     }
 
     pub fn is_kwargs_dict(&self, db: &dyn Db) -> bool {
-        match self.0 {
+        match &self.0 {
             // TODO(withered-magic): Handle lambda parameters.
             ParamInner::Param { func, index } => {
                 let module = module(db, func.file(db));
                 matches!(
-                    module[func.params(db)[index]],
+                    module[func.params(db)[*index]],
                     HirDefParam::KwargsDict { .. }
                 )
             }
             ParamInner::IntrinsicParam { parent, index } => {
-                matches!(parent.params(db)[index], IntrinsicFunctionParam::KwargsDict)
+                matches!(
+                    parent.params(db)[*index],
+                    IntrinsicFunctionParam::KwargsDict
+                )
             }
             ParamInner::BuiltinParam { parent, index } => matches!(
-                parent.params(db)[index],
+                parent.params(db)[*index],
                 BuiltinFunctionParam::KwargsDict { .. }
             ),
             ParamInner::RuleParam(RuleParam::Kwargs) => true,
             ParamInner::TagParam(TagParam::Kwargs) => true,
             ParamInner::ProviderParam {
-                provider: Provider::Builtin(ref provider),
+                provider: Provider::Builtin(provider),
                 index,
             } => {
                 matches!(
-                    provider.params(db)[index],
+                    provider.params(db)[*index],
                     BuiltinFunctionParam::KwargsDict { .. }
                 )
             }
@@ -1270,31 +1269,28 @@ pub struct Field(pub(crate) FieldInner);
 
 impl Field {
     pub fn name(&self, db: &dyn Db) -> Name {
-        match self.0 {
-            FieldInner::BuiltinField { parent, index } => parent.fields(db)[index].name.clone(),
+        match &self.0 {
+            FieldInner::BuiltinField { parent, index } => parent.fields(db)[*index].name.clone(),
             FieldInner::BuiltinMethod { func } => func.name(db),
-            FieldInner::IntrinsicField { parent, index } => parent.fields(db)[index].name.clone(),
-            FieldInner::StructField { ref name, .. } => name.clone(),
-            FieldInner::ProviderField {
-                ref provider,
-                index,
-            } => match provider {
-                Provider::Builtin(provider) => provider.fields(db)[index].name.clone(),
+            FieldInner::IntrinsicField { parent, index } => parent.fields(db)[*index].name.clone(),
+            FieldInner::StructField { name, .. } => name.clone(),
+            FieldInner::ProviderField { provider, index } => match provider {
+                Provider::Builtin(provider) => provider.fields(db)[*index].name.clone(),
                 Provider::Custom(provider) => provider
                     .fields
                     .as_ref()
                     .expect("expected provider fields")
-                    .fields[index]
+                    .fields[*index]
                     .name
                     .clone(),
             },
             FieldInner::ModuleExtensionProxyField {
-                ref module_extension,
+                module_extension,
                 index,
             } => module_extension
                 .tag_classes
                 .as_ref()
-                .expect("expected module_extension tag classes")[index]
+                .expect("expected module_extension tag classes")[*index]
                 .name
                 .clone(),
             FieldInner::StaticField { name, .. } => Name::from_str(name),
@@ -1302,32 +1298,29 @@ impl Field {
     }
 
     pub fn doc(&self, db: &dyn Db) -> String {
-        match self.0 {
-            FieldInner::BuiltinField { parent, index } => parent.fields(db)[index].doc.clone(),
+        match &self.0 {
+            FieldInner::BuiltinField { parent, index } => parent.fields(db)[*index].doc.clone(),
             FieldInner::BuiltinMethod { func } => func.doc(db).clone(),
-            FieldInner::IntrinsicField { parent, index } => parent.fields(db)[index].doc.clone(),
-            FieldInner::StructField { ref doc, .. } => doc.clone().unwrap_or_default(),
-            FieldInner::ProviderField {
-                ref provider,
-                index,
-            } => match provider {
-                Provider::Builtin(provider) => provider.fields(db)[index].doc.clone(),
+            FieldInner::IntrinsicField { parent, index } => parent.fields(db)[*index].doc.clone(),
+            FieldInner::StructField { doc, .. } => doc.clone().unwrap_or_default(),
+            FieldInner::ProviderField { provider, index } => match provider {
+                Provider::Builtin(provider) => provider.fields(db)[*index].doc.clone(),
                 Provider::Custom(provider) => provider
                     .fields
                     .as_ref()
                     .expect("expected provider fields")
-                    .fields[index]
+                    .fields[*index]
                     .doc
                     .as_ref()
                     .map_or_default(Box::to_string),
             },
             FieldInner::ModuleExtensionProxyField {
-                ref module_extension,
+                module_extension,
                 index,
             } => module_extension
                 .tag_classes
                 .as_ref()
-                .expect("expected module_extension tag classes")[index]
+                .expect("expected module_extension tag classes")[*index]
                 .tag_class
                 .doc
                 .as_ref()
@@ -2001,7 +1994,6 @@ pub(crate) struct CodeFlowCacheKey {
     flow_node: FlowNodeId,
 }
 
-#[allow(unused)]
 #[derive(Default)]
 pub(crate) struct InferenceContext {
     pub(crate) diagnostics: Vec<Diagnostic>,

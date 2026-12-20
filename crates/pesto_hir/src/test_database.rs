@@ -1,14 +1,19 @@
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(test)]
 use std::sync::Arc;
 
+#[cfg(test)]
 use dashmap::DashMap;
 use pesto_bazel::APIContext;
 use pesto_bazel::Builtins;
+#[cfg(test)]
 use pesto_common::File;
 use pesto_common::FileId;
 use pesto_common::FileInfo;
+#[cfg(test)]
 use pesto_common::LoadItemCandidate;
+#[cfg(test)]
 use pesto_common::ResolvedPath;
 use pesto_syntax::TextRange;
 use pesto_syntax::TextSize;
@@ -17,11 +22,15 @@ use pesto_test_util::FixtureType;
 use pesto_test_util::make_test_builtins;
 use rustc_hash::FxHashMap;
 
+#[cfg(test)]
 use crate::BuiltinDefs;
 use crate::Db;
+#[cfg(test)]
 use crate::GlobalContext;
+#[cfg(test)]
 use crate::InferenceOptions;
 
+#[cfg(test)]
 #[derive(Default)]
 #[salsa::db(pesto_common::Jar, crate::Jar)]
 pub(crate) struct TestDatabase {
@@ -29,13 +38,15 @@ pub(crate) struct TestDatabase {
     storage: salsa::Storage<Self>,
     files: Arc<DashMap<FileId, File>>,
     prelude_file: Option<FileId>,
-    #[allow(clippy::rc_buffer)]
+    #[expect(clippy::rc_buffer)]
     all_workspace_targets: Arc<Vec<String>>,
     pub(crate) gcx: Arc<GlobalContext>,
 }
 
+#[cfg(test)]
 impl salsa::Database for TestDatabase {}
 
+#[cfg(test)]
 impl pesto_common::Db for TestDatabase {
     fn create_file(&mut self, file_id: FileId, info: FileInfo, contents: String) -> File {
         let file = File::new(self, file_id, info, contents);
@@ -90,6 +101,7 @@ impl pesto_common::Db for TestDatabase {
     }
 }
 
+#[cfg(test)]
 impl Db for TestDatabase {
     fn set_builtin_defs(&mut self, builtins: Builtins, rules: Builtins) {
         if let Some(defs) = self.builtin_defs {
@@ -126,7 +138,7 @@ impl Db for TestDatabase {
     }
 }
 
-#[allow(unused)]
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestDatabaseBuilder {
     options: InferenceOptions,
@@ -135,7 +147,7 @@ pub(crate) struct TestDatabaseBuilder {
     types: Vec<FixtureType>,
 }
 
-#[allow(unused)]
+#[cfg(test)]
 impl TestDatabaseBuilder {
     pub(crate) fn add_function(&mut self, name: impl Into<String>) {
         self.functions.push(name.into());

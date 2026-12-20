@@ -11,13 +11,13 @@ use pesto_bazel::builtin::Callable;
 use pesto_bazel::builtin::Param;
 use pesto_bazel::builtin::Type;
 use pesto_bazel::builtin::Value;
+use pesto_bazel::env;
 use pesto_bazel::env::make_workspace_builtins;
-use pesto_bazel::env::{self};
 use pesto_common::File;
 use pesto_common::InFile;
 use pesto_common::parse;
+use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
-use pesto_syntax::ast::{self};
 use rustc_hash::FxHashMap;
 use smallvec::smallvec;
 
@@ -252,11 +252,8 @@ impl BuiltinFunction {
             (None, "select") => {
                 let mut branch_ty = None;
                 for (arg, ty) in args {
-                    let is_dict_arg = match arg {
-                        Argument::Simple { .. } => true,
-                        Argument::Keyword { name, .. } if name.as_str() == "x" => true,
-                        _ => false,
-                    };
+                    let is_dict_arg = matches!(arg, Argument::Simple { .. })
+                        || matches!(arg, Argument::Keyword { name, .. } if name.as_str() == "x");
                     if is_dict_arg {
                         if let TyKind::Dict(_, value_ty, _) = ty.kind() {
                             branch_ty = Some(value_ty.kind().clone());
@@ -793,10 +790,10 @@ impl BuiltinFunction {
 
             (None, "use_extension") => {
                 let ty = resolve_load_like(tcx, &mut args, "extension_bzl_file", "extension_name")?;
-                let module_extension = match ty.kind() {
-                    TyKind::ModuleExtension(module_extension) => Arc::clone(module_extension),
-                    _ => return None,
+                let TyKind::ModuleExtension(module_extension) = ty.kind() else {
+                    return None;
                 };
+                let module_extension = Arc::clone(module_extension);
                 TyKind::ModuleExtensionProxy(module_extension)
             }
 
@@ -841,7 +838,7 @@ pub(crate) enum BuiltinFunctionParam {
 }
 
 impl BuiltinFunctionParam {
-    #[allow(clippy::unnecessary_wraps)]
+    #[expect(clippy::unnecessary_wraps)]
     pub(crate) fn type_ref(&self) -> Option<TypeRef> {
         Some(match self {
             Self::Simple { type_ref, .. }
@@ -1233,7 +1230,7 @@ impl CommonAttributes {
         kind: RuleKind,
         index: usize,
     ) -> (&'a Name, &'a Attribute) {
-        let (ref name, ref attr) = match kind {
+        let (name, attr) = &match kind {
             RuleKind::Build => self.build(db),
             RuleKind::Repository => self.repository(db),
         }[index];

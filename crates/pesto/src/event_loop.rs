@@ -96,7 +96,7 @@ pub(crate) fn process_connection(
 impl Server {
     pub(crate) fn run(mut self) -> anyhow::Result<()> {
         while let Some(event) = self.next_event() {
-            if let Event::Message(lsp_server::Message::Request(ref req)) = event
+            if let Event::Message(lsp_server::Message::Request(req)) = &event
                 && self.connection.handle_shutdown(req)?
             {
                 return Ok(());

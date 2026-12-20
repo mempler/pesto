@@ -7,8 +7,8 @@ use pesto_hir::DisplayWithDb;
 use pesto_hir::Semantics;
 use pesto_syntax::TextRange;
 use pesto_syntax::TextSize;
+use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
-use pesto_syntax::ast::{self};
 
 use crate::Database;
 use crate::bzlmod;
@@ -108,7 +108,7 @@ pub(crate) fn inlay_hints(
                             if let Some(latest_ver) = latest.as_deref().filter(|l| {
                                 compare_bzlmod_versions(l, &res.version) == Ordering::Greater
                             }) {
-                                format!("→ resolved {} · ⬆ {}", res.version, latest_ver)
+                                format!("→ resolved {} · ⬆ {latest_ver}", res.version)
                             } else {
                                 format!("→ resolved {}", res.version)
                             }

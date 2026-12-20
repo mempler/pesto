@@ -169,7 +169,7 @@ pub enum APIContext {
     Scl,
 }
 
-#[allow(clippy::case_sensitive_file_extension_comparisons)]
+#[expect(clippy::case_sensitive_file_extension_comparisons)]
 pub fn is_build_file_name(file_name: &str) -> bool {
     file_name == "BUILD"
         || file_name.starts_with("BUILD.")

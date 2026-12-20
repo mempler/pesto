@@ -4,11 +4,10 @@ use crate::server::extract_module_names_from_text;
 use crate::utils::apply_document_content_changes;
 
 fn is_module_bazel_path(path: &std::path::Path) -> bool {
-    match path.file_name().and_then(|f| f.to_str()) {
-        Some("MODULE.bazel") => true,
-        Some(name) if name.ends_with(".MODULE.bazel") => true,
-        _ => false,
-    }
+    matches!(
+        path.file_name().and_then(|f| f.to_str()),
+        Some(name) if name == "MODULE.bazel" || name.ends_with(".MODULE.bazel")
+    )
 }
 
 pub(crate) fn did_open_text_document(
@@ -100,7 +99,7 @@ pub(crate) fn did_save_text_document(
     Ok(())
 }
 
-#[allow(clippy::unnecessary_wraps)]
+#[expect(clippy::unnecessary_wraps)]
 pub(crate) fn did_change_watched_files(
     server: &mut Server,
     params: lsp_types::DidChangeWatchedFilesParams,

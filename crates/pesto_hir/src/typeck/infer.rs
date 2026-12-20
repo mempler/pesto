@@ -10,6 +10,7 @@ use pesto_common::Severity;
 use pesto_common::line_index;
 use pesto_common::parse;
 use pesto_syntax::TextRange;
+use pesto_syntax::ast;
 use pesto_syntax::ast::ArithAssignOp;
 use pesto_syntax::ast::ArithOp;
 use pesto_syntax::ast::AssignOp;
@@ -19,7 +20,6 @@ use pesto_syntax::ast::BinaryOp;
 use pesto_syntax::ast::BitwiseOp;
 use pesto_syntax::ast::LogicOp;
 use pesto_syntax::ast::UnaryOp;
-use pesto_syntax::ast::{self};
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use smallvec::smallvec;
@@ -143,19 +143,11 @@ impl TyContext<'_> {
         if let Either::Right(unreachable_start) = prev_flow_node_or_unreachable {
             let unreachable_end = stmts[stmts.len() - 1];
             let source_map = source_map(self.db, file);
-            if let Some((start, end)) =
-                source_map
-                    .stmt_map_back
-                    .get(&unreachable_start)
-                    .and_then(|start| {
-                        source_map.stmt_map_back.get(&unreachable_end).map(|end| {
-                            (
-                                start.syntax_node_ptr().text_range().start(),
-                                end.syntax_node_ptr().text_range().end(),
-                            )
-                        })
-                    })
+            if let Some(start) = source_map.stmt_map_back.get(&unreachable_start)
+                && let Some(end) = source_map.stmt_map_back.get(&unreachable_end)
             {
+                let start = start.syntax_node_ptr().text_range().start();
+                let end = end.syntax_node_ptr().text_range().end();
                 self.add_diagnostic_for_range(
                     file,
                     Severity::Warning,
@@ -1798,14 +1790,14 @@ impl TyContext<'_> {
                 ast::CompClauseFor::cast(parent).and_then(|comp_clause| comp_clause.targets())
             });
 
-        let targets = match targets {
-            Some(targets) => targets
-                .exprs()
-                .map(|expr| source_map.expr_map.get(&AstPtr::new(&expr)).unwrap())
-                .copied()
-                .collect::<Vec<_>>(),
-            None => return,
+        let Some(targets) = targets else {
+            return;
         };
+        let targets = targets
+            .exprs()
+            .map(|expr| source_map.expr_map.get(&AstPtr::new(&expr)).unwrap())
+            .copied()
+            .collect::<Vec<_>>();
 
         let raw_source_ty = source_ty;
         let source_ty = raw_source_ty.unwrap_optional().unwrap_or(raw_source_ty);
@@ -2112,7 +2104,7 @@ impl TyContext<'_> {
         }
     }
 
-    #[allow(clippy::option_option)]
+    #[expect(clippy::option_option)]
     fn read_cached_ref_type_at_flow_node(
         &self,
         file: File,
@@ -2405,7 +2397,7 @@ impl TyContext<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn collect_empty_container_mutations(
         &mut self,
         file: File,
@@ -2576,10 +2568,10 @@ impl TyContext<'_> {
         tags: Option<Vec<DiagnosticTag>>,
         message: T,
     ) {
-        let range = match source_map(self.db, file).expr_map_back.get(&expr) {
-            Some(ptr) => ptr.syntax_node_ptr().text_range(),
-            None => return,
+        let Some(ptr) = source_map(self.db, file).expr_map_back.get(&expr) else {
+            return;
         };
+        let range = ptr.syntax_node_ptr().text_range();
         self.add_diagnostic_for_range(file, severity, range, tags, message);
     }
 
@@ -3626,7 +3618,7 @@ impl TyContext<'_> {
         (outer_tys, saw_none)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn collect_caller_arg_exprs_stmts(
         &self,
         file: File,
@@ -3771,7 +3763,7 @@ impl TyContext<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn collect_caller_arg_exprs_expr(
         &self,
         file: File,
@@ -3846,10 +3838,10 @@ impl TyContext<'_> {
     fn infer_param_from_rule_usage(&mut self, file: File, param: ParamId) -> Option<Ty> {
         let module = module(self.db, file);
         let (stmt_id, param_idx) = *module.param_to_def_stmt.get(&param)?;
-        let (name, num_params) = match module[stmt_id] {
-            Stmt::Def { func, .. } => (func.name(self.db), func.params(self.db).len()),
-            _ => return None,
+        let Stmt::Def { func, .. } = module[stmt_id] else {
+            return None;
         };
+        let (name, num_params) = (func.name(self.db), func.params(self.db).len());
         let param_name = match &module[param] {
             Param::Simple { name, .. } => Some(name.clone()),
             _ => None,

@@ -18,9 +18,9 @@ use pesto_syntax::SyntaxKind::*;
 use pesto_syntax::SyntaxNode;
 use pesto_syntax::TextRange;
 use pesto_syntax::TextSize;
+use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstToken;
-use pesto_syntax::ast::{self};
 use pesto_syntax::parse_module;
 use rustc_hash::FxHashMap;
 
@@ -322,7 +322,7 @@ pub(crate) fn completions(
                     } else {
                         CompletionRelevance::Builtin
                     };
-                    if let Some(ref bindings) = extension_proxy_bindings {
+                    if let Some(bindings) = &extension_proxy_bindings {
                         if let Some((bzl_file, ext_name)) = bindings.get(name.as_str()) {
                             relevance = CompletionRelevance::Ranked(0);
                             detail =

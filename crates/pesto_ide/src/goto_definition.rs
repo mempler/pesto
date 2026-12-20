@@ -8,8 +8,8 @@ use pesto_hir::Semantics;
 use pesto_syntax::SyntaxToken;
 use pesto_syntax::T;
 use pesto_syntax::TextRange;
+use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
-use pesto_syntax::ast::{self};
 use pesto_syntax::match_ast;
 
 use crate::Database;
@@ -237,10 +237,10 @@ impl<'a> GotoDefinitionHandler<'a> {
     }
 
     fn handle_literal_expr(&self, lit: ast::LiteralExpr) -> Option<Vec<LocationLink>> {
-        let value = match lit.kind() {
-            ast::LiteralKind::String(s) => s.value()?,
-            _ => return None,
+        let ast::LiteralKind::String(s) = lit.kind() else {
+            return None;
         };
+        let value = s.value()?;
 
         if let Some(locs) = self.try_goto_use_extension_or_repo_rule_symbol(&lit, &value) {
             return Some(locs);
@@ -326,10 +326,10 @@ impl<'a> GotoDefinitionHandler<'a> {
             .and_then(ast::Arguments::cast)
             .or_else(|| ast::Arguments::cast(arg_node.clone()))?;
         let call_expr = args.syntax().parent().and_then(ast::CallExpr::cast)?;
-        let callee_name = match call_expr.callee()? {
-            ast::Expression::Name(name_ref) => name_ref.name()?.text().to_string(),
-            _ => return None,
+        let ast::Expression::Name(name_ref) = call_expr.callee()? else {
+            return None;
         };
+        let callee_name = name_ref.name()?.text().to_string();
         let is_override = matches!(
             callee_name.as_str(),
             "single_version_override"
@@ -466,10 +466,10 @@ impl<'a> GotoDefinitionHandler<'a> {
             .and_then(ast::Arguments::cast)
             .or_else(|| ast::Arguments::cast(arg_node.clone()))?;
         let call_expr = args.syntax().parent().and_then(ast::CallExpr::cast)?;
-        let callee_name = match call_expr.callee()? {
-            ast::Expression::Name(name_ref) => name_ref.name()?.text().to_string(),
-            _ => return None,
+        let ast::Expression::Name(name_ref) = call_expr.callee()? else {
+            return None;
         };
+        let callee_name = name_ref.name()?.text().to_string();
         let (file_kw, sym_kw) = match callee_name.as_str() {
             "use_extension" => ("extension_bzl_file", "extension_name"),
             "use_repo_rule" => ("repo_rule_bzl_file", "repo_rule_name"),

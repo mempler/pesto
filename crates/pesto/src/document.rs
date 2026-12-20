@@ -19,17 +19,16 @@ use pesto_bazel::ParseError;
 use pesto_bazel::client::BazelClient;
 use pesto_bazel::label::PartialParse;
 use pesto_bazel::label::RepoKind;
-use pesto_bazel::{self};
 use pesto_common::FileId;
 use pesto_common::FileInfo;
 use pesto_common::LoadItemCandidate;
 
-#[allow(clippy::case_sensitive_file_extension_comparisons)]
+#[expect(clippy::case_sensitive_file_extension_comparisons)]
 fn is_starlark_load_file(name: &str) -> bool {
     name.ends_with(".bzl") || name.ends_with(".scl")
 }
 
-#[allow(clippy::case_sensitive_file_extension_comparisons)]
+#[expect(clippy::case_sensitive_file_extension_comparisons)]
 fn is_scl_file(name: &str) -> bool {
     name.ends_with(".scl")
 }
@@ -42,15 +41,6 @@ use rustc_hash::FxHasher;
 
 use crate::event_loop::FetchExternalRepoRequest;
 use crate::event_loop::Task;
-
-macro_rules! try_opt {
-    ($expr:expr) => {
-        match { $expr } {
-            Some(res) => res,
-            None => return Ok(None),
-        }
-    };
-}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum DocumentSource {
@@ -332,7 +322,7 @@ impl DefaultFileLoader {
     }
 
     fn apparent_repo_for_canonical(&self, canonical: &str) -> Option<String> {
-        if let Some(ref map) = *self.reverse_repo_map.read() {
+        if let Some(map) = self.reverse_repo_map.read().as_ref() {
             return map.get(canonical).cloned();
         }
         let mapping = self.bazel_client.dump_repo_mapping("").ok()?;
@@ -434,7 +424,9 @@ impl DefaultFileLoader {
         let (root, package) = match &repo_kind {
             RepoKind::Apparent if bzlmod_enabled => {
                 let from_path = self.interner.lookup_by_file_id(from);
-                let from_repo = try_opt!(self.repo_for_path(&from_path));
+                let Some(from_repo) = self.repo_for_path(&from_path) else {
+                    return Ok(None);
+                };
                 let canonical_repo = self
                     .bazel_client
                     .resolve_repo_from_mapping(label.repo(), &from_repo)?;
@@ -559,12 +551,12 @@ impl DefaultFileLoader {
 impl FileLoader for DefaultFileLoader {
     fn resolve_path(&self, path: &str, from: FileId) -> anyhow::Result<Option<ResolvedPath>> {
         // Parse the load path as a Bazel label.
-        let label = match Label::parse(path) {
-            Ok(label) => label,
-            Err(err) => return Err(anyhow!("error parsing label: {}", err.err)),
-        };
+        let label =
+            Label::parse(path).map_err(|err| anyhow!("error parsing label: {}", err.err))?;
 
-        let resolved_label = try_opt!(self.resolve_label(&label, from)?);
+        let Some(resolved_label) = self.resolve_label(&label, from)? else {
+            return Ok(None);
+        };
         let maybe_file_path = resolved_label.resolved_path.join(label.target());
         let res = if fs::metadata(&maybe_file_path).is_ok_and(|metadata| metadata.is_file()) {
             ResolvedPath::Source {
@@ -575,7 +567,9 @@ impl FileLoader for DefaultFileLoader {
                 return Ok(None);
             }
 
-            let build_file = try_opt!(find_build_file(&resolved_label.resolved_path));
+            let Some(build_file) = find_build_file(&resolved_label.resolved_path) else {
+                return Ok(None);
+            };
             let path = resolved_label.resolved_path.join(build_file);
             let path = path.canonicalize().unwrap_or(path);
 
@@ -615,7 +609,9 @@ impl FileLoader for DefaultFileLoader {
             if let Some(path) = self.read_cache_result(&repo_kind, path, from) {
                 (path, None)
             } else {
-                let res = try_opt!(self.resolve_label(&label, from)?);
+                let Some(res) = self.resolve_label(&label, from)? else {
+                    return Ok(None);
+                };
                 let resolved_path = res.resolved_path.join(label.target());
                 self.record_cache_result(&repo_kind, path, from, resolved_path.clone());
                 (resolved_path, res.canonical_repo)
@@ -650,7 +646,9 @@ impl FileLoader for DefaultFileLoader {
     ) -> anyhow::Result<Option<Vec<LoadItemCandidate>>> {
         let from_path = self.interner.lookup_by_file_id(from);
         // Determine the loading file's workspace root and package.
-        let (mut root, package) = try_opt!(pesto_bazel::resolve_workspace(&from_path)?);
+        let Some((mut root, package)) = pesto_bazel::resolve_workspace(&from_path)? else {
+            return Ok(None);
+        };
         let (label, err) = match Label::parse(path) {
             Ok(label) => (label, None),
             Err(PartialParse { partial, err }) => (partial, Some(err)),
@@ -706,11 +704,15 @@ impl FileLoader for DefaultFileLoader {
         let mut canonical_repo_for_fetch = None;
         match label.kind() {
             RepoKind::Apparent if bzlmod_enabled => {
-                let from_repo = try_opt!(self.repo_for_path(&from_path));
-                let canonical_repo = try_opt!(
-                    self.bazel_client
-                        .resolve_repo_from_mapping(label.repo(), &from_repo)?
-                );
+                let Some(from_repo) = self.repo_for_path(&from_path) else {
+                    return Ok(None);
+                };
+                let Some(canonical_repo) = self
+                    .bazel_client
+                    .resolve_repo_from_mapping(label.repo(), &from_repo)?
+                else {
+                    return Ok(None);
+                };
                 root = if canonical_repo.is_empty() {
                     workspace
                 } else {
@@ -755,12 +757,17 @@ impl FileLoader for DefaultFileLoader {
                 } else if !label.target().is_empty() && !label.has_target_shorthand() {
                     // Check for target candidates in the label's package.
                     let package_dir = root.join(label.package());
-                    let (target_dir, _) = try_opt!(strip_slashes_or_pop_dir(label.target()));
+                    let Some((target_dir, _)) = strip_slashes_or_pop_dir(label.target()) else {
+                        return Ok(None);
+                    };
                     read_dir_targets(package_dir.join(target_dir)).map(Some)
                 } else {
                     // Otherwise, find package candidates.
-                    let (package_dir, has_trailing_slash) =
-                        try_opt!(strip_slashes_or_pop_dir(label.package()));
+                    let Some((package_dir, has_trailing_slash)) =
+                        strip_slashes_or_pop_dir(label.package())
+                    else {
+                        return Ok(None);
+                    };
                     read_dir_packages_and_targets(root.join(package_dir), has_trailing_slash)
                         .map(Some)
                 }

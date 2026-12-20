@@ -261,7 +261,7 @@ pub enum Base {
     Hexadecimal = 16,
 }
 
-pub fn tokenize(input: &str) -> impl Iterator<Item = Token> + '_ {
+pub fn tokenize(input: &str) -> impl Iterator<Item = Token> {
     let mut cursor = Cursor::new(input);
     std::iter::from_fn(move || {
         let token = cursor.advance_token();
@@ -269,7 +269,7 @@ pub fn tokenize(input: &str) -> impl Iterator<Item = Token> + '_ {
     })
 }
 
-pub fn tokenize_type_comment(input: &str) -> impl Iterator<Item = Token> + '_ {
+pub fn tokenize_type_comment(input: &str) -> impl Iterator<Item = Token> {
     let mut cursor = Cursor::new_for_type_comment(input);
     std::iter::from_fn(move || {
         let token = cursor.advance_token();
@@ -354,17 +354,21 @@ impl Cursor<'_> {
                     }
                 }
                 CursorState::Dedenting {
-                    ref mut num_remaining,
+                    num_remaining: 1,
                     consistent,
                 } => {
-                    let token = if *num_remaining == 1 {
-                        self.state = CursorState::AfterLeadingSpaces;
-                        Token::new(Dedent { consistent }, self.reset_pos_within_token())
-                    } else {
-                        *num_remaining -= 1;
-                        Token::new(Dedent { consistent: true }, 0)
+                    self.state = CursorState::AfterLeadingSpaces;
+                    return Token::new(Dedent { consistent }, self.reset_pos_within_token());
+                }
+                CursorState::Dedenting {
+                    num_remaining,
+                    consistent,
+                } => {
+                    self.state = CursorState::Dedenting {
+                        num_remaining: num_remaining - 1,
+                        consistent,
                     };
-                    return token;
+                    return Token::new(Dedent { consistent: true }, 0);
                 }
                 CursorState::AfterLeadingSpaces => break,
             }

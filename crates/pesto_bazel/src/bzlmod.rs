@@ -300,10 +300,10 @@ fn index_extension_repo_specs(
             }
         };
         insert_entry(map.entry(ext_key.to_string()).or_default());
-        if let Some(ref norm) = normalized {
+        if let Some(norm) = &normalized {
             insert_entry(map.entry(norm.clone()).or_default());
         }
-        if let Some(ref suf) = suffix {
+        if let Some(suf) = &suffix {
             insert_entry(map.entry(suf.clone()).or_default());
         }
     }

@@ -1,7 +1,7 @@
-use self::SyntaxKind::*;
+use SyntaxKind::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[allow(non_camel_case_types)]
+#[expect(non_camel_case_types)]
 #[repr(u16)]
 pub enum SyntaxKind {
     // Tokens.

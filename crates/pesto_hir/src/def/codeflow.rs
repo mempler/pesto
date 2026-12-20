@@ -18,7 +18,7 @@ use crate::def::scope::Scopes;
 use crate::def::scope::module_scopes;
 use crate::lower;
 
-#[allow(unused)]
+#[expect(unused)]
 pub(crate) mod pretty;
 
 pub(crate) type FlowNodeId = Id<FlowNode>;
@@ -52,7 +52,6 @@ pub(crate) struct CodeFlowGraph {
     pub(crate) hir_to_flow_node: FxHashMap<ScopeHirId, FlowNodeId>,
 }
 
-#[allow(unused)]
 struct CodeFlowLoweringContext<'a> {
     module: &'a Module,
     scopes: &'a Scopes,
@@ -294,13 +293,8 @@ impl<'a> CodeFlowLoweringContext<'a> {
     }
 
     fn push_antecedent(&mut self, node: FlowNodeId, antecedent: FlowNodeId) {
-        match self.result.flow_nodes[node] {
-            FlowNode::Branch {
-                ref mut antecedents,
-            }
-            | FlowNode::Loop {
-                ref mut antecedents,
-            } => {
+        match &mut self.result.flow_nodes[node] {
+            FlowNode::Branch { antecedents } | FlowNode::Loop { antecedents } => {
                 if antecedent != self.unreachable_node && !antecedents.contains(&antecedent) {
                     antecedents.push(antecedent);
                 }
@@ -310,8 +304,8 @@ impl<'a> CodeFlowLoweringContext<'a> {
     }
 
     fn finish_branch_or_loop_node(&mut self, node: FlowNodeId) -> FlowNodeId {
-        match self.result.flow_nodes[node] {
-            FlowNode::Branch { ref antecedents } | FlowNode::Loop { ref antecedents } => {
+        match &self.result.flow_nodes[node] {
+            FlowNode::Branch { antecedents } | FlowNode::Loop { antecedents } => {
                 if antecedents.is_empty() {
                     self.unreachable_node
                 } else {
@@ -345,7 +339,7 @@ pub(crate) struct CodeFlowGraphResult {
     pub(crate) cfg: CodeFlowGraph,
 }
 
-#[allow(unused, clippy::clone_on_copy)]
+#[allow(clippy::clone_on_copy)]
 #[salsa::tracked]
 pub(crate) fn code_flow_graph(db: &dyn Db, file: File) -> CodeFlowGraphResult {
     let info = lower(db, file);

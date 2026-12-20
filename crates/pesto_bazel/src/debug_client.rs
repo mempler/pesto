@@ -1,7 +1,7 @@
 use std::collections::HashMap;
+use std::io;
 use std::io::Read;
 use std::io::Write;
-use std::io::{self};
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
 use std::sync::Arc;

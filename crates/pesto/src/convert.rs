@@ -21,7 +21,7 @@ use crate::server::ServerSnapshot;
 
 pub(crate) fn path_buf_from_url(uri: &lsp_types::Uri) -> anyhow::Result<PathBuf> {
     url::Url::parse(uri.as_str())
-        .map_err(|err| anyhow!("invalid url {}: {}", uri.as_str(), err))?
+        .map_err(|err| anyhow!("invalid url {}: {err}", uri.as_str()))?
         .to_file_path()
         .map_err(|()| anyhow!("url is not a file: {}", uri.as_str()))
 }
@@ -161,7 +161,7 @@ pub(crate) fn lsp_workspace_edit_from_native(
     snapshot: &ServerSnapshot,
     edits: Vec<(FileId, Vec<pesto_ide::TextEdit>)>,
 ) -> anyhow::Result<lsp_types::WorkspaceEdit> {
-    #[allow(clippy::mutable_key_type)]
+    #[expect(clippy::mutable_key_type)]
     let mut changes: HashMap<lsp_types::Uri, Vec<lsp_types::TextEdit>> = HashMap::new();
     for (file_id, file_edits) in edits {
         let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
@@ -228,7 +228,7 @@ fn lsp_severity_from_native(severity: Severity) -> lsp_types::DiagnosticSeverity
     }
 }
 
-#[allow(deprecated)]
+#[expect(deprecated)]
 pub(crate) fn lsp_document_symbol_from_native(
     DocumentSymbol {
         name,

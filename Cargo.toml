@@ -15,6 +15,27 @@ members = [
     "xtask",
 ]
 
+[workspace.package]
+edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+dashmap = "6.2.1"
+expect-test = "1.5.1"
+line-index = "0.1.2"
+parking_lot = "0.13.0"
+rustc-hash = "2.1.5"
+salsa = { git = "https://github.com/withered-magic/salsa", package = "salsa-2022", rev = "91fdda90b344ef74e9bf35c3a5bb0fbae22ed6fb" }
+serde = "1.0.230"
+serde_json = "1.0.157"
+
+pesto_bazel = { path = "crates/pesto_bazel" }
+pesto_common = { path = "crates/pesto_common" }
+pesto_lexer = { path = "crates/pesto_lexer" }
+pesto_syntax = { path = "crates/pesto_syntax" }
+pesto_test_util = { path = "crates/pesto_test_util" }
+
 [workspace.lints.rust]
 elided_lifetimes_in_paths = "warn"
 explicit_outlives_requirements = "warn"
@@ -62,15 +83,18 @@ fn_to_numeric_cast_any = "warn"
 infinite_loop = "warn"
 lossy_float_literal = "warn"
 mem_forget = "warn"
+mod_module_files = "warn"
 mutex_atomic = "warn"
 rc_buffer = "warn"
 rc_mutex = "warn"
+ref_patterns = "warn"
 rest_pat_in_fully_bound_structs = "warn"
 string_lit_chars_any = "warn"
 todo = "warn"
 try_err = "warn"
 undocumented_unsafe_blocks = "warn"
 unimplemented = "warn"
+unnecessary_self_imports = "warn"
 unneeded_field_pattern = "warn"
 verbose_file_reads = "warn"
 

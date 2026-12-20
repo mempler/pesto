@@ -12,9 +12,9 @@ use pesto_hir::Type;
 use pesto_syntax::SyntaxKind::*;
 use pesto_syntax::T;
 use pesto_syntax::TextRange;
+use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstToken;
-use pesto_syntax::ast::{self};
 
 use crate::Database;
 use crate::FilePosition;
@@ -274,7 +274,7 @@ pub(crate) fn hover(db: &Database, FilePosition { file_id, pos }: FilePosition) 
             } else {
                 String::new()
             };
-            writeln!(text, "**Exports**: {}{}", shown.join(", "), suffix).ok()?;
+            writeln!(text, "**Exports**: {}{suffix}", shown.join(", ")).ok()?;
         }
         return Some(make_hover(text, tok_range));
     } else if let Some(lit) = ast::LiteralExpr::cast(parent)
@@ -417,7 +417,7 @@ fn hover_module_bazel(
                         } else {
                             String::new()
                         };
-                        writeln!(out, "- **Generated repos**: {}{}", names.join(", "), suffix)
+                        writeln!(out, "- **Generated repos**: {}{suffix}", names.join(", "))
                             .ok()?;
                     }
                 }
@@ -498,7 +498,7 @@ fn hover_module_bazel(
             } else {
                 String::new()
             };
-            write!(line, " — required by `{}`{}", parents.join("`, `"), suffix).ok()?;
+            write!(line, " — required by `{}`{suffix}", parents.join("`, `")).ok()?;
         }
         writeln!(text, "{line}").ok()?;
     }
@@ -588,11 +588,11 @@ fn resolve_def_doc_and_provenance(
     let mut current = initial;
     for _ in 0..8 {
         match current {
-            Some(ScopeDef::LoadItem(ref item)) => {
+            Some(ScopeDef::LoadItem(item)) => {
                 if provenance.is_none() {
                     provenance = item.module_label(db);
                 }
-                current = sema.def_for_load_item(item);
+                current = sema.def_for_load_item(&item);
             }
             Some(def) => {
                 let comment = def.syntax_node_ptr(db).and_then(|in_file| {

@@ -26,9 +26,9 @@ use walkdir::WalkDir;
 
 use crate::bazel::BazelContext;
 use crate::commands::InferenceOptions;
+use crate::document;
 use crate::document::DefaultFileLoader;
 use crate::document::PathInterner;
-use crate::document::{self};
 use crate::server::BcrModuleRegistry;
 use crate::server::load_bazel_builtins;
 

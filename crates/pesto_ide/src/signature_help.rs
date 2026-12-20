@@ -4,9 +4,9 @@ use pesto_common::Db as _;
 use pesto_hir::DisplayWithDb;
 use pesto_hir::Semantics;
 use pesto_syntax::T;
+use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::Direction;
-use pesto_syntax::ast::{self};
 
 use crate::Database;
 use crate::FilePosition;

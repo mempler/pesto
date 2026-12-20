@@ -9,9 +9,9 @@ use pesto_syntax::SyntaxNode;
 use pesto_syntax::T;
 use pesto_syntax::TextRange;
 use pesto_syntax::TextSize;
+use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstToken;
-use pesto_syntax::ast::{self};
 
 use crate::Database;
 use crate::bzlmod;
@@ -704,7 +704,7 @@ pub(crate) fn code_actions(
             for (label, mut items) in merged {
                 items.sort_by(|a, b| a.0.cmp(&b.0));
                 let item_texts: Vec<String> = items.into_iter().map(|(_, t)| t).collect();
-                organized_lines.push(format!("load(\"{}\", {})", label, item_texts.join(", ")));
+                organized_lines.push(format!("load(\"{label}\", {})", item_texts.join(", ")));
             }
             let organized = organized_lines.join("\n");
             let first_start = top_loads.first().unwrap().syntax().text_range().start();
@@ -750,7 +750,7 @@ pub(crate) fn code_actions(
                     }
                     if ranges_overlap(dep.call_range, range) {
                         actions.push(CodeAction {
-                            title: format!("Update \"{}\" to \"{}\"", dep.name, latest_ver),
+                            title: format!("Update \"{}\" to \"{latest_ver}\"", dep.name),
                             kind: CodeActionKind::QuickFix,
                             edits: vec![(file_id, vec![edit])],
                         });
@@ -790,7 +790,7 @@ pub(crate) fn code_actions(
                 && ver != latest_ver
             {
                 actions.push(CodeAction {
-                    title: format!("Update \"{}\" to \"{}\"", ov.module_name, latest_ver),
+                    title: format!("Update \"{}\" to \"{latest_ver}\"", ov.module_name),
                     kind: CodeActionKind::QuickFix,
                     edits: vec![(
                         file_id,

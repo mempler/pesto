@@ -576,8 +576,8 @@ impl Server {
 }
 
 pub(crate) fn extract_module_names_from_text(contents: &str) -> Vec<String> {
+    use pesto_syntax::ast;
     use pesto_syntax::ast::AstNode;
-    use pesto_syntax::ast::{self};
 
     let parse = pesto_syntax::parse_module(contents, &mut |_| {});
     let Some(module) = ast::Module::cast(parse.syntax()) else {

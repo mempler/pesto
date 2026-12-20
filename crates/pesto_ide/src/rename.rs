@@ -66,7 +66,7 @@ pub(crate) fn rename(
                 OccurrenceKind::Ident => new_name.to_string(),
                 OccurrenceKind::DirectLoadItem { original_name } => {
                     if res.is_local_load_rename {
-                        format!("{} = \"{}\"", new_name, original_name.as_str())
+                        format!("{new_name} = \"{}\"", original_name.as_str())
                     } else {
                         format!("\"{new_name}\"")
                     }

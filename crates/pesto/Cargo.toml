@@ -1,28 +1,26 @@
 [package]
 name = "pesto"
 version = "0.1.22"
-edition = "2024"
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+edition.workspace = true
 
 [dependencies]
-anyhow = "1.0.105"
+anyhow.workspace = true
 crossbeam-channel = "0.5.17"
-dashmap = "6.2.1"
+dashmap.workspace = true
 indexmap = "2.15.0"
-line-index = "0.1.2"
+line-index.workspace = true
 lsp-server = "0.10.0"
 lsp-types = "0.97.0"
 rayon = "1.12.0"
-rustc-hash = "2.1.5"
-serde = "1.0.230"
-serde_json = "1.0.157"
-pesto_bazel = { path = "../pesto_bazel" }
-pesto_common = { path = "../pesto_common" }
-pesto_syntax = { path = "../pesto_syntax" }
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+pesto_bazel.workspace = true
+pesto_common.workspace = true
+pesto_syntax.workspace = true
 pesto_ide = { path = "../pesto_ide" }
-parking_lot = "0.13.0"
-clap = { version = "4.6.10", features = ["derive"] }
+parking_lot.workspace = true
+clap.workspace = true
 env_logger = "0.11.13"
 log = "0.4.35"
 annotate-snippets = "0.12.18"

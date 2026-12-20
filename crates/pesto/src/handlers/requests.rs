@@ -2,7 +2,6 @@ use std::io::Write;
 use std::process::Command;
 use std::process::Stdio;
 
-use anyhow::Ok;
 use anyhow::anyhow;
 use pesto_bazel::APIContext;
 use pesto_ide::CallHierarchyItem;
@@ -18,21 +17,12 @@ use pesto_ide::FoldingRangeKind;
 use pesto_ide::InlayHintKind;
 use pesto_ide::SelectionRange;
 
+use crate::convert;
 use crate::convert::path_buf_from_url;
-use crate::convert::{self};
 use crate::extensions::ShowHirParams;
 use crate::extensions::ShowSyntaxTreeParams;
 use crate::server::ServerSnapshot;
 use crate::utils::response_from_locations;
-
-macro_rules! try_opt {
-    ($expr:expr) => {
-        match { $expr } {
-            Some(res) => res,
-            None => return Ok(None),
-        }
-    };
-}
 
 pub(crate) fn show_hir(snapshot: &ServerSnapshot, params: ShowHirParams) -> anyhow::Result<String> {
     let document_manager = snapshot.document_manager.read();
@@ -41,7 +31,7 @@ pub(crate) fn show_hir(snapshot: &ServerSnapshot, params: ShowHirParams) -> anyh
         return Ok(String::new());
     };
     let rendered_hir = snapshot.analysis_snapshot.show_hir(file_id)?;
-    Ok(rendered_hir.unwrap_or_else(String::new))
+    Ok(rendered_hir.unwrap_or_default())
 }
 
 pub(crate) fn show_syntax_tree(
@@ -53,7 +43,7 @@ pub(crate) fn show_syntax_tree(
         return Ok(String::new());
     };
     let rendered_syntax_tree = snapshot.analysis_snapshot.show_syntax_tree(file_id)?;
-    Ok(rendered_syntax_tree.unwrap_or_else(String::new))
+    Ok(rendered_syntax_tree.unwrap_or_default())
 }
 
 pub(crate) fn goto_definition(
@@ -80,19 +70,24 @@ fn goto_definition_impl(
     skip_re_exports: bool,
 ) -> anyhow::Result<Option<lsp_types::GotoDefinitionResponse>> {
     let path = path_buf_from_url(&params.text_document_position_params.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let pos = try_opt!(convert::text_size_from_lsp_position(
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(pos) = convert::text_size_from_lsp_position(
         snapshot,
         file_id,
         params.text_document_position_params.position,
-    )?);
+    )?
+    else {
+        return Ok(None);
+    };
     let resp = response_from_locations(
         snapshot,
         file_id,
         snapshot
             .analysis_snapshot
             .goto_definition(FilePosition { file_id, pos }, skip_re_exports)?
-            .unwrap_or_else(Vec::new)
+            .unwrap_or_default()
             .into_iter(),
     );
     Ok(Some(resp))
@@ -103,19 +98,24 @@ pub(crate) fn find_references(
     params: lsp_types::ReferenceParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::Location>>> {
     let path = path_buf_from_url(&params.text_document_position.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let pos = try_opt!(convert::text_size_from_lsp_position(
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(pos) = convert::text_size_from_lsp_position(
         snapshot,
         file_id,
         params.text_document_position.position,
-    )?);
+    )?
+    else {
+        return Ok(None);
+    };
     let locations = snapshot
         .analysis_snapshot
         .find_references(
             FilePosition { file_id, pos },
             params.context.include_declaration,
         )?
-        .unwrap_or_else(Vec::new);
+        .unwrap_or_default();
     let mut resp = Vec::with_capacity(locations.len());
     for location in locations {
         let Some(line_index) = snapshot.analysis_snapshot.line_index(location.file_id)? else {
@@ -143,13 +143,20 @@ pub(crate) fn completion(
     params: lsp_types::CompletionParams,
 ) -> anyhow::Result<Option<lsp_types::CompletionResponse>> {
     let path = path_buf_from_url(&params.text_document_position.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let line_index = try_opt!(snapshot.analysis_snapshot.line_index(file_id)?);
-    let pos = try_opt!(convert::text_size_from_lsp_position(
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
+        return Ok(None);
+    };
+    let Some(pos) = convert::text_size_from_lsp_position(
         snapshot,
         file_id,
         params.text_document_position.position,
-    )?);
+    )?
+    else {
+        return Ok(None);
+    };
 
     Ok(Some(
         snapshot
@@ -159,7 +166,7 @@ pub(crate) fn completion(
                 params.context.and_then(|cx| cx.trigger_character),
                 snapshot.config.has_snippet_support(),
             )?
-            .unwrap_or_else(Vec::new)
+            .unwrap_or_default()
             .into_iter()
             .filter_map(|item| {
                 let sort_text = Some(item.sort_text());
@@ -249,12 +256,17 @@ pub(crate) fn hover(
     params: lsp_types::HoverParams,
 ) -> anyhow::Result<Option<lsp_types::Hover>> {
     let path = path_buf_from_url(&params.text_document_position_params.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let pos = try_opt!(convert::text_size_from_lsp_position(
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(pos) = convert::text_size_from_lsp_position(
         snapshot,
         file_id,
         params.text_document_position_params.position,
-    )?);
+    )?
+    else {
+        return Ok(None);
+    };
     let line_index = snapshot.analysis_snapshot.line_index(file_id)?;
     Ok(snapshot
         .analysis_snapshot
@@ -275,12 +287,17 @@ pub(crate) fn signature_help(
     params: lsp_types::SignatureHelpParams,
 ) -> anyhow::Result<Option<lsp_types::SignatureHelp>> {
     let path = path_buf_from_url(&params.text_document_position_params.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let pos = try_opt!(convert::text_size_from_lsp_position(
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(pos) = convert::text_size_from_lsp_position(
         snapshot,
         file_id,
         params.text_document_position_params.position,
-    )?);
+    )?
+    else {
+        return Ok(None);
+    };
     Ok(snapshot
         .analysis_snapshot
         .signature_help(FilePosition { file_id, pos })?
@@ -313,8 +330,12 @@ pub(crate) fn document_symbols(
     params: lsp_types::DocumentSymbolParams,
 ) -> anyhow::Result<Option<lsp_types::DocumentSymbolResponse>> {
     let path = path_buf_from_url(&params.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let line_index = try_opt!(snapshot.analysis_snapshot.line_index(file_id)?);
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
+        return Ok(None);
+    };
     Ok(snapshot
         .analysis_snapshot
         .document_symbols(file_id)?
@@ -332,13 +353,20 @@ pub(crate) fn document_highlight(
     params: lsp_types::DocumentHighlightParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::DocumentHighlight>>> {
     let path = path_buf_from_url(&params.text_document_position_params.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let line_index = try_opt!(snapshot.analysis_snapshot.line_index(file_id)?);
-    let pos = try_opt!(convert::text_size_from_lsp_position(
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
+        return Ok(None);
+    };
+    let Some(pos) = convert::text_size_from_lsp_position(
         snapshot,
         file_id,
         params.text_document_position_params.position,
-    )?);
+    )?
+    else {
+        return Ok(None);
+    };
     Ok(snapshot
         .analysis_snapshot
         .document_highlight(FilePosition { file_id, pos })?
@@ -364,19 +392,25 @@ pub(crate) fn prepare_rename(
     params: lsp_types::TextDocumentPositionParams,
 ) -> anyhow::Result<Option<lsp_types::PrepareRenameResponse>> {
     let path = path_buf_from_url(&params.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let line_index = try_opt!(snapshot.analysis_snapshot.line_index(file_id)?);
-    let pos = try_opt!(convert::text_size_from_lsp_position(
-        snapshot,
-        file_id,
-        params.position,
-    )?);
-    let (range, placeholder) = try_opt!(
-        snapshot
-            .analysis_snapshot
-            .prepare_rename(FilePosition { file_id, pos })?
-    );
-    let range = try_opt!(convert::lsp_range_from_text_range(range, line_index));
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
+        return Ok(None);
+    };
+    let Some(pos) = convert::text_size_from_lsp_position(snapshot, file_id, params.position)?
+    else {
+        return Ok(None);
+    };
+    let Some((range, placeholder)) = snapshot
+        .analysis_snapshot
+        .prepare_rename(FilePosition { file_id, pos })?
+    else {
+        return Ok(None);
+    };
+    let Some(range) = convert::lsp_range_from_text_range(range, line_index) else {
+        return Ok(None);
+    };
     Ok(Some(
         lsp_types::PrepareRenameResponse::RangeWithPlaceholder { range, placeholder },
     ))
@@ -387,18 +421,23 @@ pub(crate) fn rename(
     params: lsp_types::RenameParams,
 ) -> anyhow::Result<Option<lsp_types::WorkspaceEdit>> {
     let path = path_buf_from_url(&params.text_document_position.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let pos = try_opt!(convert::text_size_from_lsp_position(
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(pos) = convert::text_size_from_lsp_position(
         snapshot,
         file_id,
         params.text_document_position.position,
-    )?);
+    )?
+    else {
+        return Ok(None);
+    };
     let edits = match snapshot
         .analysis_snapshot
         .rename(FilePosition { file_id, pos }, &params.new_name)?
     {
-        Result::Ok(Some(edits)) => edits,
-        Result::Ok(None) => return Ok(None),
+        Ok(Some(edits)) => edits,
+        Ok(None) => return Ok(None),
         Err(msg) => return Err(anyhow!("{msg}")),
     };
     Ok(Some(convert::lsp_workspace_edit_from_native(
@@ -411,13 +450,15 @@ pub(crate) fn inlay_hints(
     params: lsp_types::InlayHintParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::InlayHint>>> {
     let path = path_buf_from_url(&params.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let line_index = try_opt!(snapshot.analysis_snapshot.line_index(file_id)?);
-    let range = try_opt!(convert::text_range_from_lsp_range(
-        snapshot,
-        file_id,
-        params.range,
-    )?);
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
+        return Ok(None);
+    };
+    let Some(range) = convert::text_range_from_lsp_range(snapshot, file_id, params.range)? else {
+        return Ok(None);
+    };
     Ok(snapshot
         .analysis_snapshot
         .inlay_hints(file_id, range)?
@@ -448,9 +489,15 @@ pub(crate) fn semantic_tokens_full(
     params: lsp_types::SemanticTokensParams,
 ) -> anyhow::Result<Option<lsp_types::SemanticTokensResult>> {
     let path = path_buf_from_url(&params.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let line_index = try_opt!(snapshot.analysis_snapshot.line_index(file_id)?);
-    let tokens = try_opt!(snapshot.analysis_snapshot.semantic_tokens(file_id, None)?);
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
+        return Ok(None);
+    };
+    let Some(tokens) = snapshot.analysis_snapshot.semantic_tokens(file_id, None)? else {
+        return Ok(None);
+    };
     Ok(Some(lsp_types::SemanticTokensResult::Tokens(
         lsp_types::SemanticTokens {
             result_id: None,
@@ -464,18 +511,21 @@ pub(crate) fn semantic_tokens_range(
     params: lsp_types::SemanticTokensRangeParams,
 ) -> anyhow::Result<Option<lsp_types::SemanticTokensRangeResult>> {
     let path = path_buf_from_url(&params.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let line_index = try_opt!(snapshot.analysis_snapshot.line_index(file_id)?);
-    let range = try_opt!(convert::text_range_from_lsp_range(
-        snapshot,
-        file_id,
-        params.range,
-    )?);
-    let tokens = try_opt!(
-        snapshot
-            .analysis_snapshot
-            .semantic_tokens(file_id, Some(range))?
-    );
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
+        return Ok(None);
+    };
+    let Some(range) = convert::text_range_from_lsp_range(snapshot, file_id, params.range)? else {
+        return Ok(None);
+    };
+    let Some(tokens) = snapshot
+        .analysis_snapshot
+        .semantic_tokens(file_id, Some(range))?
+    else {
+        return Ok(None);
+    };
     Ok(Some(lsp_types::SemanticTokensRangeResult::Tokens(
         lsp_types::SemanticTokens {
             result_id: None,
@@ -489,7 +539,9 @@ pub(crate) fn folding_ranges(
     params: lsp_types::FoldingRangeParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::FoldingRange>>> {
     let path = path_buf_from_url(&params.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
     Ok(snapshot
         .analysis_snapshot
         .folding_ranges(file_id)?
@@ -530,8 +582,12 @@ pub(crate) fn selection_ranges(
     }
 
     let path = path_buf_from_url(&params.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let line_index = try_opt!(snapshot.analysis_snapshot.line_index(file_id)?);
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
+        return Ok(None);
+    };
     let mut positions = Vec::with_capacity(params.positions.len());
     for pos in params.positions {
         let Some(offset) = convert::text_size_from_lsp_position(snapshot, file_id, pos)? else {
@@ -556,8 +612,12 @@ pub(crate) fn document_links(
     params: lsp_types::DocumentLinkParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::DocumentLink>>> {
     let path = path_buf_from_url(&params.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let line_index = try_opt!(snapshot.analysis_snapshot.line_index(file_id)?);
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
+        return Ok(None);
+    };
     Ok(snapshot
         .analysis_snapshot
         .document_links(file_id)?
@@ -587,13 +647,15 @@ pub(crate) fn code_actions(
     params: lsp_types::CodeActionParams,
 ) -> anyhow::Result<Option<lsp_types::CodeActionResponse>> {
     let path = path_buf_from_url(&params.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let range = try_opt!(convert::text_range_from_lsp_range(
-        snapshot,
-        file_id,
-        params.range,
-    )?);
-    let actions = try_opt!(snapshot.analysis_snapshot.code_actions(file_id, range)?);
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(range) = convert::text_range_from_lsp_range(snapshot, file_id, params.range)? else {
+        return Ok(None);
+    };
+    let Some(actions) = snapshot.analysis_snapshot.code_actions(file_id, range)? else {
+        return Ok(None);
+    };
     let mut resp = Vec::with_capacity(actions.len());
     for action in actions {
         let edit = convert::lsp_workspace_edit_from_native(snapshot, action.edits)?;
@@ -619,12 +681,17 @@ pub(crate) fn goto_type_definition(
     params: lsp_types::GotoDefinitionParams,
 ) -> anyhow::Result<Option<lsp_types::GotoDefinitionResponse>> {
     let path = path_buf_from_url(&params.text_document_position_params.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let pos = try_opt!(convert::text_size_from_lsp_position(
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(pos) = convert::text_size_from_lsp_position(
         snapshot,
         file_id,
         params.text_document_position_params.position,
-    )?);
+    )?
+    else {
+        return Ok(None);
+    };
     let locations = snapshot
         .analysis_snapshot
         .goto_type_definition(FilePosition { file_id, pos })?
@@ -697,12 +764,18 @@ pub(crate) fn formatting(
     let path = path_buf_from_url(&params.text_document.uri)?;
     let (file_id, contents, api_context) = {
         let dm = snapshot.document_manager.read();
-        let file_id = try_opt!(dm.lookup_by_path_buf(&path));
-        let doc = try_opt!(dm.get(file_id));
+        let Some(file_id) = dm.lookup_by_path_buf(&path) else {
+            return Ok(None);
+        };
+        let Some(doc) = dm.get(file_id) else {
+            return Ok(None);
+        };
         let api_context = doc.info.api_context.clone();
         (file_id, doc.contents.clone(), api_context)
     };
-    let line_index = try_opt!(snapshot.analysis_snapshot.line_index(file_id)?);
+    let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
+        return Ok(None);
+    };
 
     let file_type = match api_context {
         APIContext::Build => "build",
@@ -725,7 +798,7 @@ pub(crate) fn formatting(
         .stderr(Stdio::null())
         .spawn()
     {
-        Result::Ok(child) => child,
+        Ok(child) => child,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
@@ -742,7 +815,9 @@ pub(crate) fn formatting(
         return Ok(Some(Vec::new()));
     }
     let end_offset = pesto_syntax::TextSize::from(contents.len() as u32);
-    let end = try_opt!(convert::lsp_position_from_text_size(end_offset, line_index));
+    let Some(end) = convert::lsp_position_from_text_size(end_offset, line_index) else {
+        return Ok(None);
+    };
     Ok(Some(vec![lsp_types::TextEdit {
         range: lsp_types::Range {
             start: lsp_types::Position {
@@ -795,17 +870,23 @@ pub(crate) fn prepare_call_hierarchy(
     params: lsp_types::CallHierarchyPrepareParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::CallHierarchyItem>>> {
     let path = path_buf_from_url(&params.text_document_position_params.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let pos = try_opt!(convert::text_size_from_lsp_position(
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(pos) = convert::text_size_from_lsp_position(
         snapshot,
         file_id,
         params.text_document_position_params.position,
-    )?);
-    let items = try_opt!(
-        snapshot
-            .analysis_snapshot
-            .prepare_call_hierarchy(FilePosition { file_id, pos })?
-    );
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(items) = snapshot
+        .analysis_snapshot
+        .prepare_call_hierarchy(FilePosition { file_id, pos })?
+    else {
+        return Ok(None);
+    };
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         if let Some(lsp_item) = lsp_call_hierarchy_item_from_native(snapshot, item)? {
@@ -820,17 +901,20 @@ pub(crate) fn incoming_calls(
     params: lsp_types::CallHierarchyIncomingCallsParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::CallHierarchyIncomingCall>>> {
     let path = path_buf_from_url(&params.item.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let pos = try_opt!(convert::text_size_from_lsp_position(
-        snapshot,
-        file_id,
-        params.item.selection_range.start,
-    )?);
-    let calls = try_opt!(
-        snapshot
-            .analysis_snapshot
-            .incoming_calls(FilePosition { file_id, pos })?
-    );
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(pos) =
+        convert::text_size_from_lsp_position(snapshot, file_id, params.item.selection_range.start)?
+    else {
+        return Ok(None);
+    };
+    let Some(calls) = snapshot
+        .analysis_snapshot
+        .incoming_calls(FilePosition { file_id, pos })?
+    else {
+        return Ok(None);
+    };
     let mut out = Vec::with_capacity(calls.len());
     for call in calls {
         let from_file_id = call.from.file_id;
@@ -855,18 +939,23 @@ pub(crate) fn outgoing_calls(
     params: lsp_types::CallHierarchyOutgoingCallsParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::CallHierarchyOutgoingCall>>> {
     let path = path_buf_from_url(&params.item.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let line_index = try_opt!(snapshot.analysis_snapshot.line_index(file_id)?);
-    let pos = try_opt!(convert::text_size_from_lsp_position(
-        snapshot,
-        file_id,
-        params.item.selection_range.start,
-    )?);
-    let calls = try_opt!(
-        snapshot
-            .analysis_snapshot
-            .outgoing_calls(FilePosition { file_id, pos })?
-    );
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
+        return Ok(None);
+    };
+    let Some(pos) =
+        convert::text_size_from_lsp_position(snapshot, file_id, params.item.selection_range.start)?
+    else {
+        return Ok(None);
+    };
+    let Some(calls) = snapshot
+        .analysis_snapshot
+        .outgoing_calls(FilePosition { file_id, pos })?
+    else {
+        return Ok(None);
+    };
     let mut out = Vec::with_capacity(calls.len());
     for call in calls {
         let Some(to) = lsp_call_hierarchy_item_from_native(snapshot, call.to)? else {
@@ -887,8 +976,12 @@ pub(crate) fn code_lens(
     params: lsp_types::CodeLensParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::CodeLens>>> {
     let path = path_buf_from_url(&params.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let line_index = try_opt!(snapshot.analysis_snapshot.line_index(file_id)?);
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
+        return Ok(None);
+    };
     Ok(snapshot
         .analysis_snapshot
         .code_lens(file_id)?
@@ -920,18 +1013,26 @@ pub(crate) fn linked_editing_range(
     params: lsp_types::LinkedEditingRangeParams,
 ) -> anyhow::Result<Option<lsp_types::LinkedEditingRanges>> {
     let path = path_buf_from_url(&params.text_document_position_params.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let line_index = try_opt!(snapshot.analysis_snapshot.line_index(file_id)?);
-    let pos = try_opt!(convert::text_size_from_lsp_position(
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(None);
+    };
+    let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
+        return Ok(None);
+    };
+    let Some(pos) = convert::text_size_from_lsp_position(
         snapshot,
         file_id,
         params.text_document_position_params.position,
-    )?);
-    let ranges = try_opt!(
-        snapshot
-            .analysis_snapshot
-            .linked_editing_ranges(FilePosition { file_id, pos })?
-    );
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(ranges) = snapshot
+        .analysis_snapshot
+        .linked_editing_ranges(FilePosition { file_id, pos })?
+    else {
+        return Ok(None);
+    };
     let lsp_ranges = ranges
         .into_iter()
         .filter_map(|r| convert::lsp_range_from_text_range(r, line_index))
@@ -949,13 +1050,13 @@ pub(crate) fn will_rename_files(
     let dm = snapshot.document_manager.read();
     let mut renames = Vec::new();
     for file_rename in params.files {
-        let Result::Ok(old_uri) = file_rename.old_uri.parse::<lsp_types::Uri>() else {
+        let Ok(old_uri) = file_rename.old_uri.parse::<lsp_types::Uri>() else {
             continue;
         };
-        let Result::Ok(new_uri) = file_rename.new_uri.parse::<lsp_types::Uri>() else {
+        let Ok(new_uri) = file_rename.new_uri.parse::<lsp_types::Uri>() else {
             continue;
         };
-        let (Result::Ok(old_path), Result::Ok(new_path)) =
+        let (Ok(old_path), Ok(new_path)) =
             (path_buf_from_url(&old_uri), path_buf_from_url(&new_uri))
         else {
             continue;
@@ -1001,11 +1102,9 @@ pub(crate) fn find_bazel_rules_for_file(
     snapshot: &ServerSnapshot,
     target_path: &std::path::Path,
 ) -> Vec<lsp_types::Location> {
-    use std::result::Result::Ok;
-
+    use pesto_syntax::ast;
     use pesto_syntax::ast::AstNode;
     use pesto_syntax::ast::AstToken;
-    use pesto_syntax::ast::{self};
 
     let mut same_pkg_candidates = std::collections::HashSet::new();
     let mut global_candidates = std::collections::HashSet::new();
@@ -1014,7 +1113,7 @@ pub(crate) fn find_bazel_rules_for_file(
         .file_name()
         .and_then(|n| n.to_str())
         .map(str::to_string);
-    if let Some(ref name) = file_name {
+    if let Some(name) = &file_name {
         same_pkg_candidates.insert(name.clone());
         same_pkg_candidates.insert(format!(":{name}"));
     }

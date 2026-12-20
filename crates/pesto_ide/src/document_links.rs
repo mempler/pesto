@@ -6,9 +6,9 @@ use pesto_common::ResolvedPath;
 use pesto_common::parse;
 use pesto_syntax::TextRange;
 use pesto_syntax::TextSize;
+use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstToken;
-use pesto_syntax::ast::{self};
 
 use crate::Database;
 
