@@ -303,8 +303,8 @@ The name (`y`) specifies the local name;
 if no name is given, the local name matches the quoted name.
 
 ```python
-load("module.sky", "x", "y", "z")       # assigns x, y, and z
-load("module.sky", "x", y2="y", "z")    # assigns x, y2, and z
+load("//pkg:module.bzl", "x", "y", "z")       # assigns x, y, and z
+load("//pkg:module.bzl", "x", y2="y", "z")    # assigns x, y2, and z
 "#;
 
 pub(crate) const PASS_DOCS: &str = r#"

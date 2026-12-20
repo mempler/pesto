@@ -3,7 +3,6 @@ use pesto_common::parse;
 use pesto_common::Db;
 use pesto_common::File;
 use pesto_common::FileId;
-use pesto_common::FileInfo;
 use pesto_hir::Name;
 use pesto_hir::ScopeDef;
 use pesto_hir::Semantics;
@@ -260,13 +259,7 @@ fn collect_cross_file_occurrences(
         let Some(other_file) = db.get_file(other_id) else {
             continue;
         };
-        if matches!(
-            other_file.info(db),
-            Some(FileInfo::Bazel {
-                is_external: true,
-                ..
-            })
-        ) {
+        if other_file.is_external(db) {
             continue;
         }
         let root = parse(db, other_file).syntax(db);

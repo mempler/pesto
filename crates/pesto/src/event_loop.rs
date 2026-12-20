@@ -511,20 +511,16 @@ fn collect_buildifier_diagnostics(
             return Vec::new();
         };
         let path = dm.lookup_by_file_id(file_id);
-        let api_context = doc.info.as_ref().map(|info| match info {
-            pesto_common::FileInfo::Bazel { api_context, .. } => api_context.clone(),
-        });
+        let api_context = doc.info.api_context.clone();
         (path, doc.contents.clone(), api_context)
     };
     let file_type = match api_context {
-        Some(pesto_bazel::APIContext::Build) => "build",
-        Some(
-            pesto_bazel::APIContext::Bzl
-            | pesto_bazel::APIContext::Scl
-            | pesto_bazel::APIContext::Prelude,
-        ) => "bzl",
-        Some(pesto_bazel::APIContext::Module) => "module",
-        Some(pesto_bazel::APIContext::Workspace) => "workspace",
+        pesto_bazel::APIContext::Build => "build",
+        pesto_bazel::APIContext::Bzl
+        | pesto_bazel::APIContext::Scl
+        | pesto_bazel::APIContext::Prelude => "bzl",
+        pesto_bazel::APIContext::Module => "module",
+        pesto_bazel::APIContext::Workspace => "workspace",
         _ => "default",
     };
     let buildifier_bin = snapshot

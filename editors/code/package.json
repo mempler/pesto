@@ -263,10 +263,9 @@
           "starlark"
         ],
         "extensions": [
-          ".sky",
-          ".star",
           ".bzl",
-          ".scl"
+          ".scl",
+          ".cquery"
         ],
         "filenames": [
           "BUILD",
@@ -275,7 +274,8 @@
           "REPO.bazel",
           "VENDOR.bazel",
           "WORKSPACE",
-          "WORKSPACE.bazel"
+          "WORKSPACE.bazel",
+          "WORKSPACE.bzlmod"
         ],
         "configuration": "./syntaxes/starlark.configuration.json"
       }

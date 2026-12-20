@@ -28,12 +28,6 @@ pub struct Jar(
     line_index_query,
 );
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Dialect {
-    Standard,
-    Bazel,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadItemCandidateKind {
     Directory,
@@ -66,21 +60,14 @@ pub enum ResolvedPath {
 pub trait Db: salsa::DbWithJar<Jar> {
     /// Creates a `File` in the database. This will overwrite the currently active
     /// `File` for the given `FileId`, if it exists.
-    fn create_file(
-        &mut self,
-        file_id: FileId,
-        dialect: Dialect,
-        info: Option<FileInfo>,
-        contents: String,
-    ) -> File;
+    fn create_file(&mut self, file_id: FileId, info: FileInfo, contents: String) -> File;
 
     /// Sets the contents the `File` identified by the given `FileId`. Has no affect
     /// if the file doesn't exist.
     fn update_file(&mut self, file_id: FileId, contents: String);
 
     /// Loads a file from the filesystem.
-    fn load_file(&self, path: &str, dialect: Dialect, from: FileId)
-        -> anyhow::Result<Option<File>>;
+    fn load_file(&self, path: &str, from: FileId) -> anyhow::Result<Option<File>>;
 
     /// Returns the `File` identified by the given `FileId`.
     fn get_file(&self, file_id: FileId) -> Option<File>;
@@ -91,12 +78,7 @@ pub trait Db: salsa::DbWithJar<Jar> {
         from: FileId,
     ) -> anyhow::Result<Option<Vec<LoadItemCandidate>>>;
 
-    fn resolve_path(
-        &self,
-        path: &str,
-        dialect: Dialect,
-        from: FileId,
-    ) -> anyhow::Result<Option<ResolvedPath>>;
+    fn resolve_path(&self, path: &str, from: FileId) -> anyhow::Result<Option<ResolvedPath>>;
 
     fn resolve_build_file(&self, file_id: FileId) -> Option<String>;
 
@@ -109,33 +91,26 @@ pub trait Db: salsa::DbWithJar<Jar> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum FileInfo {
-    Bazel {
-        api_context: APIContext,
-        is_external: bool,
-    },
+pub struct FileInfo {
+    pub api_context: APIContext,
+    pub is_external: bool,
 }
 
 #[salsa::input]
 pub struct File {
     pub id: FileId,
-    pub dialect: Dialect,
-    pub info: Option<FileInfo>,
+    pub info: FileInfo,
     #[return_ref]
     pub contents: String,
 }
 
 impl File {
-    pub fn api_context(&self, db: &dyn Db) -> Option<APIContext> {
-        self.info(db).map(|data| match data {
-            FileInfo::Bazel { api_context, .. } => api_context,
-        })
+    pub fn api_context(&self, db: &dyn Db) -> APIContext {
+        self.info(db).api_context
     }
 
-    pub fn is_external(&self, db: &dyn Db) -> Option<bool> {
-        self.info(db).map(|data| match data {
-            FileInfo::Bazel { is_external, .. } => is_external,
-        })
+    pub fn is_external(&self, db: &dyn Db) -> bool {
+        self.info(db).is_external
     }
 }
 

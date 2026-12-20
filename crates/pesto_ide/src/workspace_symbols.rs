@@ -1,6 +1,5 @@
 use pesto_common::Db as _;
 use pesto_common::FileId;
-use pesto_common::FileInfo;
 
 use crate::document_symbols::document_symbols;
 use crate::document_symbols::DocumentSymbol;
@@ -60,13 +59,7 @@ pub(crate) fn workspace_symbols(db: &Database, query: &str) -> Vec<WorkspaceSymb
         let Some(file) = db.get_file(file_id) else {
             continue;
         };
-        if matches!(
-            file.info(db),
-            Some(FileInfo::Bazel {
-                is_external: true,
-                ..
-            })
-        ) {
+        if file.is_external(db) {
             continue;
         }
         if let Some(symbols) = document_symbols(db, file_id) {

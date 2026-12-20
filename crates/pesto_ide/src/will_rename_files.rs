@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use pesto_common::parse;
 use pesto_common::Db as _;
 use pesto_common::FileId;
-use pesto_common::FileInfo;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstToken;
 use pesto_syntax::ast::{self};
@@ -84,13 +83,7 @@ pub(crate) fn will_rename_files(db: &Database, renames: &[(String, String)]) -> 
         let Some(file) = db.get_file(fid) else {
             continue;
         };
-        if matches!(
-            file.info(db),
-            Some(FileInfo::Bazel {
-                is_external: true,
-                ..
-            })
-        ) {
+        if file.is_external(db) {
             continue;
         }
         let current_pkg = db.resolve_file_label(fid).and_then(|label| {

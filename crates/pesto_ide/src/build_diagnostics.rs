@@ -33,13 +33,12 @@ pub(crate) fn build_diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnosti
     let Some(file) = db.get_file(file_id) else {
         return Vec::new();
     };
-    if !matches!(
-        file.info(db),
-        Some(FileInfo::Bazel {
+    if file.info(db)
+        != (FileInfo {
             api_context: APIContext::Build,
             is_external: false,
         })
-    ) {
+    {
         return Vec::new();
     }
 
@@ -160,7 +159,6 @@ pub(crate) fn build_diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnosti
 #[cfg(test)]
 mod tests {
     use pesto_bazel::APIContext;
-    use pesto_common::Dialect;
     use pesto_common::FileInfo;
     use pesto_hir::Fixture;
 
@@ -181,11 +179,10 @@ rust_binary(
     deps = [":dup", ":dup"],
 )
 "#,
-            Dialect::Bazel,
-            Some(FileInfo::Bazel {
+            FileInfo {
                 api_context: APIContext::Build,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         let diags = analysis.snapshot().diagnostics(build_id).unwrap();
@@ -208,11 +205,10 @@ rust_binary(
 rust_library(name = "priv", visibility = ["//visibility:private"])
 rust_library(name = "pub", visibility = ["//visibility:public"])
 "#,
-            Dialect::Bazel,
-            Some(FileInfo::Bazel {
+            FileInfo {
                 api_context: APIContext::Build,
                 is_external: false,
-            }),
+            },
         );
         let app_id = fixture.add_file_with_options(
             &mut analysis.db,
@@ -223,11 +219,10 @@ rust_binary(
     deps = ["//secret:priv", "//secret:pub"],
 )
 "#,
-            Dialect::Bazel,
-            Some(FileInfo::Bazel {
+            FileInfo {
                 api_context: APIContext::Build,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         let diags = analysis.snapshot().diagnostics(app_id).unwrap();

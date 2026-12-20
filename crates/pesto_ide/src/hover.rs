@@ -374,9 +374,7 @@ fn hover_module_bazel(
                 } else {
                     "module_extension"
                 };
-                if let Ok(Some(loaded)) =
-                    db.load_file(&bzl_file, pesto_common::Dialect::Bazel, file_id)
-                {
+                if let Ok(Some(loaded)) = db.load_file(&bzl_file, file_id) {
                     let sema = Semantics::new(db);
                     if let Some((_, def)) = sema
                         .scope_for_module(loaded)
@@ -1050,11 +1048,10 @@ rust_library(
     visibility = ["//visibility:public"],
 )
 "#,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Build,
                 is_external: false,
-            }),
+            },
         );
         fixture.add_file_with_options(
             &mut analysis.db,
@@ -1065,11 +1062,10 @@ rust_binary(
     deps = ["//lib:$0core"],
 )
 "#,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Build,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         let pos = fixture
@@ -1439,11 +1435,10 @@ foo(
             &mut analysis.db,
             "//:MODULE.bazel",
             r#"bazel_dep(name = "rules_$0rust", version = "0.74.0")"#,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         let (file_id, pos) = fixture.cursor_pos.unwrap();
@@ -1483,11 +1478,10 @@ foo(
 rust = use_extension("@rules_rust//rust:extensions.bzl", "ru$0st")
 use_repo(rust, "rust_toolchains")
 "#,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         let (file_id, pos) = fixture.cursor_pos.unwrap();
@@ -1506,11 +1500,10 @@ use_repo(rust, "rust_toolchains")
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 use_repo(rust, "rust_$0toolchains")
 "#,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture2);
         let (file_id2, pos2) = fixture2.cursor_pos.unwrap();
@@ -1750,11 +1743,10 @@ def public_fn():
 def _internal_fn():
     pass
 "#,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Bzl,
                 is_external: false,
-            }),
+            },
         );
         fixture.add_file_with_options(
             &mut analysis.db,
@@ -1763,11 +1755,10 @@ def _internal_fn():
 load("//:hel$0pers.bzl", "public_fn")
 public_fn()
 "#,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Bzl,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         let pos = fixture
@@ -1789,11 +1780,10 @@ public_fn()
 load("//:helpers.bzl", "public_fn")
 pub$0lic_fn()
 "#,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Bzl,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture2);
         let pos2 = fixture2

@@ -258,11 +258,7 @@ impl<'a> GotoDefinitionHandler<'a> {
         let resolved_path = self
             .sema
             .db
-            .resolve_path(
-                &value,
-                self.file.dialect(self.sema.db),
-                self.file.id(self.sema.db),
-            )
+            .resolve_path(&value, self.file.id(self.sema.db))
             .ok()??;
 
         match resolved_path {
@@ -402,10 +398,8 @@ impl<'a> GotoDefinitionHandler<'a> {
         }
         let repo = repo_name.or(dep_name)?;
         let label = format!("@{}//:MODULE.bazel", repo);
-        let dialect = self.file.dialect(self.sema.db);
         let file_id = self.file.id(self.sema.db);
-        if let Ok(Some(ResolvedPath::Source { path })) =
-            self.sema.db.resolve_path(&label, dialect, file_id)
+        if let Ok(Some(ResolvedPath::Source { path })) = self.sema.db.resolve_path(&label, file_id)
         {
             if path.try_exists().ok().unwrap_or(false) {
                 return Some(vec![LocationLink::External {
@@ -414,7 +408,7 @@ impl<'a> GotoDefinitionHandler<'a> {
                 }]);
             }
         }
-        let loaded = self.sema.db.load_file(&label, dialect, file_id).ok()??;
+        let loaded = self.sema.db.load_file(&label, file_id).ok()??;
         let range = TextRange::new(TextSize::new(0), TextSize::new(0));
         Some(vec![LocationLink::Local {
             origin_selection_range: Some(self.token.text_range()),
@@ -434,7 +428,6 @@ impl<'a> GotoDefinitionHandler<'a> {
                 .find(|r| r.range == lit_range)
                 .map(|r| (c, r))
         })?;
-        let dialect = self.file.dialect(self.sema.db);
         let file_id = self.file.id(self.sema.db);
         let lookup_repo = if call.directive == "use_repo" {
             &entry.local_name
@@ -444,7 +437,7 @@ impl<'a> GotoDefinitionHandler<'a> {
         for file_name in ["BUILD.bazel", "BUILD", "REPO.bazel"] {
             let label = format!("@{lookup_repo}//:{file_name}");
             if let Ok(Some(ResolvedPath::Source { path })) =
-                self.sema.db.resolve_path(&label, dialect, file_id)
+                self.sema.db.resolve_path(&label, file_id)
             {
                 if path.try_exists().ok().unwrap_or(false) {
                     return Some(vec![LocationLink::External {
@@ -529,11 +522,7 @@ impl<'a> GotoDefinitionHandler<'a> {
         let loaded_file = self
             .sema
             .db
-            .load_file(
-                &bzl_path,
-                self.file.dialect(self.sema.db),
-                self.file.id(self.sema.db),
-            )
+            .load_file(&bzl_path, self.file.id(self.sema.db))
             .ok()??;
         let (_, def) = self
             .sema
@@ -612,8 +601,7 @@ pub(crate) fn goto_definition(
 #[cfg(test)]
 mod tests {
     use pesto_bazel::APIContext;
-    use pesto_common::Dialect;
-    use pesto_common::FileInfo::Bazel;
+    use pesto_common::FileInfo;
     use pesto_hir::Fixture;
 
     use crate::Analysis;
@@ -918,11 +906,10 @@ FOO = 123
             r#"
 F$0OO
 "#,
-            Dialect::Bazel,
-            Some(Bazel {
+            FileInfo {
                 api_context: APIContext::Build,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         check_goto_definition_from_fixture(analysis, fixture, false);
@@ -946,11 +933,10 @@ def foo():
             r#"
 f$0oo()
 "#,
-            Dialect::Bazel,
-            Some(Bazel {
+            FileInfo {
                 api_context: APIContext::Build,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         check_goto_definition_from_fixture(analysis, fixture, false);
@@ -981,11 +967,10 @@ def java_library():
             r#"
 j$0ava_library()
 "#,
-            Dialect::Bazel,
-            Some(Bazel {
+            FileInfo {
                 api_context: APIContext::Build,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         check_goto_definition_from_fixture(analysis, fixture, false);
@@ -1009,11 +994,10 @@ my_ext = module_extension(implementation = lambda mctx: None)
             r#"
 ext = use_extension("//:ext.bzl", "my_$0ext")
 "#,
-            Dialect::Bazel,
-            Some(Bazel {
+            FileInfo {
                 api_context: APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         check_goto_definition_from_fixture(analysis, fixture, false);
@@ -1037,11 +1021,10 @@ my_ext = module_extension(implementation = lambda mctx: None)
             r#"
 ext = use_extension(extension_bzl_file = "//:ext.bzl", extension_name = "my_$0ext")
 "#,
-            Dialect::Bazel,
-            Some(Bazel {
+            FileInfo {
                 api_context: APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         check_goto_definition_from_fixture(analysis, fixture, false);
@@ -1055,21 +1038,19 @@ ext = use_extension(extension_bzl_file = "//:ext.bzl", extension_name = "my_$0ex
             &mut analysis.db,
             "@my_dep//:MODULE.bazel",
             r#"module(name = "my_dep", version = "1.0.0")"#,
-            Dialect::Bazel,
-            Some(Bazel {
+            FileInfo {
                 api_context: APIContext::Module,
                 is_external: true,
-            }),
+            },
         );
         fixture.add_file_with_options(
             &mut analysis.db,
             "MODULE.bazel",
             r#"bazel_dep(name = "my_$0dep", version = "1.0.0")"#,
-            Dialect::Bazel,
-            Some(Bazel {
+            FileInfo {
                 api_context: APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         let pos = fixture
@@ -1108,11 +1089,10 @@ rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(name = "my_tc")
 use_repo(rust, "my_$0tc")
 "#,
-            Dialect::Bazel,
-            Some(Bazel {
+            FileInfo {
                 api_context: APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         let pos = fixture
@@ -1150,11 +1130,10 @@ use_repo(rust, "my_$0tc")
 go_deps = use_extension("@bazel_gazelle//:extensions.bzl", "go_deps")
 go_deps.con$0fig(check_direct_dependencies = "error")
 "#,
-            Dialect::Bazel,
-            Some(Bazel {
+            FileInfo {
                 api_context: APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
 
         fixture.add_file_with_options(
@@ -1169,11 +1148,10 @@ go_deps = module_extension(
     },
 )
 "#,
-            Dialect::Bazel,
-            Some(Bazel {
+            FileInfo {
                 api_context: APIContext::Bzl,
                 is_external: true,
-            }),
+            },
         );
 
         loader.add_files_from_fixture(&analysis.db, &fixture);
@@ -1192,11 +1170,10 @@ go_deps = module_extension(
 ext = use_extension("@ext//:extensions.bzl", "ext")
 ext.my_tag(my_$0attr = "val")
 "#,
-            Dialect::Bazel,
-            Some(Bazel {
+            FileInfo {
                 api_context: APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
 
         fixture.add_file_with_options(
@@ -1216,11 +1193,10 @@ ext = module_extension(
     },
 )
 "#,
-            Dialect::Bazel,
-            Some(Bazel {
+            FileInfo {
                 api_context: APIContext::Bzl,
                 is_external: true,
-            }),
+            },
         );
 
         loader.add_files_from_fixture(&analysis.db, &fixture);

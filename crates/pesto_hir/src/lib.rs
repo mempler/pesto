@@ -12,7 +12,6 @@ use pesto_bazel::Builtins;
 use pesto_common::parse;
 use pesto_common::Diagnostic;
 use pesto_common::Diagnostics;
-use pesto_common::Dialect;
 use pesto_common::File;
 use pesto_common::FileId;
 use pesto_common::InFile;
@@ -112,8 +111,8 @@ const TARGET_DOC: &str = "The BUILD target for a dependency. Appears in the fiel
 
 pub trait Db: salsa::DbWithJar<Jar> + pesto_common::Db {
     fn gcx(&self) -> &GlobalContext;
-    fn set_builtin_defs(&mut self, dialect: Dialect, builtins: Builtins, rules: Builtins);
-    fn get_builtin_defs(&self, dialect: &Dialect) -> BuiltinDefs;
+    fn set_builtin_defs(&mut self, builtins: Builtins, rules: Builtins);
+    fn get_builtin_defs(&self) -> BuiltinDefs;
     fn set_bazel_prelude_file(&mut self, file_id: FileId);
     fn get_bazel_prelude_file(&self) -> Option<FileId>;
     fn set_all_workspace_targets(&mut self, targets: Vec<String>);
@@ -136,8 +135,8 @@ impl<'a> Semantics<'a> {
         Self { db }
     }
 
-    pub fn builtin_type_names(&self, dialect: Dialect) -> Vec<(String, String)> {
-        builtin_types(self.db, dialect)
+    pub fn builtin_type_names(&self) -> Vec<(String, String)> {
+        builtin_types(self.db)
             .types(self.db)
             .iter()
             .map(|(name, ty)| {
@@ -425,7 +424,7 @@ impl Type {
         match self.ty.kind() {
             TyKind::BuiltinFunction(func) => Some(func.doc(db).clone()),
             TyKind::BuiltinType(ty, _) => Some(ty.doc(db).clone()),
-            TyKind::Depset(_) => builtin_types(db, Dialect::Bazel)
+            TyKind::Depset(_) => builtin_types(db)
                 .types(db)
                 .get("depset")
                 .and_then(|ty| match ty.kind() {

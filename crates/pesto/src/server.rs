@@ -23,7 +23,6 @@ use pesto_bazel::client::BazelClient;
 use pesto_bazel::decode_builtins;
 use pesto_bazel::APIContext;
 use pesto_bazel::Builtins;
-use pesto_common::Dialect;
 use pesto_common::FileId;
 use pesto_common::FileInfo;
 use pesto_ide::Analysis;
@@ -37,7 +36,7 @@ use crate::bazel::BazelContext;
 use crate::config::ServerConfig;
 use crate::debouncer::AnalysisDebouncer;
 use crate::diagnostics::DiagnosticsManager;
-use crate::document::dialect_and_api_context_for_workspace_path;
+use crate::document::api_context_for_workspace_path;
 use crate::document::DefaultFileLoader;
 use crate::document::DocumentChangeKind;
 use crate::document::DocumentManager;
@@ -259,11 +258,10 @@ impl Server {
             let mut change = Change::default();
             change.create_file(
                 file_id,
-                Dialect::Bazel,
-                Some(FileInfo::Bazel {
+                FileInfo {
                     api_context: APIContext::Bzl,
                     is_external: false,
-                }),
+                },
                 contents,
             );
             analysis.apply_change(change);
@@ -356,22 +354,11 @@ impl Server {
             };
             match change_kind {
                 DocumentChangeKind::Create => {
-                    if matches!(
-                        document.info,
-                        Some(FileInfo::Bazel {
-                            api_context: APIContext::Prelude,
-                            ..
-                        })
-                    ) {
+                    if document.info.api_context == APIContext::Prelude {
                         prelude_file = Some(file_id)
                     }
 
-                    change.create_file(
-                        file_id,
-                        document.dialect,
-                        document.info.clone(),
-                        document.contents.clone(),
-                    );
+                    change.create_file(file_id, document.info.clone(), document.contents.clone());
                 }
                 DocumentChangeKind::Update => {
                     change.update_file(file_id, document.contents.clone());
@@ -708,10 +695,7 @@ fn collect_workspace_starlark_files(workspace: &Path) -> Vec<(PathBuf, String)> 
             continue;
         }
         let path = entry.path();
-        if !matches!(
-            dialect_and_api_context_for_workspace_path(workspace, path),
-            Some((Dialect::Bazel, Some(_)))
-        ) {
+        if api_context_for_workspace_path(workspace, path).is_none() {
             continue;
         }
         let Ok(metadata) = entry.metadata() else {

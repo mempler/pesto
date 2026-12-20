@@ -11,12 +11,10 @@ use annotate_snippets::Level;
 use annotate_snippets::Renderer;
 use annotate_snippets::Snippet;
 use anyhow::anyhow;
-use anyhow::bail;
 use clap::Args;
 use pesto_bazel::client::BazelCLI;
 use pesto_bazel::client::BazelInfo;
 use pesto_common::Diagnostic;
-use pesto_common::Dialect;
 use pesto_common::FileId;
 use pesto_common::FileInfo;
 use pesto_common::Severity;
@@ -46,9 +44,6 @@ pub(crate) struct CheckCommand {
     /// Specify patterns of files/directories to ignore.
     #[clap(long = "ignore_pattern")]
     pub(crate) ignore_patterns: Vec<String>,
-
-    #[clap(long = "ext")]
-    pub(crate) extensions: Vec<String>,
 
     /// Additional Starlark/Python stub files or directories providing builtin definitions.
     #[clap(long = "stub_paths", value_delimiter = ',')]
@@ -96,25 +91,12 @@ impl CheckCommand {
         ));
         analysis.set_module_registry(Arc::new(BcrModuleRegistry(bcr_client)));
 
-        // Strip off the leading "." from each of the specified extensions.
-        // This works better when filtering against files with .extension().
-        let extensions = self
-            .extensions
-            .iter()
-            .map(|ext| match ext.strip_prefix('.') {
-                Some(ext) => ext,
-                None => ext,
-            })
-            .chain(["star", "sky"])
-            .collect::<Vec<_>>();
-
         let checker = Checker::new(
             analysis,
             bazel_cx.info,
             interner,
             self.paths,
             self.ignore_patterns,
-            &extensions,
         )?;
         checker.report_diagnostics()
     }
@@ -168,7 +150,6 @@ impl Checker {
         interner: Arc<PathInterner>,
         paths: Vec<String>,
         ignore_patterns: Vec<String>,
-        extensions: &[&str],
     ) -> anyhow::Result<Self> {
         let mut checker = Self {
             analysis,
@@ -189,7 +170,7 @@ impl Checker {
                 let entry = entry?;
                 if entry.file_type().is_file() {
                     let is_explicit = entry.path().as_os_str().to_str() == Some(path.as_str());
-                    checker.load_file(&mut change, entry.path(), is_explicit, extensions)?;
+                    checker.load_file(&mut change, entry.path(), is_explicit)?;
                 }
             }
         }
@@ -203,45 +184,30 @@ impl Checker {
         change: &mut Change,
         path: &Path,
         is_explicit: bool,
-        extensions: &[&str],
     ) -> anyhow::Result<()> {
         let canonical_path = PathBuf::from(&path).canonicalize()?;
         if self.interner.lookup_by_path_buf(&canonical_path).is_some() {
             return Ok(());
         }
 
-        let (dialect, api_context) = match document::dialect_and_api_context_for_workspace_path(
-            &self.bazel_info.workspace,
-            &canonical_path,
-        ) {
-            Some(res) => res,
-            None => bail!("Failed to determine Starlark dialect for file: {:?}", path),
-        };
-
-        // Only process files that match any of the file extensions passed via the command line.
-        // This always includes ".star" and ".sky" files.
-        if dialect == Dialect::Standard
-            && !path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| extensions.contains(&ext))
-                .unwrap_or(false)
-        {
+        let Some(api_context) =
+            document::api_context_for_workspace_path(&self.bazel_info.workspace, &canonical_path)
+        else {
             if is_explicit {
                 self.ignored_files.insert(path.to_path_buf());
             }
             return Ok(());
-        }
+        };
 
         let contents = fs::read_to_string(&canonical_path)?;
 
-        let info = api_context.map(|api_context| FileInfo::Bazel {
+        let info = FileInfo {
             api_context,
             is_external: canonical_path.starts_with(&self.bazel_info.output_base),
-        });
+        };
 
         let file_id = self.interner.intern_path(canonical_path);
-        change.create_file(file_id, dialect, info, contents.clone());
+        change.create_file(file_id, info, contents.clone());
         self.files.insert(
             file_id,
             FileMetadata {
@@ -291,7 +257,7 @@ impl Checker {
                 "{}\n\n",
                 Renderer::styled().render(&[Group::with_title(
                     Level::WARNING
-                        .primary_title(format!("non-Starlark file {:?} was ignored", path))
+                        .primary_title(format!("non-Bazel Starlark file {:?} was ignored", path))
                 )])
             );
             num_warnings += 1;

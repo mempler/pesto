@@ -4,7 +4,6 @@ use pesto_common::parse;
 use pesto_common::Db as _;
 use pesto_common::Diagnostic;
 use pesto_common::DiagnosticTag;
-use pesto_common::Dialect;
 use pesto_common::FileId;
 use pesto_common::FileRange;
 use pesto_common::Severity;
@@ -128,7 +127,7 @@ pub(crate) fn module_diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnost
         if call.ext_name.is_empty() {
             continue;
         }
-        let Ok(Some(loaded)) = db.load_file(&call.bzl_file, Dialect::Bazel, file_id) else {
+        let Ok(Some(loaded)) = db.load_file(&call.bzl_file, file_id) else {
             continue;
         };
         let exported = sema
@@ -216,7 +215,6 @@ mod tests {
 
     use pesto_bazel::bzlmod::ModuleMetadata;
     use pesto_bazel::APIContext;
-    use pesto_common::Dialect;
     use pesto_common::FileInfo;
     use pesto_hir::Fixture;
 
@@ -267,11 +265,10 @@ bazel_dep(name = "bazel_skylib", version = "9.9.9")
 bazel_dep(name = "bazel_skylib", version = "9.9.8")
 local_path_override(module_name = "bazel_skylib", path = "../skylib")
 "#,
-            Dialect::Bazel,
-            Some(FileInfo::Bazel {
+            FileInfo {
                 api_context: APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         let diags = analysis.snapshot().diagnostics(file_id).unwrap();
@@ -308,11 +305,10 @@ local_path_override(module_name = "bazel_skylib", path = "../skylib")
             &mut analysis.db,
             "//:MODULE.bazel",
             r#"bazel_dep(name = "bazel_skylib", version = "9.9.9")"#,
-            Dialect::Bazel,
-            Some(FileInfo::Bazel {
+            FileInfo {
                 api_context: APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         let diags = analysis.snapshot().diagnostics(file_id).unwrap();
@@ -339,11 +335,10 @@ local_path_override(module_name = "bazel_skylib", path = "../skylib")
             &mut analysis.db,
             "@rules_rust//rust:extensions.bzl",
             "def real_ext():\n    pass\n",
-            Dialect::Bazel,
-            Some(FileInfo::Bazel {
+            FileInfo {
                 api_context: APIContext::Bzl,
                 is_external: true,
-            }),
+            },
         );
         let file_id = fixture.add_file_with_options(
             &mut analysis.db,
@@ -353,11 +348,10 @@ rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 bad = use_extension("@rules_rust//rust:extensions.bzl", "missing_ext")
 use_repo(rust, "rust_toolchains", "rust_toolchains", "unknown_repo")
 "#,
-            Dialect::Bazel,
-            Some(FileInfo::Bazel {
+            FileInfo {
                 api_context: APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         let diags = analysis.snapshot().diagnostics(file_id).unwrap();

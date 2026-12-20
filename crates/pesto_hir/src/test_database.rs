@@ -2,7 +2,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use pesto_bazel::APIContext;
 use pesto_bazel::Builtins;
@@ -20,14 +19,13 @@ use rustc_hash::FxHashMap;
 
 use crate::BuiltinDefs;
 use crate::Db;
-use crate::Dialect;
 use crate::GlobalContext;
 use crate::InferenceOptions;
 
 #[derive(Default)]
 #[salsa::db(pesto_common::Jar, crate::Jar)]
 pub(crate) struct TestDatabase {
-    builtin_defs: Arc<DashMap<Dialect, BuiltinDefs>>,
+    builtin_defs: Option<BuiltinDefs>,
     storage: salsa::Storage<Self>,
     files: Arc<DashMap<FileId, File>>,
     prelude_file: Option<FileId>,
@@ -38,14 +36,8 @@ pub(crate) struct TestDatabase {
 impl salsa::Database for TestDatabase {}
 
 impl pesto_common::Db for TestDatabase {
-    fn create_file(
-        &mut self,
-        file_id: FileId,
-        dialect: Dialect,
-        info: Option<FileInfo>,
-        contents: String,
-    ) -> File {
-        let file = File::new(self, file_id, dialect, info, contents);
+    fn create_file(&mut self, file_id: FileId, info: FileInfo, contents: String) -> File {
+        let file = File::new(self, file_id, info, contents);
         self.files.insert(file_id, file);
         file
     }
@@ -56,17 +48,14 @@ impl pesto_common::Db for TestDatabase {
         }
     }
 
-    fn load_file(
-        &self,
-        _path: &str,
-        _dialect: Dialect,
-        _from: FileId,
-    ) -> anyhow::Result<Option<File>> {
+    fn load_file(&self, _path: &str, _from: FileId) -> anyhow::Result<Option<File>> {
         Ok(Some(File::new(
             self,
             FileId(0),
-            Dialect::Standard,
-            None,
+            FileInfo {
+                api_context: APIContext::Bzl,
+                is_external: false,
+            },
             String::new(),
         )))
     }
@@ -83,12 +72,7 @@ impl pesto_common::Db for TestDatabase {
         Ok(None)
     }
 
-    fn resolve_path(
-        &self,
-        _path: &str,
-        _dialect: Dialect,
-        _from: FileId,
-    ) -> anyhow::Result<Option<ResolvedPath>> {
+    fn resolve_path(&self, _path: &str, _from: FileId) -> anyhow::Result<Option<ResolvedPath>> {
         Ok(None)
     }
 
@@ -106,26 +90,18 @@ impl pesto_common::Db for TestDatabase {
 }
 
 impl crate::Db for TestDatabase {
-    fn set_builtin_defs(&mut self, dialect: Dialect, builtins: Builtins, rules: Builtins) {
-        let defs = match self.builtin_defs.entry(dialect) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                entry.insert(BuiltinDefs::new(self, builtins, rules));
-                return;
-            }
-        };
-        defs.set_builtins(self).to(builtins);
+    fn set_builtin_defs(&mut self, builtins: Builtins, rules: Builtins) {
+        if let Some(defs) = self.builtin_defs {
+            defs.set_builtins(self).to(builtins);
+            defs.set_rules(self).to(rules);
+        } else {
+            self.builtin_defs = Some(BuiltinDefs::new(self, builtins, rules));
+        }
     }
 
-    fn get_builtin_defs(&self, dialect: &Dialect) -> BuiltinDefs {
+    fn get_builtin_defs(&self) -> BuiltinDefs {
         self.builtin_defs
-            .get(dialect)
-            .map(|defs| *defs)
-            .unwrap_or(BuiltinDefs::new(
-                self,
-                Builtins::default(),
-                Builtins::default(),
-            ))
+            .unwrap_or_else(|| BuiltinDefs::new(self, Builtins::default(), Builtins::default()))
     }
 
     fn set_bazel_prelude_file(&mut self, file_id: FileId) {
@@ -182,7 +158,6 @@ impl TestDatabaseBuilder {
             ..Default::default()
         };
         db.set_builtin_defs(
-            Dialect::Bazel,
             make_test_builtins(self.functions, self.globals, self.types),
             Builtins::default(),
         );
@@ -212,7 +187,6 @@ impl Fixture {
         let globals = vec![("attr", "attr")];
         let types = vec![FixtureType::new("attr", vec![], vec!["int", "string"])];
         db.set_builtin_defs(
-            Dialect::Bazel,
             make_test_builtins(functions, globals, types),
             Builtins::default(),
         );
@@ -233,11 +207,10 @@ impl Fixture {
             db,
             path,
             contents,
-            Dialect::Bazel,
-            Some(FileInfo::Bazel {
+            FileInfo {
                 api_context: APIContext::Bzl,
                 is_external: false,
-            }),
+            },
         )
     }
 
@@ -246,11 +219,10 @@ impl Fixture {
             db,
             "tools/build_rules/prelude_bazel",
             contents,
-            Dialect::Bazel,
-            Some(FileInfo::Bazel {
+            FileInfo {
                 api_context: APIContext::Prelude,
                 is_external: false,
-            }),
+            },
         );
         db.set_bazel_prelude_file(file_id);
         file_id
@@ -261,15 +233,14 @@ impl Fixture {
         db: &mut dyn Db,
         path: impl AsRef<Path>,
         contents: &str,
-        dialect: Dialect,
-        info: Option<FileInfo>,
+        info: FileInfo,
     ) -> FileId {
         let fixture = FixtureFile::parse(contents);
         let file_id = FileId(self.next_file_id);
         self.next_file_id += 1;
         self.path_to_file_id
             .insert(path.as_ref().to_path_buf(), file_id);
-        db.create_file(file_id, dialect, info, fixture.contents);
+        db.create_file(file_id, info, fixture.contents);
 
         if let Some(cursor_pos) = fixture.cursor_pos {
             if self.cursor_pos.is_some() {

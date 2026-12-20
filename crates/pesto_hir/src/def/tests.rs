@@ -4,7 +4,6 @@ use pesto_bazel::env::make_build_builtins;
 use pesto_bazel::env::make_bzl_builtins;
 use pesto_bazel::APIContext;
 use pesto_common::Db as _;
-use pesto_common::Dialect;
 use pesto_common::FileId;
 use pesto_common::FileInfo;
 use pesto_test_util::FixtureFile;
@@ -24,11 +23,10 @@ fn check_scope_full(fixture: &str, expected: &[&str], prelude: Option<&str>) {
     let fixture = FixtureFile::parse(fixture);
     let file = test_db.create_file(
         file_id,
-        Dialect::Bazel,
-        Some(FileInfo::Bazel {
+        FileInfo {
             api_context: APIContext::Build,
             is_external: false,
-        }),
+        },
         fixture.contents,
     );
 
@@ -36,11 +34,10 @@ fn check_scope_full(fixture: &str, expected: &[&str], prelude: Option<&str>) {
         let prelude_file_id = FileId(1);
         test_db.create_file(
             prelude_file_id,
-            Dialect::Bazel,
-            Some(FileInfo::Bazel {
+            FileInfo {
                 api_context: APIContext::Prelude,
                 is_external: false,
-            }),
+            },
             prelude.to_string(),
         );
         test_db.set_bazel_prelude_file(prelude_file_id);

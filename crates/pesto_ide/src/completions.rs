@@ -4,7 +4,6 @@ use std::collections::HashSet;
 
 use pesto_bazel::APIContext;
 use pesto_common::Db as _;
-use pesto_common::Dialect;
 use pesto_common::FileId;
 use pesto_common::LoadItemCandidateKind;
 use pesto_hir::Db;
@@ -448,7 +447,7 @@ pub(crate) fn completions(
             }
             let sema = Semantics::new(db);
             if let Some(file) = db.get_file(file_id) {
-                for (name, doc) in sema.builtin_type_names(file.dialect(db)) {
+                for (name, doc) in sema.builtin_type_names() {
                     if seen.insert(name.clone()) {
                         items.push(CompletionItem {
                             label: name,
@@ -850,7 +849,7 @@ pub(crate) fn completions(
         }) => {
             let edit_range = bzlmod::inner_string_range(&text);
             let sema = Semantics::new(db);
-            let loaded_file = db.load_file(&bzl_file, Dialect::Bazel, file_id).ok()??;
+            let loaded_file = db.load_file(&bzl_file, file_id).ok()??;
             let scope = sema.scope_for_module(loaded_file);
             for (name, def) in scope.exports() {
                 if name.as_str().starts_with('_') || !def.is_user_defined() {
@@ -1092,7 +1091,7 @@ fn add_auto_import_completions(db: &Database, file_id: FileId, items: &mut Vec<C
     };
     if !matches!(
         file.api_context(db),
-        Some(APIContext::Build | APIContext::Bzl | APIContext::Scl)
+        APIContext::Build | APIContext::Bzl | APIContext::Scl
     ) {
         return;
     }
@@ -1125,7 +1124,7 @@ fn add_auto_import_completions(db: &Database, file_id: FileId, items: &mut Vec<C
         };
         if !matches!(
             other_file.api_context(db),
-            Some(APIContext::Bzl | APIContext::Scl)
+            APIContext::Bzl | APIContext::Scl
         ) {
             continue;
         }
@@ -1409,7 +1408,7 @@ fn add_keywords(items: &mut Vec<CompletionItem>, is_in_def: bool, is_in_for: boo
 }
 
 fn module_directive_snippet(db: &dyn Db, file_id: FileId, name: &str) -> Option<&'static str> {
-    if db.get_file(file_id)?.api_context(db) != Some(APIContext::Module) {
+    if db.get_file(file_id)?.api_context(db) != APIContext::Module {
         return None;
     }
     Some(match name {
@@ -1459,7 +1458,7 @@ fn maybe_str_context(
 
         if db
             .get_file(file_id)
-            .is_some_and(|f| f.api_context(db) == Some(APIContext::Module))
+            .is_some_and(|f| f.api_context(db) == APIContext::Module)
         {
             if let Some(kind) = bzlmod::classify_module_string(root, &expr, text.clone()) {
                 return Some(match kind {
@@ -1541,7 +1540,7 @@ fn maybe_str_context(
         if !value.starts_with('@')
             && db
                 .get_file(file_id)
-                .is_some_and(|f| f.api_context(db) == Some(APIContext::Build))
+                .is_some_and(|f| f.api_context(db) == APIContext::Build)
         {
             let enclosing_kw = expr
                 .syntax()
@@ -1662,7 +1661,7 @@ impl CompletionContext {
                 .parent()
                 .map(|node| matches!(node.kind(), MODULE | SUITE))
                 .unwrap_or(true);
-            let extension_proxy_bindings = if file.api_context(db) == Some(APIContext::Module) {
+            let extension_proxy_bindings = if file.api_context(db) == APIContext::Module {
                 let is_proxy_arg = name_ref
                     .syntax()
                     .parent()
@@ -2053,21 +2052,19 @@ label = "//foo/bar:b$0"
             &mut analysis.db,
             "//pkg:BUILD.bazel",
             "rust_library(name = \"indexed_lib\")\n",
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Build,
                 is_external: false,
-            }),
+            },
         );
         fixture.add_file_with_options(
             &mut analysis.db,
             "//app:BUILD.bazel",
             "rust_binary(name = \"app\", deps = [\"//pkg:$0\"])\n",
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Build,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         let pos = fixture
@@ -2167,11 +2164,10 @@ my_r$0
             &mut analysis.db,
             "//:MODULE.bazel",
             r#"bazel_dep(name = "ru$0", version = "0.74.0")"#,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         let pos_name = fixture.cursor_pos.unwrap().1;
         loader.add_files_from_fixture(&analysis.db, &fixture);
@@ -2195,11 +2191,10 @@ my_r$0
             &mut analysis.db,
             "//:ver.MODULE.bazel",
             r#"bazel_dep(name = "rules_rust", version = "0.7$0")"#,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         let pos_ver = fixture2.cursor_pos.unwrap().1;
         loader.add_files_from_fixture(&analysis.db, &fixture2);
@@ -2230,11 +2225,10 @@ my_r$0
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 use_repo(rust, "$0")
 "#,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         let pos_repo = fixture3.cursor_pos.unwrap().1;
         loader.add_files_from_fixture(&analysis.db, &fixture3);
@@ -2280,11 +2274,10 @@ def _impl(ctx):
 
 my_ext = _impl
 "#,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Bzl,
                 is_external: true,
-            }),
+            },
         );
         let mod_id = fixture.add_file_with_options(
             &mut analysis.db,
@@ -2296,11 +2289,10 @@ rust.toolchain(name = "custom_tc")
 use_repo(rust, "rust_toolchains")
 register_toolchains("")
 "#,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         let pos_empty_bzl = fixture.cursor_pos.unwrap().1;
         loader.add_files_from_fixture(&analysis.db, &fixture);
@@ -2325,11 +2317,10 @@ register_toolchains("")
             &mut analysis.db,
             "//:sym.MODULE.bazel",
             sym_code,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         let pos_sym = pesto_syntax::TextSize::from(sym_code.rfind('"').unwrap() as u32);
         loader.add_files_from_fixture(&analysis.db, &fixture);
@@ -2357,11 +2348,10 @@ use_repo(rust, "rust_toolchains", "")
             &mut analysis.db,
             "//:ur.MODULE.bazel",
             ur_code,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         let pos_ur = pesto_syntax::TextSize::from(ur_code.rfind('"').unwrap() as u32);
         loader.add_files_from_fixture(&analysis.db, &fixture);
@@ -2390,11 +2380,10 @@ use_repo(r)
             &mut analysis.db,
             "//:proxy.MODULE.bazel",
             proxy_code,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         let pos_proxy = pesto_syntax::TextSize::from(proxy_code.rfind(')').unwrap() as u32);
         loader.add_files_from_fixture(&analysis.db, &fixture);
@@ -2427,11 +2416,10 @@ register_toolchains("")
             &mut analysis.db,
             "//:tc.MODULE.bazel",
             tc_code,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         let pos_tc = pesto_syntax::TextSize::from(tc_code.rfind('"').unwrap() as u32);
         loader.add_files_from_fixture(&analysis.db, &fixture);
@@ -2464,11 +2452,10 @@ def f(a: $0):
             &mut analysis.db,
             "defs.bzl",
             code,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Bzl,
                 is_external: false,
-            }),
+            },
         );
         let (_, pos) = fixture.cursor_pos.unwrap();
         let items = analysis
@@ -2503,7 +2490,6 @@ def f(a: $0):
             fn load_file(
                 &self,
                 _path: &str,
-                _dialect: pesto_common::Dialect,
                 _from: crate::FileId,
             ) -> anyhow::Result<Option<crate::LoadFileResult>> {
                 Ok(None)
@@ -2511,7 +2497,6 @@ def f(a: $0):
             fn resolve_path(
                 &self,
                 _path: &str,
-                _dialect: pesto_common::Dialect,
                 _from: crate::FileId,
             ) -> anyhow::Result<Option<pesto_common::ResolvedPath>> {
                 Ok(None)
@@ -2519,7 +2504,6 @@ def f(a: $0):
             fn list_load_candidates(
                 &self,
                 _path: &str,
-                _dialect: pesto_common::Dialect,
                 _from: crate::FileId,
             ) -> anyhow::Result<Option<Vec<pesto_common::LoadItemCandidate>>> {
                 Ok(None)
@@ -2547,11 +2531,10 @@ def f(a: $0):
         let mut change = crate::Change::default();
         change.create_file(
             file_id,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Build,
                 is_external: false,
-            }),
+            },
             clean,
         );
         analysis.apply_change(change);
@@ -2602,22 +2585,20 @@ def f(a: $0):
             &mut analysis.db,
             "//:main.bzl",
             "my_$0",
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Bzl,
                 is_external: false,
-            }),
+            },
         );
         let (_, pos) = fixture.cursor_pos.unwrap();
         fixture.add_file_with_options(
             &mut analysis.db,
             "//:defs.bzl",
             "def my_helper():\n    pass\n\ndef _private_helper():\n    pass\n",
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Bzl,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         let items = analysis

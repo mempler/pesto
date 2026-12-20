@@ -89,7 +89,7 @@ pub(crate) fn document_symbols(db: &Database, file_id: FileId) -> Option<Vec<Doc
             })
         })
         .collect();
-    if file.api_context(db) == Some(APIContext::Build) {
+    if file.api_context(db) == APIContext::Build {
         add_target_symbols(db, file, &mut symbols);
     }
 
@@ -140,7 +140,6 @@ mod tests {
     use expect_test::expect;
     use expect_test::Expect;
     use pesto_bazel::APIContext;
-    use pesto_common::Dialect;
     use pesto_common::FileInfo;
     use pesto_hir::Fixture;
 
@@ -153,11 +152,10 @@ mod tests {
             &mut analysis.db,
             "BUILD.bazel",
             input,
-            Dialect::Bazel,
-            Some(FileInfo::Bazel {
+            FileInfo {
                 api_context: APIContext::Build,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
 

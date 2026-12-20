@@ -106,18 +106,16 @@ pub(crate) enum ModuleStringKind {
 
 pub(crate) fn is_module_file(db: &Database, file_id: FileId) -> bool {
     db.get_file(file_id)
-        .is_some_and(|file| file.api_context(db) == Some(APIContext::Module))
+        .is_some_and(|file| file.api_context(db) == APIContext::Module)
 }
 
 pub(crate) fn is_non_external_module_file(db: &Database, file_id: FileId) -> bool {
     db.get_file(file_id).is_some_and(|file| {
-        matches!(
-            file.info(db),
-            Some(FileInfo::Bazel {
+        file.info(db)
+            == FileInfo {
                 api_context: APIContext::Module,
                 is_external: false,
-            })
-        )
+            }
     })
 }
 

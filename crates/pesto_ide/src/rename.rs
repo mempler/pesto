@@ -267,21 +267,19 @@ foo()
             &mut analysis.db,
             "//lib:BUILD.bazel",
             "rust_library(name = \"l$0ib\")\n",
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Build,
                 is_external: false,
-            }),
+            },
         );
         let app_id = fixture.add_file_with_options(
             &mut analysis.db,
             "//app:BUILD.bazel",
             app_src,
-            pesto_common::Dialect::Bazel,
-            Some(pesto_common::FileInfo::Bazel {
+            pesto_common::FileInfo {
                 api_context: pesto_bazel::APIContext::Build,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
 

@@ -346,7 +346,6 @@ foo(1, target)
         use pesto_bazel::bzlmod::ModuleMetadata;
         use pesto_bazel::bzlmod::ResolvedModuleVersion;
         use pesto_bazel::APIContext;
-        use pesto_common::Dialect;
         use pesto_common::FileInfo;
         use pesto_hir::Fixture;
 
@@ -400,11 +399,10 @@ bazel_dep(name = "c", version = "1.0.0")
             &mut analysis.db,
             "//:MODULE.bazel",
             code,
-            Dialect::Bazel,
-            Some(FileInfo::Bazel {
+            FileInfo {
                 api_context: APIContext::Module,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         let hints = analysis

@@ -57,14 +57,15 @@ This builds the executable and copies it to `<repository_root>/editors/code/bin/
 Install the [zed-starlark](https://github.com/zaucy/zed-starlark) extension.
 
 ### Neovim via nvim-lspconfig
-Make sure you've installed and configured [nvim-lspconfig](https://github.com/neovim/nvim-lspconfig) in a way that works for you.
-
-Install using homebrew as described above, then do the following in your init.lua:
+Make sure you've installed and configured [nvim-lspconfig](https://github.com/neovim/nvim-lspconfig) in a way that works for you, then add `pesto` to your `init.lua`:
 ```lua
-require("lspconfig").starpls.setup { }
+vim.lsp.config("pesto", {
+  cmd = { "pesto", "server" },
+  filetypes = { "bzl" },
+  root_markers = { "MODULE.bazel", "WORKSPACE", "WORKSPACE.bazel" },
+})
+vim.lsp.enable("pesto")
 ```
-
-You can see the config info [here](https://github.com/neovim/nvim-lspconfig/blob/master/lua/lspconfig/configs/starpls.lua).
 
 ## Tips and Tricks
 
@@ -173,7 +174,6 @@ my_rule(
 - Projects
     - [x] Type inference across multiple files
     - [x] `load` support
-        - [x] Relative paths
         - [x] Bazel workspace
     - [x] Bazel external repositories
     - [ ] Nested local repositories
@@ -190,7 +190,7 @@ my_rule(
 Steps to get up and running:
 1. Run `pnpm install` in `editors/code`.
 2. Open VSCode, `Run and Debug > Run Extension (Debug Build)`.
-3. In the extension development host, open a `.star` file and enjoy syntax highlighting and error messages!
+3. In the extension development host, open a `.bzl` or `BUILD.bazel` file and enjoy syntax highlighting and error messages!
 
 ## Known Issues
 

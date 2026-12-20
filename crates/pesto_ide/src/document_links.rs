@@ -121,7 +121,6 @@ fn is_bazel_label(s: &str) -> bool {
 
 pub(crate) fn document_links(db: &Database, file_id: FileId) -> Option<Vec<DocumentLink>> {
     let file = db.get_file(file_id)?;
-    let dialect = file.dialect(db);
     let parse = parse(db, file);
     let root = parse.syntax(db);
     let mut links = Vec::new();
@@ -131,7 +130,7 @@ pub(crate) fn document_links(db: &Database, file_id: FileId) -> Option<Vec<Docum
         if !force && !is_bazel_label(&value) {
             return None;
         }
-        let resolved = db.resolve_path(&value, dialect, file_id).ok()??;
+        let resolved = db.resolve_path(&value, file_id).ok()??;
         let target = match resolved {
             ResolvedPath::Source { path } => DocumentLinkTarget::Path(path),
             ResolvedPath::BuildTarget { build_file, .. } => DocumentLinkTarget::FileId(build_file),
@@ -153,7 +152,7 @@ pub(crate) fn document_links(db: &Database, file_id: FileId) -> Option<Vec<Docum
         } else if let Some(lit) = ast::LiteralExpr::cast(node) {
             if let ast::LiteralKind::String(str_tok) = lit.kind() {
                 if let Some(label) = bazel_dep_repo_label(&lit) {
-                    if let Ok(Some(resolved)) = db.resolve_path(&label, dialect, file_id) {
+                    if let Ok(Some(resolved)) = db.resolve_path(&label, file_id) {
                         if let Some((value, offset)) = str_tok.value_and_offset() {
                             let target = match resolved {
                                 ResolvedPath::Source { path } => DocumentLinkTarget::Path(path),

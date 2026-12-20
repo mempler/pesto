@@ -12,7 +12,6 @@ use pesto_bazel::APIContext;
 use pesto_bazel::Builtins;
 use pesto_common::Db;
 use pesto_common::Diagnostic;
-use pesto_common::Dialect;
 use pesto_common::File;
 use pesto_common::FileId;
 use pesto_common::FileInfo;
@@ -99,7 +98,7 @@ pub type FileEdits = Vec<(FileId, Vec<TextEdit>)>;
 
 #[salsa::db(pesto_common::Jar, pesto_hir::Jar)]
 pub(crate) struct Database {
-    builtin_defs: Arc<DashMap<Dialect, BuiltinDefs>>,
+    builtin_defs: Option<BuiltinDefs>,
     storage: salsa::Storage<Self>,
     files: Arc<DashMap<FileId, File>>,
     loader: Arc<dyn FileLoader>,
@@ -115,12 +114,8 @@ impl Database {
         let _guard = gcx.cancel();
         for (file_id, change) in changes {
             match change {
-                FileChange::Create {
-                    dialect,
-                    info,
-                    contents,
-                } => {
-                    self.create_file(file_id, dialect, info, contents);
+                FileChange::Create { info, contents } => {
+                    self.create_file(file_id, info, contents);
                 }
                 FileChange::Update { contents } => {
                     self.update_file(file_id, contents);
@@ -135,7 +130,7 @@ impl salsa::Database for Database {}
 impl salsa::ParallelDatabase for Database {
     fn snapshot(&self) -> salsa::Snapshot<Self> {
         salsa::Snapshot::new(Database {
-            builtin_defs: self.builtin_defs.clone(),
+            builtin_defs: self.builtin_defs,
             files: self.files.clone(),
             gcx: self.gcx.clone(),
             loader: self.loader.clone(),
@@ -148,14 +143,8 @@ impl salsa::ParallelDatabase for Database {
 }
 
 impl pesto_common::Db for Database {
-    fn create_file(
-        &mut self,
-        file_id: FileId,
-        dialect: Dialect,
-        info: Option<FileInfo>,
-        contents: String,
-    ) -> File {
-        let file = File::new(self, file_id, dialect, info, contents);
+    fn create_file(&mut self, file_id: FileId, info: FileInfo, contents: String) -> File {
+        let file = File::new(self, file_id, info, contents);
         self.files.insert(file_id, file);
         file
     }
@@ -166,13 +155,8 @@ impl pesto_common::Db for Database {
         }
     }
 
-    fn load_file(
-        &self,
-        path: &str,
-        dialect: Dialect,
-        from: FileId,
-    ) -> anyhow::Result<Option<File>> {
-        let res = match self.loader.load_file(path, dialect, from)? {
+    fn load_file(&self, path: &str, from: FileId) -> anyhow::Result<Option<File>> {
+        let res = match self.loader.load_file(path, from)? {
             Some(res) => res,
             None => return Ok(None),
         };
@@ -181,7 +165,6 @@ impl pesto_common::Db for Database {
             Entry::Vacant(entry) => *entry.insert(File::new(
                 self,
                 res.file_id,
-                dialect,
                 res.info,
                 res.contents.unwrap_or_default(),
             )),
@@ -197,20 +180,11 @@ impl pesto_common::Db for Database {
         path: &str,
         from: FileId,
     ) -> anyhow::Result<Option<Vec<LoadItemCandidate>>> {
-        let dialect = match self.get_file(from) {
-            Some(file) => file.dialect(self),
-            None => return Ok(None),
-        };
-        self.loader.list_load_candidates(path, dialect, from)
+        self.loader.list_load_candidates(path, from)
     }
 
-    fn resolve_path(
-        &self,
-        path: &str,
-        dialect: Dialect,
-        from: FileId,
-    ) -> anyhow::Result<Option<ResolvedPath>> {
-        let mut resolved_path = match self.loader.resolve_path(path, dialect, from)? {
+    fn resolve_path(&self, path: &str, from: FileId) -> anyhow::Result<Option<ResolvedPath>> {
+        let mut resolved_path = match self.loader.resolve_path(path, from)? {
             Some(resolved_path) => resolved_path,
             None => return Ok(None),
         };
@@ -225,11 +199,10 @@ impl pesto_common::Db for Database {
                 entry.insert(File::new(
                     self,
                     build_file,
-                    Dialect::Bazel,
-                    Some(FileInfo::Bazel {
+                    FileInfo {
                         api_context: APIContext::Build,
                         is_external: false,
-                    }),
+                    },
                     contents.take().unwrap_or_default(),
                 ));
             }
@@ -252,26 +225,18 @@ impl pesto_common::Db for Database {
 }
 
 impl pesto_hir::Db for Database {
-    fn set_builtin_defs(&mut self, dialect: Dialect, builtins: Builtins, rules: Builtins) {
-        let defs = match self.builtin_defs.entry(dialect) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                entry.insert(BuiltinDefs::new(self, builtins, rules));
-                return;
-            }
-        };
-        defs.set_builtins(self).to(builtins);
+    fn set_builtin_defs(&mut self, builtins: Builtins, rules: Builtins) {
+        if let Some(defs) = self.builtin_defs {
+            defs.set_builtins(self).to(builtins);
+            defs.set_rules(self).to(rules);
+        } else {
+            self.builtin_defs = Some(BuiltinDefs::new(self, builtins, rules));
+        }
     }
 
-    fn get_builtin_defs(&self, dialect: &Dialect) -> BuiltinDefs {
+    fn get_builtin_defs(&self) -> BuiltinDefs {
         self.builtin_defs
-            .get(dialect)
-            .map(|defs| *defs)
-            .unwrap_or(BuiltinDefs::new(
-                self,
-                Builtins::default(),
-                Builtins::default(),
-            ))
+            .unwrap_or_else(|| BuiltinDefs::new(self, Builtins::default(), Builtins::default()))
     }
 
     fn set_bazel_prelude_file(&mut self, file_id: FileId) {
@@ -297,14 +262,8 @@ impl pesto_hir::Db for Database {
 
 #[derive(Debug)]
 enum FileChange {
-    Create {
-        dialect: Dialect,
-        info: Option<FileInfo>,
-        contents: String,
-    },
-    Update {
-        contents: String,
-    },
+    Create { info: FileInfo, contents: String },
+    Update { contents: String },
 }
 
 /// A batch of changes to be applied to the database. For now, this consists simply of a map of changed file IDs to
@@ -315,21 +274,9 @@ pub struct Change {
 }
 
 impl Change {
-    pub fn create_file(
-        &mut self,
-        file_id: FileId,
-        dialect: Dialect,
-        info: Option<FileInfo>,
-        contents: String,
-    ) {
-        self.changed_files.push((
-            file_id,
-            FileChange::Create {
-                dialect,
-                info,
-                contents,
-            },
-        ))
+    pub fn create_file(&mut self, file_id: FileId, info: FileInfo, contents: String) {
+        self.changed_files
+            .push((file_id, FileChange::Create { info, contents }))
     }
 
     pub fn update_file(&mut self, file_id: FileId, contents: String) {
@@ -347,7 +294,7 @@ impl Analysis {
     pub fn new(loader: Arc<dyn FileLoader>, options: InferenceOptions) -> Self {
         Self {
             db: Database {
-                builtin_defs: Default::default(),
+                builtin_defs: None,
                 files: Default::default(),
                 gcx: Arc::new(GlobalContext::new(options)),
                 storage: Default::default(),
@@ -370,7 +317,7 @@ impl Analysis {
     }
 
     pub fn set_builtin_defs(&mut self, builtins: Builtins, rules: Builtins) {
-        self.db.set_builtin_defs(Dialect::Bazel, builtins, rules);
+        self.db.set_builtin_defs(builtins, rules);
     }
 
     pub fn set_bazel_prelude_file(&mut self, file_id: FileId) {
@@ -606,33 +553,21 @@ pub struct FilePosition {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadFileResult {
     pub file_id: FileId,
-    pub dialect: Dialect,
-    pub info: Option<FileInfo>,
+    pub info: FileInfo,
     pub contents: Option<String>,
 }
 
 /// A trait for loading a path and listing its exported symbols.
 pub trait FileLoader: Send + Sync + 'static {
-    fn resolve_path(
-        &self,
-        path: &str,
-        dialect: Dialect,
-        from: FileId,
-    ) -> anyhow::Result<Option<ResolvedPath>>;
+    fn resolve_path(&self, path: &str, from: FileId) -> anyhow::Result<Option<ResolvedPath>>;
 
-    /// Open the Starlark file corresponding to the given `path` and of the given `Dialect`.
-    fn load_file(
-        &self,
-        path: &str,
-        dialect: Dialect,
-        from: FileId,
-    ) -> anyhow::Result<Option<LoadFileResult>>;
+    /// Open the Bazel Starlark file corresponding to the given `path`.
+    fn load_file(&self, path: &str, from: FileId) -> anyhow::Result<Option<LoadFileResult>>;
 
-    /// Returns a list of Starlark modules that can be loaded from the given `path`.
+    /// Returns a list of Bazel Starlark modules that can be loaded from the given `path`.
     fn list_load_candidates(
         &self,
         path: &str,
-        dialect: Dialect,
         from: FileId,
     ) -> anyhow::Result<Option<Vec<LoadItemCandidate>>>;
 
@@ -733,7 +668,6 @@ impl SimpleFileLoader {
                 path.to_string_lossy().to_string(),
                 LoadFileResult {
                     file_id: *file_id,
-                    dialect: file.dialect(db),
                     info: file.info(db),
                     contents: Some(file.contents(db).clone()),
                 },
@@ -744,30 +678,19 @@ impl SimpleFileLoader {
 
 #[cfg(test)]
 impl FileLoader for SimpleFileLoader {
-    fn resolve_path(
-        &self,
-        path: &str,
-        _dialect: Dialect,
-        _from: FileId,
-    ) -> anyhow::Result<Option<ResolvedPath>> {
+    fn resolve_path(&self, path: &str, _from: FileId) -> anyhow::Result<Option<ResolvedPath>> {
         Ok(self.0.get(path).map(|_| ResolvedPath::Source {
             path: PathBuf::from(path),
         }))
     }
 
-    fn load_file(
-        &self,
-        path: &str,
-        _dialect: Dialect,
-        _from: FileId,
-    ) -> anyhow::Result<Option<LoadFileResult>> {
+    fn load_file(&self, path: &str, _from: FileId) -> anyhow::Result<Option<LoadFileResult>> {
         Ok(self.0.get(path).map(|res| res.clone()))
     }
 
     fn list_load_candidates(
         &self,
         _path: &str,
-        _dialect: Dialect,
         _from: FileId,
     ) -> anyhow::Result<Option<Vec<LoadItemCandidate>>> {
         Ok(None)

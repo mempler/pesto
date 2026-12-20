@@ -3255,10 +3255,8 @@ impl TyContext<'_> {
                         _ => None,
                     };
                     if let Some(ctx_name) = ctx_name {
-                        if let Some(ty) = builtin_types(self.db, file.dialect(self.db))
-                            .types(self.db)
-                            .get(ctx_name)
-                            .cloned()
+                        if let Some(ty) =
+                            builtin_types(self.db).types(self.db).get(ctx_name).cloned()
                         {
                             out.push(ty);
                         }
@@ -3878,12 +3876,10 @@ impl TyContext<'_> {
         let callee_ty = self.infer_expr(file, call_expr_id);
         match callee_ty.kind() {
             TyKind::Rule(rule) if num_params == 1 && param_idx == 0 => {
-                let ty = builtin_types(self.db, file.dialect(self.db))
-                    .types(self.db)
-                    .get(match rule.kind {
-                        RuleKind::Build => "ctx",
-                        RuleKind::Repository => "repository_ctx",
-                    })?;
+                let ty = builtin_types(self.db).types(self.db).get(match rule.kind {
+                    RuleKind::Build => "ctx",
+                    RuleKind::Repository => "repository_ctx",
+                })?;
                 match (ty.kind(), &rule.attrs) {
                     (TyKind::BuiltinType(ty, _), Some(attrs)) => Some(
                         TyKind::BuiltinType(
@@ -3898,9 +3894,7 @@ impl TyContext<'_> {
             TyKind::Aspect(aspect) => match param_idx {
                 0 => Some(Ty::target()),
                 1 => {
-                    let ty = builtin_types(self.db, file.dialect(self.db))
-                        .types(self.db)
-                        .get("ctx")?;
+                    let ty = builtin_types(self.db).types(self.db).get("ctx")?;
                     match (ty.kind(), &aspect.attrs) {
                         (TyKind::BuiltinType(ty, _), Some(attrs)) => Some(
                             TyKind::BuiltinType(
@@ -3914,15 +3908,13 @@ impl TyContext<'_> {
                 }
                 _ => None,
             },
-            TyKind::ModuleExtension(_) if param_idx == 0 => {
-                builtin_types(self.db, file.dialect(self.db))
-                    .types(self.db)
-                    .get("module_ctx")
-                    .cloned()
-            }
+            TyKind::ModuleExtension(_) if param_idx == 0 => builtin_types(self.db)
+                .types(self.db)
+                .get("module_ctx")
+                .cloned(),
             TyKind::Subrule(subrule) => {
                 if param_idx == 0 {
-                    builtin_types(self.db, file.dialect(self.db))
+                    builtin_types(self.db)
                         .types(self.db)
                         .get("subrule_ctx")
                         .cloned()
@@ -4109,10 +4101,7 @@ impl TyContext<'_> {
         }
 
         let module = load_stmt.module(self.db);
-        let res = match self
-            .db
-            .load_file(module, file.dialect(self.db), file.id(self.db))
-        {
+        let res = match self.db.load_file(module, file.id(self.db)) {
             Ok(Some(loaded_file)) => Some(loaded_file),
             Ok(None) => return None,
             Err(err) => {

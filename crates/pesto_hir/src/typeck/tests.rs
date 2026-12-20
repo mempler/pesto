@@ -7,7 +7,6 @@ use itertools::Itertools;
 use pesto_bazel::APIContext;
 use pesto_common::parse;
 use pesto_common::Db as _;
-use pesto_common::Dialect;
 use pesto_common::FileId;
 use pesto_common::FileInfo;
 use pesto_syntax::ast::AstNode;
@@ -136,11 +135,10 @@ fn check_infer_with_options(input: &str, expect: Expect, options: InferenceOptio
     let file_id = FileId(0);
     let file = db.create_file(
         file_id,
-        Dialect::Bazel,
-        Some(FileInfo::Bazel {
+        FileInfo {
             api_context: APIContext::Bzl,
             is_external: false,
-        }),
+        },
         input.to_string(),
     );
     let root = parse(&db, file).syntax(&db);
@@ -2649,20 +2647,18 @@ fn test_scl_and_vendor_api_context() {
 
     let scl_file = db.create_file(
         FileId(0),
-        Dialect::Bazel,
-        Some(FileInfo::Bazel {
+        FileInfo {
             api_context: APIContext::Scl,
             is_external: false,
-        }),
+        },
         "x = len([1, 2])\ny = rule()\n".to_string(),
     );
     let vendor_file = db.create_file(
         FileId(1),
-        Dialect::Bazel,
-        Some(FileInfo::Bazel {
+        FileInfo {
             api_context: APIContext::Vendor,
             is_external: false,
-        }),
+        },
         "ignore(\"@foo\")\n".to_string(),
     );
     let sema = crate::Semantics::new(&db);
@@ -2918,11 +2914,10 @@ with_stardoc
     let mut db = builder.build();
     let file = db.create_file(
         FileId(0),
-        Dialect::Bazel,
-        Some(FileInfo::Bazel {
+        FileInfo {
             api_context: APIContext::Bzl,
             is_external: false,
-        }),
+        },
         code.to_string(),
     );
     let sema = crate::Semantics::new(&db);
@@ -2972,11 +2967,10 @@ fn test_format_function_in_diagnostic_no_deadlock() {
     let mut db = TestDatabaseBuilder::default().build();
     let file = db.create_file(
         FileId(0),
-        Dialect::Bazel,
-        Some(FileInfo::Bazel {
+        FileInfo {
             api_context: APIContext::Bzl,
             is_external: false,
-        }),
+        },
         "def foo(x = 1):\n    return x\n\ny = [foo] + 1\n".to_string(),
     );
     let diags = db.gcx.with_tcx(&db, |tcx| tcx.diagnostics_for_file(file));
@@ -3106,11 +3100,10 @@ def compound_and_alias(srcs = None, copts = [], deps = [], extra_srcs = [], cond
 
     let file = db.create_file(
         FileId(0),
-        Dialect::Bazel,
-        Some(FileInfo::Bazel {
+        FileInfo {
             api_context: APIContext::Bzl,
             is_external: false,
-        }),
+        },
         code.to_string(),
     );
     let sema = crate::Semantics::new(&db);
@@ -3206,11 +3199,10 @@ kw_only(123)
 
     let file = db.create_file(
         FileId(0),
-        Dialect::Bazel,
-        Some(FileInfo::Bazel {
+        FileInfo {
             api_context: APIContext::Bzl,
             is_external: false,
-        }),
+        },
         code.to_string(),
     );
     let sema = crate::Semantics::new(&db);
@@ -3341,11 +3333,10 @@ def mut_examples():
 
     let file = db.create_file(
         FileId(0),
-        Dialect::Bazel,
-        Some(FileInfo::Bazel {
+        FileInfo {
             api_context: APIContext::Bzl,
             is_external: false,
-        }),
+        },
         code.to_string(),
     );
     let sema = crate::Semantics::new(&db);
@@ -3650,11 +3641,10 @@ f1 = s.field1
     let mut db = TestDatabaseBuilder::default().build();
     let file = db.create_file(
         FileId(0),
-        Dialect::Bazel,
-        Some(FileInfo::Bazel {
+        FileInfo {
             api_context: APIContext::Module,
             is_external: false,
-        }),
+        },
         r#"
 flag_alias(name = "foo", starlark_flag = "//defs:foo")
 bazel_dep(name = "rules_cc", version = "0.1.0", repo_name = None)
@@ -3705,11 +3695,10 @@ r = f(1)
 "#;
     let file = db.create_file(
         FileId(0),
-        Dialect::Bazel,
-        Some(FileInfo::Bazel {
+        FileInfo {
             api_context: APIContext::Bzl,
             is_external: false,
-        }),
+        },
         src.to_string(),
     );
     let diagnostics = db.gcx.with_tcx(&db, |tcx| tcx.diagnostics_for_file(file));
@@ -3735,11 +3724,10 @@ fn test_return_type_checking() {
     let mut db = TestDatabaseBuilder::default().build();
     let file = db.create_file(
         FileId(0),
-        Dialect::Bazel,
-        Some(FileInfo::Bazel {
+        FileInfo {
             api_context: APIContext::Bzl,
             is_external: false,
-        }),
+        },
         r#"
 def bad() -> int:
     return "oops"

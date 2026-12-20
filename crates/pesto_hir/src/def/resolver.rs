@@ -128,7 +128,7 @@ impl<'a> Resolver<'a> {
         let mut def = None;
 
         // Check prelude if this is a BUILD file.
-        if self.file.api_context(self.db) == Some(APIContext::Build) {
+        if self.file.api_context(self.db) == APIContext::Build {
             def = self
                 .db
                 .get_bazel_prelude_file()
@@ -150,8 +150,8 @@ impl<'a> Resolver<'a> {
     }
 
     fn resolve_name_in_builtin_globals(&self, name: &Name) -> Option<ScopeDef> {
-        let api_context = self.file.api_context(self.db)?;
-        let globals = builtin_globals(self.db, self.file.dialect(self.db));
+        let api_context = self.file.api_context(self.db);
+        let globals = builtin_globals(self.db);
         let resolve_in_api_globals = |api_globals: &APIGlobals| {
             api_globals
                 .functions
@@ -187,7 +187,7 @@ impl<'a> Resolver<'a> {
     }
 
     pub(crate) fn names(&self) -> FxHashMap<Name, ScopeDef> {
-        let builtin_globals = builtin_globals(self.db, self.file.dialect(self.db));
+        let builtin_globals = builtin_globals(self.db);
 
         // Add names from this module.
         let mut names = self.module_names();
@@ -197,13 +197,10 @@ impl<'a> Resolver<'a> {
             names.insert(key.clone(), ScopeDef::IntrinsicFunction(*func));
         }
 
-        let api_context = match self.file.api_context(self.db) {
-            Some(api_context) => api_context,
-            None => return names,
-        };
+        let api_context = self.file.api_context(self.db);
 
         // If this is a BUILD file, add names from the prelude.
-        if api_context == APIContext::Build && self.file.is_external(self.db) == Some(false) {
+        if api_context == APIContext::Build && !self.file.is_external(self.db) {
             if let Some(prelude_file) = self
                 .db
                 .get_bazel_prelude_file()

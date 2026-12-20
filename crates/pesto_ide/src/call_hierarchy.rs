@@ -4,7 +4,6 @@ use pesto_common::parse;
 use pesto_common::Db as _;
 use pesto_common::File;
 use pesto_common::FileId;
-use pesto_common::FileInfo;
 use pesto_hir::Callable;
 use pesto_hir::Name;
 use pesto_hir::ScopeDef;
@@ -176,13 +175,7 @@ pub(crate) fn incoming_calls(
         let Some(file) = db.get_file(fid) else {
             continue;
         };
-        if matches!(
-            file.info(db),
-            Some(FileInfo::Bazel {
-                is_external: true,
-                ..
-            })
-        ) {
+        if file.is_external(db) {
             continue;
         }
         let root = parse(db, file).syntax(db);

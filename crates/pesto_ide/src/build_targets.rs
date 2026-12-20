@@ -109,13 +109,12 @@ fn leading_comment_doc(source: &str, stmt_start: TextSize) -> Option<String> {
 
 pub(crate) fn targets_in_build_file(db: &Database, file_id: FileId) -> Option<BuildFileTargets> {
     let file = db.get_file(file_id)?;
-    if !matches!(
-        file.info(db),
-        Some(FileInfo::Bazel {
+    if file.info(db)
+        != (FileInfo {
             api_context: APIContext::Build,
             is_external: false,
         })
-    ) {
+    {
         return None;
     }
 
@@ -367,13 +366,12 @@ pub(crate) fn find_target_in_workspace(
         let Some(file) = db.get_file(fid) else {
             continue;
         };
-        if !matches!(
-            file.info(db),
-            Some(FileInfo::Bazel {
+        if file.info(db)
+            != (FileInfo {
                 api_context: APIContext::Build,
                 is_external: false,
             })
-        ) {
+        {
             continue;
         }
         if db.resolve_build_file(fid).as_deref() != Some(pkg) {
@@ -427,13 +425,11 @@ pub(crate) fn target_at_position(
             .name()
             .and_then(|n| n.name())
             .is_some_and(|t| t.text() == "name")
-            && matches!(
-                file.info(db),
-                Some(FileInfo::Bazel {
+            && file.info(db)
+                == (FileInfo {
                     api_context: APIContext::Build,
                     is_external: false,
                 })
-            )
         {
             if let Some(bf) = targets_in_build_file(db, file_id) {
                 if bf.targets.iter().any(|t| t.name == value.as_ref()) {
@@ -461,10 +457,10 @@ pub(crate) fn find_target_references(
         let Some(file) = db.get_file(fid) else {
             continue;
         };
-        let Some(FileInfo::Bazel {
+        let FileInfo {
             api_context,
             is_external: false,
-        }) = file.info(db)
+        } = file.info(db)
         else {
             continue;
         };
@@ -535,7 +531,6 @@ pub(crate) fn find_target_references(
 #[cfg(test)]
 mod tests {
     use pesto_bazel::APIContext;
-    use pesto_common::Dialect;
     use pesto_common::FileInfo;
     use pesto_hir::Fixture;
 
@@ -613,11 +608,10 @@ rust_library(
 
 rust_library(name = "other")
 "#,
-            Dialect::Bazel,
-            Some(FileInfo::Bazel {
+            FileInfo {
                 api_context: APIContext::Build,
                 is_external: false,
-            }),
+            },
         );
         let app_id = fixture.add_file_with_options(
             &mut analysis.db,
@@ -628,11 +622,10 @@ rust_binary(
     deps = ["//lib", "//lib:lib"],
 )
 "#,
-            Dialect::Bazel,
-            Some(FileInfo::Bazel {
+            FileInfo {
                 api_context: APIContext::Build,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
 

@@ -20,7 +20,6 @@ use pesto_bazel::APIContext;
 use pesto_bazel::Label;
 use pesto_bazel::ParseError;
 use pesto_bazel::{self};
-use pesto_common::Dialect;
 use pesto_common::FileId;
 use pesto_common::FileInfo;
 use pesto_common::LoadItemCandidate;
@@ -59,21 +58,14 @@ impl From<Option<i32>> for DocumentSource {
 /// or from the editor.
 pub(crate) struct Document {
     pub(crate) contents: String,
-    pub(crate) dialect: Dialect,
-    pub(crate) info: Option<FileInfo>,
+    pub(crate) info: FileInfo,
     pub(crate) source: DocumentSource,
 }
 
 impl Document {
-    fn new(
-        contents: String,
-        dialect: Dialect,
-        info: Option<FileInfo>,
-        version: Option<i32>,
-    ) -> Self {
+    fn new(contents: String, info: FileInfo, version: Option<i32>) -> Self {
         Self {
             contents,
-            dialect,
             info,
             source: version.into(),
         }
@@ -113,21 +105,16 @@ impl DocumentManager {
         // Create/update the document with the given contents.
         self.has_closed_or_opened_documents = true;
         let (ws_root, is_external) = self.workspace_for_path(&path);
-        let (dialect, info) = match dialect_and_api_context_for_workspace_path(&ws_root, &path) {
-            Some((dialect, api_context)) => (
-                dialect,
-                api_context.map(|api_context| FileInfo::Bazel {
-                    api_context,
-                    is_external,
-                }),
-            ),
-            None => return,
+        let Some(api_context) = api_context_for_workspace_path(&ws_root, &path) else {
+            return;
+        };
+        let info = FileInfo {
+            api_context,
+            is_external,
         };
         let file_id = self.path_interner.intern_path(path);
-        self.documents.insert(
-            file_id,
-            Document::new(contents, dialect, info, Some(version)),
-        );
+        self.documents
+            .insert(file_id, Document::new(contents, info, Some(version)));
         self.changed_file_ids
             .push((file_id, DocumentChangeKind::Create));
     }
@@ -149,13 +136,7 @@ impl DocumentManager {
         self.documents
             .iter()
             .filter_map(|(&file_id, doc)| {
-                if matches!(
-                    doc.info,
-                    Some(FileInfo::Bazel {
-                        api_context: APIContext::Build,
-                        ..
-                    })
-                ) {
+                if doc.info.api_context == APIContext::Build {
                     let path = self.path_interner.lookup_by_file_id(file_id);
                     Some((file_id, path, doc.contents.clone()))
                 } else {
@@ -214,15 +195,12 @@ impl DocumentManager {
 
     pub(crate) fn load_disk_file(&mut self, path: PathBuf, contents: String) {
         let (ws_root, is_external) = self.workspace_for_path(&path);
-        let (dialect, info) = match dialect_and_api_context_for_workspace_path(&ws_root, &path) {
-            Some((dialect, api_context)) => (
-                dialect,
-                api_context.map(|api_context| FileInfo::Bazel {
-                    api_context,
-                    is_external,
-                }),
-            ),
-            None => return,
+        let Some(api_context) = api_context_for_workspace_path(&ws_root, &path) else {
+            return;
+        };
+        let info = FileInfo {
+            api_context,
+            is_external,
         };
         let file_id = self.path_interner.intern_path(path);
         if let Some(doc) = self.documents.get_mut(&file_id) {
@@ -236,7 +214,7 @@ impl DocumentManager {
             }
         } else {
             self.documents
-                .insert(file_id, Document::new(contents, dialect, info, None));
+                .insert(file_id, Document::new(contents, info, None));
             self.changed_file_ids
                 .push((file_id, DocumentChangeKind::Create));
         }
@@ -570,16 +548,7 @@ impl DefaultFileLoader {
 }
 
 impl FileLoader for DefaultFileLoader {
-    fn resolve_path(
-        &self,
-        path: &str,
-        dialect: Dialect,
-        from: FileId,
-    ) -> anyhow::Result<Option<ResolvedPath>> {
-        if dialect != Dialect::Bazel {
-            return Ok(None);
-        }
-
+    fn resolve_path(&self, path: &str, from: FileId) -> anyhow::Result<Option<ResolvedPath>> {
         // Parse the load path as a Bazel label.
         let label = match Label::parse(path) {
             Ok(label) => label,
@@ -619,74 +588,51 @@ impl FileLoader for DefaultFileLoader {
         Ok(Some(res))
     }
 
-    fn load_file(
-        &self,
-        path: &str,
-        dialect: Dialect,
-        from: FileId,
-    ) -> anyhow::Result<Option<LoadFileResult>> {
-        let (path, info, canonical_repo) = match dialect {
-            Dialect::Standard => {
-                // Find the importing file's directory.
-                let mut from_path = self.interner.lookup_by_file_id(from);
-                assert!(from_path.pop());
-
-                // Resolve the given path relative to the importing file's directory.
-                (from_path.join(path).canonicalize()?, None, None)
-            }
-            Dialect::Bazel => {
-                // Parse the load path as a Bazel label.
-                let label = match Label::parse(path) {
-                    Ok(label) => label,
-                    Err(err) => {
-                        self.maybe_fetch_repo_for_label(&err.partial, from);
-                        return Err(anyhow!("error parsing label: {}", err.err));
-                    }
-                };
-
-                // Only .bzl and .scl files can be loaded.
-                let is_scl = label.target().ends_with(".scl");
-                if !label.target().ends_with(".bzl") && !is_scl {
-                    self.maybe_fetch_repo_for_label(&label, from);
-                    bail!("cannot load a non-bzl file");
-                }
-
-                let repo_kind = label.kind();
-                let (resolved_path, canonical_repo) =
-                    match self.read_cache_result(&repo_kind, path, from) {
-                        Some(path) => (path, None),
-                        None => {
-                            let res = try_opt!(self.resolve_label(&label, from)?);
-                            let resolved_path = res.resolved_path.join(label.target());
-                            self.record_cache_result(&repo_kind, path, from, resolved_path.clone());
-                            (resolved_path, res.canonical_repo)
-                        }
-                    };
-
-                // Compute `is_external` before canonicalizing so vendored external repos keep
-                // their external classification even when symlinks resolve into the workspace.
-                let is_external = !resolved_path.starts_with(&self.info.read().workspace);
-                let resolved_path = resolved_path.canonicalize().unwrap_or(resolved_path);
-                let api_context = if is_scl {
-                    APIContext::Scl
-                } else {
-                    APIContext::Bzl
-                };
-                (
-                    resolved_path,
-                    Some(FileInfo::Bazel {
-                        api_context,
-                        is_external,
-                    }),
-                    canonical_repo,
-                )
+    fn load_file(&self, path: &str, from: FileId) -> anyhow::Result<Option<LoadFileResult>> {
+        // Parse the load path as a Bazel label.
+        let label = match Label::parse(path) {
+            Ok(label) => label,
+            Err(err) => {
+                self.maybe_fetch_repo_for_label(&err.partial, from);
+                return Err(anyhow!("error parsing label: {}", err.err));
             }
         };
 
-        let (file_id, contents) = self.maybe_intern_file(path, from, canonical_repo)?;
+        // Only .bzl and .scl files can be loaded.
+        let is_scl = label.target().ends_with(".scl");
+        if !label.target().ends_with(".bzl") && !is_scl {
+            self.maybe_fetch_repo_for_label(&label, from);
+            bail!("cannot load a non-bzl file");
+        }
+
+        let repo_kind = label.kind();
+        let (resolved_path, canonical_repo) = match self.read_cache_result(&repo_kind, path, from) {
+            Some(path) => (path, None),
+            None => {
+                let res = try_opt!(self.resolve_label(&label, from)?);
+                let resolved_path = res.resolved_path.join(label.target());
+                self.record_cache_result(&repo_kind, path, from, resolved_path.clone());
+                (resolved_path, res.canonical_repo)
+            }
+        };
+
+        // Compute `is_external` before canonicalizing so vendored external repos keep
+        // their external classification even when symlinks resolve into the workspace.
+        let is_external = !resolved_path.starts_with(&self.info.read().workspace);
+        let resolved_path = resolved_path.canonicalize().unwrap_or(resolved_path);
+        let api_context = if is_scl {
+            APIContext::Scl
+        } else {
+            APIContext::Bzl
+        };
+        let info = FileInfo {
+            api_context,
+            is_external,
+        };
+
+        let (file_id, contents) = self.maybe_intern_file(resolved_path, from, canonical_repo)?;
         Ok(Some(LoadFileResult {
             file_id,
-            dialect,
             info,
             contents,
         }))
@@ -695,185 +641,143 @@ impl FileLoader for DefaultFileLoader {
     fn list_load_candidates(
         &self,
         path: &str,
-        dialect: Dialect,
         from: FileId,
     ) -> anyhow::Result<Option<Vec<LoadItemCandidate>>> {
         let from_path = self.interner.lookup_by_file_id(from);
-        match dialect {
-            Dialect::Standard => {
-                let from_dir = from_path.parent().unwrap();
-                let has_trailing_slash = path.ends_with(MAIN_SEPARATOR);
-                let mut path = from_dir.join(path);
-                if !has_trailing_slash && !path.pop() {
-                    return Ok(None);
-                }
+        // Determine the loading file's workspace root and package.
+        let (mut root, package) = try_opt!(pesto_bazel::resolve_workspace(&from_path)?);
+        let (label, err) = match Label::parse(path) {
+            Ok(label) => (label, None),
+            Err(PartialParse { partial, err }) => (partial, Some(err)),
+        };
 
-                let path = path.canonicalize()?;
-                let mut candidates = vec![];
-                let readdir = fs::read_dir(path)?;
+        let (workspace, workspace_name, external_output_base, bzlmod_enabled) = {
+            let info = self.info.read();
+            (
+                info.workspace.clone(),
+                info.workspace_name.clone(),
+                info.external_output_base.clone(),
+                info.bzlmod_enabled,
+            )
+        };
 
-                for entry in readdir {
-                    let entry = entry?;
-                    let file_type = entry.file_type()?;
-                    if file_type.is_file() {
-                        if let Some(name) = entry.file_name().to_str() {
-                            if name.ends_with(".star") || name.ends_with(".sky") {
-                                candidates.push(LoadItemCandidate {
-                                    kind: LoadItemCandidateKind::File,
-                                    path: name.to_string(),
-                                    replace_trailing_slash: false,
-                                })
-                            }
-                        }
-                    }
-                }
-
-                Ok(Some(candidates))
-            }
-            Dialect::Bazel => {
-                // Determine the loading file's workspace root and package.
-                let (mut root, package) = try_opt!(pesto_bazel::resolve_workspace(
-                    self.interner.lookup_by_file_id(from),
-                )?);
-                let (label, err) = match Label::parse(path) {
-                    Ok(label) => (label, None),
-                    Err(PartialParse { partial, err }) => (partial, Some(err)),
-                };
-
-                let (workspace, workspace_name, external_output_base, bzlmod_enabled) = {
-                    let info = self.info.read();
-                    (
-                        info.workspace.clone(),
-                        info.workspace_name.clone(),
-                        info.external_output_base.clone(),
-                        info.bzlmod_enabled,
-                    )
-                };
-
-                if !label.has_leading_slashes()
-                    && !label.is_relative()
-                    && err != Some(ParseError::InvalidRepo)
-                {
-                    return Ok(match label.kind() {
-                        RepoKind::Apparent if bzlmod_enabled => Some(
-                            self.bazel_client
-                                .repo_mapping_keys("")?
-                                .into_iter()
-                                .map(|repo| LoadItemCandidate {
-                                    kind: LoadItemCandidateKind::Directory,
-                                    path: repo.to_string(),
-                                    replace_trailing_slash: false,
-                                })
-                                .collect(),
-                        ),
-                        RepoKind::Canonical | RepoKind::Apparent => Some(
-                            fs::read_dir(&external_output_base)?
-                                .filter_map(|entry| {
-                                    let entry = entry.ok()?;
-                                    entry.file_type().ok()?.is_dir().then(|| LoadItemCandidate {
-                                        kind: LoadItemCandidateKind::Directory,
-                                        path: entry.file_name().to_string_lossy().to_string(),
-                                        replace_trailing_slash: false,
-                                    })
-                                })
-                                .chain(workspace_name.as_ref().map(|name| LoadItemCandidate {
-                                    kind: LoadItemCandidateKind::Directory,
-                                    path: name.clone(),
-                                    replace_trailing_slash: false,
-                                }))
-                                .collect(),
-                        ),
-                        _ => None,
-                    });
-                }
-
-                let mut canonical_repo_for_fetch = None;
-                match label.kind() {
-                    RepoKind::Apparent if bzlmod_enabled => {
-                        let from_repo = try_opt!(self.repo_for_path(&from_path));
-                        let canonical_repo = try_opt!(self
-                            .bazel_client
-                            .resolve_repo_from_mapping(label.repo(), &from_repo)?);
-                        root = if canonical_repo.is_empty() {
-                            workspace.clone()
-                        } else {
-                            canonical_repo_for_fetch = Some(canonical_repo.clone());
-                            external_output_base.join(canonical_repo)
-                        };
-                    }
-                    RepoKind::Canonical | RepoKind::Apparent => {
-                        root = if workspace_name.as_deref() == Some(label.repo())
-                            || label.repo().is_empty()
-                        {
-                            workspace.clone()
-                        } else {
-                            canonical_repo_for_fetch = Some(label.repo().to_string());
-                            external_output_base.join(label.repo())
-                        };
-                    }
-                    RepoKind::Current => {}
-                }
-
-                let res = match err {
-                    Some(ParseError::EmptyPackage) => {
-                        // An empty package usually indicates that the user is about to
-                        // starting typing the package name.
-                        read_dir_packages_and_targets(root.clone(), false).map(Some)
-                    }
-
-                    Some(ParseError::EmptyTarget) => {
-                        // Same logic as above, but for the target.
-                        read_dir_targets(if label.is_relative() {
-                            package
-                        } else {
-                            root.join(label.package())
+        if !label.has_leading_slashes()
+            && !label.is_relative()
+            && err != Some(ParseError::InvalidRepo)
+        {
+            return Ok(match label.kind() {
+                RepoKind::Apparent if bzlmod_enabled => Some(
+                    self.bazel_client
+                        .repo_mapping_keys("")?
+                        .into_iter()
+                        .map(|repo| LoadItemCandidate {
+                            kind: LoadItemCandidateKind::Directory,
+                            path: repo.to_string(),
+                            replace_trailing_slash: false,
                         })
-                        .map(Some)
-                    }
+                        .collect(),
+                ),
+                RepoKind::Canonical | RepoKind::Apparent => Some(
+                    fs::read_dir(&external_output_base)?
+                        .filter_map(|entry| {
+                            let entry = entry.ok()?;
+                            entry.file_type().ok()?.is_dir().then(|| LoadItemCandidate {
+                                kind: LoadItemCandidateKind::Directory,
+                                path: entry.file_name().to_string_lossy().to_string(),
+                                replace_trailing_slash: false,
+                            })
+                        })
+                        .chain(workspace_name.as_ref().map(|name| LoadItemCandidate {
+                            kind: LoadItemCandidateKind::Directory,
+                            path: name.clone(),
+                            replace_trailing_slash: false,
+                        }))
+                        .collect(),
+                ),
+                _ => None,
+            });
+        }
 
-                    Some(ParseError::InvalidPackageEndingSlash) | None => {
-                        // TODO(withered-magic): Handle targets like in `//foo:bar/baz.bzl`.
-                        if label.is_relative() {
-                            // If the label is relative, check for target candidates in the current package.
-                            read_dir_targets(package).map(Some)
-                        } else if !label.target().is_empty() && !label.has_target_shorthand() {
-                            // Check for target candidates in the label's package.
-                            let package_dir = root.join(label.package());
-                            let (target_dir, _) =
-                                try_opt!(strip_slashes_or_pop_dir(label.target()));
-                            read_dir_targets(package_dir.join(target_dir)).map(Some)
-                        } else {
-                            // Otherwise, find package candidates.
-                            let (package_dir, has_trailing_slash) =
-                                try_opt!(strip_slashes_or_pop_dir(label.package()));
-                            read_dir_packages_and_targets(
-                                root.join(package_dir),
-                                has_trailing_slash,
-                            )
-                            .map(Some)
-                        }
-                    }
-
-                    _ => {
-                        // Don't offer completions for any other parsing errors.
-                        Ok(None)
-                    }
+        let mut canonical_repo_for_fetch = None;
+        match label.kind() {
+            RepoKind::Apparent if bzlmod_enabled => {
+                let from_repo = try_opt!(self.repo_for_path(&from_path));
+                let canonical_repo = try_opt!(self
+                    .bazel_client
+                    .resolve_repo_from_mapping(label.repo(), &from_repo)?);
+                root = if canonical_repo.is_empty() {
+                    workspace.clone()
+                } else {
+                    canonical_repo_for_fetch = Some(canonical_repo.clone());
+                    external_output_base.join(canonical_repo)
                 };
-                if res.is_err() {
-                    if let Some(repo) = canonical_repo_for_fetch {
-                        if !root.try_exists().ok().unwrap_or_default() {
-                            let _ = self.fetch_repo_sender.send(Task::FetchExternalRepoRequest(
-                                FetchExternalRepoRequest {
-                                    file_id: from,
-                                    repo,
-                                },
-                            ));
-                        }
-                    }
+            }
+            RepoKind::Canonical | RepoKind::Apparent => {
+                root = if workspace_name.as_deref() == Some(label.repo()) || label.repo().is_empty()
+                {
+                    workspace.clone()
+                } else {
+                    canonical_repo_for_fetch = Some(label.repo().to_string());
+                    external_output_base.join(label.repo())
+                };
+            }
+            RepoKind::Current => {}
+        }
+
+        let res = match err {
+            Some(ParseError::EmptyPackage) => {
+                // An empty package usually indicates that the user is about to
+                // starting typing the package name.
+                read_dir_packages_and_targets(root.clone(), false).map(Some)
+            }
+
+            Some(ParseError::EmptyTarget) => {
+                // Same logic as above, but for the target.
+                read_dir_targets(if label.is_relative() {
+                    package
+                } else {
+                    root.join(label.package())
+                })
+                .map(Some)
+            }
+
+            Some(ParseError::InvalidPackageEndingSlash) | None => {
+                // TODO(withered-magic): Handle targets like in `//foo:bar/baz.bzl`.
+                if label.is_relative() {
+                    // If the label is relative, check for target candidates in the current package.
+                    read_dir_targets(package).map(Some)
+                } else if !label.target().is_empty() && !label.has_target_shorthand() {
+                    // Check for target candidates in the label's package.
+                    let package_dir = root.join(label.package());
+                    let (target_dir, _) = try_opt!(strip_slashes_or_pop_dir(label.target()));
+                    read_dir_targets(package_dir.join(target_dir)).map(Some)
+                } else {
+                    // Otherwise, find package candidates.
+                    let (package_dir, has_trailing_slash) =
+                        try_opt!(strip_slashes_or_pop_dir(label.package()));
+                    read_dir_packages_and_targets(root.join(package_dir), has_trailing_slash)
+                        .map(Some)
                 }
-                res
+            }
+
+            _ => {
+                // Don't offer completions for any other parsing errors.
+                Ok(None)
+            }
+        };
+        if res.is_err() {
+            if let Some(repo) = canonical_repo_for_fetch {
+                if !root.try_exists().ok().unwrap_or_default() {
+                    let _ = self.fetch_repo_sender.send(Task::FetchExternalRepoRequest(
+                        FetchExternalRepoRequest {
+                            file_id: from,
+                            repo,
+                        },
+                    ));
+                }
             }
         }
+        res
     }
 
     fn resolve_build_file(&self, file_id: FileId) -> Option<String> {
@@ -1036,36 +940,31 @@ fn strip_slashes_or_pop_dir(input: &str) -> Option<(PathBuf, bool)> {
     })
 }
 
-pub(crate) fn dialect_and_api_context_for_workspace_path(
+pub(crate) fn api_context_for_workspace_path(
     workspace: impl AsRef<Path>,
     path: impl AsRef<Path>,
-) -> Option<(Dialect, Option<APIContext>)> {
+) -> Option<APIContext> {
     let path = path.as_ref();
     let basename = path.file_name().and_then(|name| name.to_str())?;
-    Some(match basename {
-        "REPO.bazel" => (Dialect::Bazel, Some(APIContext::Repo)),
-        "VENDOR.bazel" => (Dialect::Bazel, Some(APIContext::Vendor)),
-        "MODULE.bazel" => (Dialect::Bazel, Some(APIContext::Module)),
-        path if path.ends_with(".MODULE.bazel") => (Dialect::Bazel, Some(APIContext::Module)),
-        "WORKSPACE" | "WORKSPACE.bazel" | "WORKSPACE.bzlmod" => {
-            (Dialect::Bazel, Some(APIContext::Workspace))
-        }
-        path if pesto_bazel::is_build_file_name(path) => (Dialect::Bazel, Some(APIContext::Build)),
+    match basename {
+        "REPO.bazel" => Some(APIContext::Repo),
+        "VENDOR.bazel" => Some(APIContext::Vendor),
+        "MODULE.bazel" => Some(APIContext::Module),
+        path if path.ends_with(".MODULE.bazel") => Some(APIContext::Module),
+        "WORKSPACE" | "WORKSPACE.bazel" | "WORKSPACE.bzlmod" => Some(APIContext::Workspace),
+        path if pesto_bazel::is_build_file_name(path) => Some(APIContext::Build),
         path if path.ends_with(".cquery") || path.ends_with(".query.bzl") => {
-            (Dialect::Bazel, Some(APIContext::Cquery))
+            Some(APIContext::Cquery)
         }
         _ => match path.extension().and_then(|ext| ext.to_str()) {
-            Some("bzl") => (Dialect::Bazel, Some(APIContext::Bzl)),
-            Some("scl") => (Dialect::Bazel, Some(APIContext::Scl)),
-            _ => {
-                if path == workspace.as_ref().join("tools/build_rules/prelude_bazel") {
-                    (Dialect::Bazel, Some(APIContext::Prelude))
-                } else {
-                    (Dialect::Standard, None)
-                }
+            Some("bzl") => Some(APIContext::Bzl),
+            Some("scl") => Some(APIContext::Scl),
+            _ if path == workspace.as_ref().join("tools/build_rules/prelude_bazel") => {
+                Some(APIContext::Prelude)
             }
+            _ => None,
         },
-    })
+    }
 }
 
 #[cfg(test)]
@@ -1094,14 +993,18 @@ mod tests {
             "/workspace/pkg/foo.BUILD.bazel",
         ] {
             assert_eq!(
-                dialect_and_api_context_for_workspace_path(workspace, path),
-                Some((Dialect::Bazel, Some(APIContext::Build))),
+                api_context_for_workspace_path(workspace, path),
+                Some(APIContext::Build),
                 "{path}",
             );
         }
         assert_eq!(
-            dialect_and_api_context_for_workspace_path(workspace, "/workspace/pkg/BUILDING"),
-            Some((Dialect::Standard, None))
+            api_context_for_workspace_path(workspace, "/workspace/pkg/BUILDING"),
+            None,
+        );
+        assert_eq!(
+            api_context_for_workspace_path(workspace, "/workspace/pkg/foo.star"),
+            None,
         );
     }
 }

@@ -5,7 +5,6 @@ use std::process::Stdio;
 use anyhow::anyhow;
 use anyhow::Ok;
 use pesto_bazel::APIContext;
-use pesto_common::FileInfo;
 use pesto_ide::CallHierarchyItem;
 use pesto_ide::CodeActionKind;
 use pesto_ide::CompletionItemKind;
@@ -698,18 +697,16 @@ pub(crate) fn formatting(
         let dm = snapshot.document_manager.read();
         let file_id = try_opt!(dm.lookup_by_path_buf(&path));
         let doc = try_opt!(dm.get(file_id));
-        let api_context = doc.info.as_ref().map(|info| match info {
-            FileInfo::Bazel { api_context, .. } => api_context.clone(),
-        });
+        let api_context = doc.info.api_context.clone();
         (file_id, doc.contents.clone(), api_context)
     };
     let line_index = try_opt!(snapshot.analysis_snapshot.line_index(file_id)?);
 
     let file_type = match api_context {
-        Some(APIContext::Build) => "build",
-        Some(APIContext::Bzl | APIContext::Scl | APIContext::Prelude) => "bzl",
-        Some(APIContext::Module) => "module",
-        Some(APIContext::Workspace) => "workspace",
+        APIContext::Build => "build",
+        APIContext::Bzl | APIContext::Scl | APIContext::Prelude => "bzl",
+        APIContext::Module => "module",
+        APIContext::Workspace => "workspace",
         _ => "default",
     };
 

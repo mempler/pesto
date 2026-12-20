@@ -14,7 +14,6 @@ use pesto_bazel::BUILTINS_TYPES_DENY_LIST;
 use pesto_bazel::BUILTINS_VALUES_DENY_LIST;
 use pesto_bazel::KNOWN_PROVIDER_TYPES;
 use pesto_common::parse;
-use pesto_common::Dialect;
 use pesto_common::File;
 use pesto_common::InFile;
 use pesto_syntax::ast::AstNode;
@@ -200,7 +199,7 @@ impl BuiltinFunction {
 
                 let path = path?;
                 let name = symbol_name?;
-                let loaded_file = db.load_file(path, file.dialect(db), file.id(db)).ok()??;
+                let loaded_file = db.load_file(path, file.id(db)).ok()??;
 
                 Some(
                     match Resolver::resolve_export_in_file(db, loaded_file, &Name::from_str(name))?
@@ -940,8 +939,8 @@ pub(crate) fn builtin_providers_query(db: &dyn Db, defs: BuiltinDefs) -> Builtin
     BuiltinProviders::new(db, providers)
 }
 
-pub(crate) fn builtin_globals(db: &dyn Db, dialect: Dialect) -> BuiltinGlobals {
-    let defs = db.get_builtin_defs(&dialect);
+pub(crate) fn builtin_globals(db: &dyn Db) -> BuiltinGlobals {
+    let defs = db.get_builtin_defs();
     builtin_globals_query(db, defs)
 }
 
@@ -987,8 +986,8 @@ pub(crate) fn builtin_globals_query(db: &dyn Db, defs: BuiltinDefs) -> BuiltinGl
     )
 }
 
-pub(crate) fn builtin_types(db: &dyn Db, dialect: Dialect) -> BuiltinTypes {
-    let defs = db.get_builtin_defs(&dialect);
+pub(crate) fn builtin_types(db: &dyn Db) -> BuiltinTypes {
+    let defs = db.get_builtin_defs();
     builtin_types_query(db, defs)
 }
 

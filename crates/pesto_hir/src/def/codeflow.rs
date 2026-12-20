@@ -358,8 +358,9 @@ pub(crate) fn code_flow_graph(db: &dyn Db, file: File) -> CodeFlowGraphResult {
 mod tests {
     use expect_test::expect;
     use expect_test::Expect;
-    use pesto_common::Dialect;
+    use pesto_bazel::APIContext;
     use pesto_common::FileId;
+    use pesto_common::FileInfo;
 
     use super::*;
     use crate::test_database::TestDatabase;
@@ -367,7 +368,15 @@ mod tests {
     fn check(input: &str, expect: Expect) {
         let db = TestDatabase::default();
         let file_id = FileId(0);
-        let file = File::new(&db, file_id, Dialect::Standard, None, input.to_string());
+        let file = File::new(
+            &db,
+            file_id,
+            FileInfo {
+                api_context: APIContext::Bzl,
+                is_external: false,
+            },
+            input.to_string(),
+        );
         let res = code_flow_graph(&db, file);
         let cfg = res.cfg(&db);
         expect.assert_eq(&cfg.pretty_print());

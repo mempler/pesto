@@ -10,7 +10,6 @@ use either::Either;
 use parking_lot::Mutex;
 use pesto_common::parse;
 use pesto_common::Diagnostic;
-use pesto_common::Dialect;
 use pesto_common::File;
 use pesto_common::InFile;
 use pesto_intern::impl_internable;
@@ -424,7 +423,7 @@ impl Ty {
                     }),
             ),
             TyKind::Target => {
-                let btypes = builtin_types(db, Dialect::Bazel).types(db);
+                let btypes = builtin_types(db).types(db);
                 let label_ty = Ty::label(db);
                 let file_ty = btypes.get("File").cloned().unwrap_or_else(Ty::unknown);
                 let depset_ty = Ty::depset(file_ty);
@@ -797,7 +796,7 @@ impl Ty {
     }
 
     pub(crate) fn label(db: &dyn Db) -> Ty {
-        builtin_types(db, Dialect::Bazel)
+        builtin_types(db)
             .types(db)
             .get("Label")
             .cloned()
@@ -2112,7 +2111,7 @@ impl<'a, 'b> TypeRefResolver<'a, 'b> {
         args: &Option<Box<[TypeRef]>>,
     ) -> Ty {
         let types = intrinsic_types(self.db).types(self.db);
-        let builtin_types = builtin_types(self.db, Dialect::Bazel);
+        let builtin_types = builtin_types(self.db);
         let name = match segments.next() {
             Some(name) => name,
             None => return types.unknown.clone(),

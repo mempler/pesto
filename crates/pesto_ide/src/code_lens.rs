@@ -20,13 +20,12 @@ pub struct CodeLens {
 
 pub(crate) fn code_lens(db: &Database, file_id: FileId) -> Option<Vec<CodeLens>> {
     let file = db.get_file(file_id)?;
-    if !matches!(
-        file.info(db),
-        Some(FileInfo::Bazel {
+    if file.info(db)
+        != (FileInfo {
             api_context: APIContext::Build,
             is_external: false,
         })
-    ) {
+    {
         return Some(Vec::new());
     }
 
@@ -107,7 +106,6 @@ pub(crate) fn code_lens(db: &Database, file_id: FileId) -> Option<Vec<CodeLens>>
 #[cfg(test)]
 mod tests {
     use pesto_bazel::APIContext;
-    use pesto_common::Dialect;
     use pesto_common::FileInfo;
     use pesto_hir::Fixture;
 
@@ -124,11 +122,10 @@ mod tests {
 rust_library(name = "mylib")
 rust_test(name = "mytest")
 "#,
-            Dialect::Bazel,
-            Some(FileInfo::Bazel {
+            FileInfo {
                 api_context: APIContext::Build,
                 is_external: false,
-            }),
+            },
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         let lenses = analysis.snapshot().code_lens(build_id).unwrap().unwrap();
