@@ -57,7 +57,7 @@ pub(crate) fn def_stmt(p: &mut Parser) {
         let param_marker = p.start();
         p.bump(T!['(']);
         if p.at_kinds(PARAMETER_START) {
-            parameters(p);
+            parameters(p, true);
         }
 
         if !p.eat(T![')']) {
@@ -74,6 +74,14 @@ pub(crate) fn def_stmt(p: &mut Parser) {
             return;
         }
         p.error("Expected parameter list")
+    }
+
+    if p.eat(ARROW) {
+        type_comments::union_type(p);
+    } else if p.at(T![-]) && p.nth(1) == T![>] {
+        p.bump(T![-]);
+        p.bump(T![>]);
+        type_comments::union_type(p);
     }
 
     if !p.eat(T![:]) {
@@ -317,6 +325,21 @@ pub(crate) fn load_stmt(p: &mut Parser) {
 /// Grammar: `AssignStmt = Expression ('=' | '+=' | '-=' | '*=' | '/=' | '//=' | '%=' | '&=' | '|=' | '^=' | '<<=' | '>>=') Expression .`
 pub(crate) fn assign_or_expr_stmt(p: &mut Parser) {
     let mut completed_marker = tuple_or_paren_expr(p, false);
+
+    if p.at(T![:]) {
+        let m = completed_marker.precede(p);
+        p.bump(T![:]);
+        type_comments::union_type(p);
+        if p.eat(T![=]) {
+            if !p.at_kinds(EXPR_START) {
+                p.error_recover_until("Expected expression", STMT_RECOVERY);
+            } else {
+                tuple_or_paren_expr(p, false);
+            }
+        }
+        m.complete(p, ASSIGN_STMT);
+        return;
+    }
 
     if !matches!(
         p.current(),

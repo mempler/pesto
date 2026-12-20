@@ -48,12 +48,14 @@ pub(crate) struct ModuleScopes {
     pub(crate) scopes: Scopes,
 }
 
+#[allow(clippy::clone_on_copy)]
 #[salsa::tracked]
 pub(crate) fn module_scopes_query(db: &dyn Db, info: ModuleInfo) -> ModuleScopes {
     let scopes = Scopes::new_for_module(db, info);
     ModuleScopes::new(db, scopes)
 }
 
+#[allow(clippy::clone_on_copy)]
 #[salsa::tracked]
 pub(crate) fn module_scopes(db: &dyn Db, file: File) -> ModuleScopes {
     let info = lower(db, file);
@@ -98,6 +100,7 @@ pub(crate) enum FunctionDef {
     },
     Lambda {
         func: Function,
+        body: InFile<ExprId>,
     },
 }
 
@@ -105,7 +108,7 @@ impl FunctionDef {
     pub(crate) fn func(&self) -> Function {
         match self {
             FunctionDef::Def { func, .. } => *func,
-            FunctionDef::Lambda { func } => *func,
+            FunctionDef::Lambda { func, .. } => *func,
         }
     }
 
@@ -354,7 +357,11 @@ impl ScopeCollector<'_> {
                 targets,
                 stmts,
             } => {
+                // The iterable is evaluated before the loop variables are bound, so it must be
+                // collected in the enclosing scope. Allocating a fresh scope for the targets
+                // prevents a name in the iterable from resolving to the loop variable itself.
                 self.collect_expr(*iterable, *current, None);
+                *current = self.alloc_scope(*current);
                 targets.iter().copied().for_each(|expr| {
                     self.collect_expr(expr, *current, Some(*iterable));
                 });

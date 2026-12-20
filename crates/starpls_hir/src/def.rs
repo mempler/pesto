@@ -52,6 +52,7 @@ pub(crate) struct Module {
     pub(crate) type_ignore_comment_lines: HashSet<u32>,
     pub(crate) call_expr_with_impl_fn: FxHashMap<Name, ExprId>,
     pub(crate) param_to_def_stmt: FxHashMap<ParamId, (StmtId, usize)>,
+    pub(crate) param_to_lambda_expr: FxHashMap<ParamId, ExprId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -310,16 +311,19 @@ pub(crate) enum Param {
         name: Name,
         default: Option<ExprId>,
         type_ref: Option<TypeRef>,
+        doc_type_ref: Option<TypeRef>,
         doc: Option<Box<str>>,
     },
     ArgsList {
         name: Name,
         type_ref: Option<TypeRef>,
+        doc_type_ref: Option<TypeRef>,
         doc: Option<Box<str>>,
     },
     KwargsDict {
         name: Name,
         type_ref: Option<TypeRef>,
+        doc_type_ref: Option<TypeRef>,
         doc: Option<Box<str>>,
     },
 }
@@ -440,11 +444,11 @@ impl Name {
     }
 
     pub fn from_ast_name(name: ast::Name) -> Self {
-        Self::from_str(name.name().as_ref().map_or_else(|| "", |name| name.text()))
+        Self::from_str(name.name().as_ref().map_or("", |name| name.text()))
     }
 
     pub fn from_ast_name_ref(name: ast::NameRef) -> Self {
-        Self::from_str(name.name().as_ref().map_or_else(|| "", |name| name.text()))
+        Self::from_str(name.name().as_ref().map_or("", |name| name.text()))
     }
 
     pub fn as_str(&self) -> &str {

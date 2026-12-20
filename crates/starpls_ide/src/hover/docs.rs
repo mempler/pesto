@@ -48,7 +48,12 @@ An `if` statement is permitted only within a function definition.
 An `if` statement at top level results in a static error.
 "#;
 
-pub(crate) const FOR_DOCS: &str = r#"A `for` loop evaluates its operand, which must be an iterable value.
+pub(crate) const FOR_DOCS: &str = r#"
+```python
+for
+```
+
+A `for` loop evaluates its operand, which must be an iterable value.
 Then, for each element of the iterable's sequence, the loop assigns
 the successive element values to one or more variables and executes a
 list of statements, the _loop body_.
@@ -353,3 +358,87 @@ return                  # returns None
 return 1                # returns 1
 return 1, 2             # returns (1, 2)
 ```"#;
+
+pub(crate) const ELIF_DOCS: &str = r#"
+```python
+elif
+```
+
+Adds an additional conditional branch to an `if` statement. Evaluated only if the preceding `if` and `elif` conditions were false.
+"#;
+
+pub(crate) const ELSE_DOCS: &str = r#"
+```python
+else
+```
+
+Defines the fallback suite of an `if` statement, executed when all preceding `if` and `elif` conditions evaluate to false. Also used in conditional expressions: `a if cond else b`.
+"#;
+
+pub(crate) const IN_DOCS: &str = r#"
+```python
+in
+```
+
+Checks membership in a collection (or substring containment for `string`/`bytes`), or introduces the iterable in a `for` loop or comprehension.
+"#;
+
+pub(crate) const NOT_DOCS: &str = r#"
+```python
+not
+```
+
+Boolean negation operator. Returns `True` if its operand is falsy, otherwise `False`.
+"#;
+
+pub(crate) const AND_DOCS: &str = r#"
+```python
+and
+```
+
+Short-circuiting logical AND operator. Evaluates and returns the first falsy operand, or the last operand if all are truthy.
+"#;
+
+pub(crate) const OR_DOCS: &str = r#"
+```python
+or
+```
+
+Short-circuiting logical OR operator. Evaluates and returns the first truthy operand, or the last operand if all are falsy.
+"#;
+
+pub(crate) const LAMBDA_DOCS: &str = r#"
+```python
+lambda
+```
+
+Defines an anonymous single-expression function.
+
+```python
+add = lambda x, y: x + y
+```
+"#;
+
+pub(crate) const TRUE_DOCS: &str = r#"
+```python
+True: bool
+```
+
+Boolean literal representing truth.
+"#;
+
+pub(crate) const FALSE_DOCS: &str = r#"
+```python
+False: bool
+```
+
+Boolean literal representing falsehood.
+"#;
+
+pub(crate) const NONE_DOCS: &str = r#"
+```python
+None: NoneType
+```
+
+Singleton value representing the absence of a value. Also the default return value of functions with no `return` expression.
+"#;

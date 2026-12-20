@@ -27,6 +27,7 @@ use crate::def::resolver::Resolver;
 use crate::def::Argument;
 use crate::def::InternedString;
 use crate::source_map;
+use crate::typeck::Aspect;
 use crate::typeck::Attribute;
 use crate::typeck::AttributeData;
 use crate::typeck::AttributeKind;
@@ -35,12 +36,14 @@ use crate::typeck::CustomProviderFields;
 use crate::typeck::DictLiteral;
 use crate::typeck::Macro;
 use crate::typeck::ModuleExtension;
+use crate::typeck::Protocol;
 use crate::typeck::Provider;
 use crate::typeck::ProviderField;
 use crate::typeck::Rule as TyRule;
 use crate::typeck::RuleAttributes;
 use crate::typeck::RuleKind;
 use crate::typeck::Struct;
+use crate::typeck::Subrule;
 use crate::typeck::TagClass;
 use crate::typeck::TagClassData;
 use crate::typeck::Tuple;
@@ -164,28 +167,50 @@ impl BuiltinFunction {
     where
         I: Iterator<Item = (&'a Argument, &'a Ty)>,
     {
-        let resolve_load_like = |db: &dyn Db, args: &mut I| {
-            let mut next_string_arg = || {
-                args.next().and_then(|(arg, ty)| match (arg, ty.kind()) {
-                    (Argument::Simple { .. }, TyKind::String(Some(s))) => Some(s.value(db)),
-                    _ => None,
-                })
-            };
+        let resolve_load_like =
+            |tcx: &mut TyContext, args: &mut I, path_kw: &str, name_kw: &str| {
+                let db = tcx.db;
+                let mut path = None;
+                let mut symbol_name = None;
+                let mut pos_idx = 0usize;
+                for (arg, ty) in args {
+                    let str_val = match ty.kind() {
+                        TyKind::String(Some(s)) => Some(s.value(db)),
+                        _ => None,
+                    };
+                    match arg {
+                        Argument::Simple { .. } => {
+                            if pos_idx == 0 {
+                                path = str_val;
+                            } else if pos_idx == 1 {
+                                symbol_name = str_val;
+                            }
+                            pos_idx += 1;
+                        }
+                        Argument::Keyword { name, .. } => {
+                            if name.as_str() == path_kw {
+                                path = str_val;
+                            } else if name.as_str() == name_kw {
+                                symbol_name = str_val;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
 
-            let path = next_string_arg()?;
-            let name = next_string_arg()?;
-            let loaded_file = db.load_file(path, file.dialect(db), file.id(db)).ok()??;
+                let path = path?;
+                let name = symbol_name?;
+                let loaded_file = db.load_file(path, file.dialect(db), file.id(db)).ok()??;
 
-            Some(
-                match Resolver::resolve_export_in_file(db, loaded_file, &Name::from_str(name))? {
-                    Export::Variable(expr) => InFile {
-                        file: loaded_file,
-                        value: expr.expr,
+                Some(
+                    match Resolver::resolve_export_in_file(db, loaded_file, &Name::from_str(name))?
+                    {
+                        Export::Variable(expr) => tcx.infer_expr(loaded_file, expr.expr),
+                        Export::LoadItem(item) => tcx.infer_load_item(loaded_file, item.load_item),
+                        _ => return None,
                     },
-                    _ => return None,
-                },
-            )
-        };
+                )
+            };
 
         let db = tcx.db;
         let ret_kind = match (
@@ -194,6 +219,56 @@ impl BuiltinFunction {
                 .map(|parent_type| parent_type.as_str()),
             self.name(db).as_str(),
         ) {
+            (None, "depset") => {
+                let mut elem_tys = Vec::new();
+                let mut pos_idx = 0usize;
+                for (arg, ty) in args {
+                    let cur_pos = match arg {
+                        Argument::Simple { .. } => {
+                            let idx = pos_idx;
+                            pos_idx += 1;
+                            Some(idx)
+                        }
+                        _ => None,
+                    };
+                    let is_direct = cur_pos == Some(0)
+                        || matches!(arg, Argument::Keyword { name, .. } if name.as_str() == "direct");
+                    let is_transitive = cur_pos == Some(2)
+                        || matches!(arg, Argument::Keyword { name, .. } if name.as_str() == "transitive");
+
+                    if is_direct {
+                        collect_iterable_elem_tys(ty, &mut elem_tys);
+                    } else if is_transitive {
+                        let mut outer_elems = Vec::new();
+                        collect_iterable_elem_tys(ty, &mut outer_elems);
+                        for outer in &outer_elems {
+                            collect_depset_elem_tys(outer, &mut elem_tys);
+                        }
+                    }
+                }
+                TyKind::Depset(if elem_tys.is_empty() {
+                    Ty::unknown()
+                } else {
+                    Ty::union(elem_tys.into_iter())
+                })
+            }
+            (None, "select") => {
+                let mut branch_ty = None;
+                for (arg, ty) in args {
+                    let is_dict_arg = match arg {
+                        Argument::Simple { .. } => true,
+                        Argument::Keyword { name, .. } if name.as_str() == "x" => true,
+                        _ => false,
+                    };
+                    if is_dict_arg {
+                        if let TyKind::Dict(_, value_ty, _) = ty.kind() {
+                            branch_ty = Some(value_ty.kind().clone());
+                        }
+                        break;
+                    }
+                }
+                branch_ty.unwrap_or(TyKind::Unknown)
+            }
             (None, "struct") => {
                 let fields = args
                     .filter_map(|(arg, ty)| match arg {
@@ -328,8 +403,9 @@ impl BuiltinFunction {
                 }
             }
 
-            (None, name @ ("rule" | "repository_rule")) => {
-                let mut attrs = None;
+            (None, rule_fn_name @ ("rule" | "repository_rule")) => {
+                let mut attrs: Option<RuleAttributes> = None;
+                let mut parent_attrs: Option<Arc<RuleAttributes>> = None;
                 let mut doc = None;
                 for (arg, ty) in args {
                     if let Argument::Keyword { name, .. } = arg {
@@ -344,20 +420,92 @@ impl BuiltinFunction {
                                     attrs = Some(attrs_from_dict_literal(db, lit, false))
                                 }
                             }
+                            "parent" if rule_fn_name == "rule" => {
+                                if let TyKind::Rule(parent_rule) = ty.kind() {
+                                    parent_attrs = parent_rule.attrs.clone();
+                                }
+                            }
                             _ => {}
                         }
                     }
                 }
 
+                let merged_attrs = match (parent_attrs, attrs) {
+                    (Some(parent), Some(child)) => {
+                        Some(merge_rule_attributes(&parent.attrs, child))
+                    }
+                    (Some(parent), None) => Some((*parent).clone()),
+                    (None, Some(child)) => Some(child),
+                    (None, None) => None,
+                };
+
                 TyKind::Rule(TyRule {
-                    kind: if name == "rule" {
+                    kind: if rule_fn_name == "rule" {
                         RuleKind::Build
                     } else {
                         RuleKind::Repository
                     },
                     doc: doc.map(|doc| doc.value(db).clone()),
-                    attrs: attrs.map(Arc::new),
+                    attrs: merged_attrs.map(Arc::new),
                 })
+            }
+
+            (None, "aspect") => {
+                let mut attrs = None;
+                let mut doc = None;
+                for (arg, ty) in args {
+                    if let Argument::Keyword { name, .. } = arg {
+                        match name.as_str() {
+                            "doc" => {
+                                if let TyKind::String(Some(s)) = ty.kind() {
+                                    doc = Some(*s);
+                                }
+                            }
+                            "attrs" => {
+                                if let TyKind::Dict(_, _, Some(lit)) = ty.kind() {
+                                    attrs = Some(Arc::new(attrs_from_dict_literal(db, lit, false)));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                TyKind::Aspect(Arc::new(Aspect { attrs, doc }))
+            }
+
+            (None, "subrule") => {
+                let mut implementation = None;
+                let mut attrs = None;
+                let mut doc = None;
+                for (arg, ty) in args {
+                    if let Argument::Keyword { name, .. } = arg {
+                        match name.as_str() {
+                            "implementation" => {
+                                if let TyKind::Function(def) = ty.kind() {
+                                    implementation = Some(def.clone());
+                                }
+                            }
+                            "doc" => {
+                                if let TyKind::String(Some(s)) = ty.kind() {
+                                    doc = Some(*s);
+                                }
+                            }
+                            "attrs" => {
+                                if let TyKind::Dict(_, _, Some(lit)) = ty.kind() {
+                                    attrs = Some(Arc::new(attrs_from_dict_literal(db, lit, false)));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                TyKind::Subrule(Arc::new(Subrule {
+                    implementation,
+                    attrs,
+                    doc,
+                }))
             }
 
             (Some("attr"), attr) => {
@@ -395,6 +543,9 @@ impl BuiltinFunction {
                         "label" => AttributeKind::Label,
                         "label_keyed_string_dict" => AttributeKind::LabelKeyedStringDict,
                         "label_list" => AttributeKind::LabelList,
+                        "label_list_dict" => AttributeKind::LabelListDict,
+                        "dormant_label" => AttributeKind::DormantLabel,
+                        "dormant_label_list" => AttributeKind::DormantLabelList,
                         "output" => AttributeKind::Output,
                         "output_list" => AttributeKind::OutputList,
                         "string" => AttributeKind::String,
@@ -417,83 +568,106 @@ impl BuiltinFunction {
 
             (None, "tag_class") => {
                 let mut attrs = None;
+                let mut attrs_expr = None;
                 let mut doc = None;
+                let mut pos_idx = 0usize;
                 for (arg, ty) in args {
-                    if let Argument::Keyword { name, .. } = arg {
-                        match name.as_str() {
-                            "attrs" => {
-                                if let TyKind::Dict(_, _, Some(lit)) = ty.kind() {
-                                    attrs = Some(
-                                        lit.known_keys
-                                            .iter()
-                                            .filter_map(|(name, ty)| match ty.kind() {
-                                                TyKind::Attribute(Some(attr)) => {
-                                                    Some(AttributeData {
-                                                        name: Name::from_str(name.value(db)),
-                                                        attr: attr.clone(),
-                                                    })
-                                                }
-                                                _ => None,
-                                            })
-                                            .collect::<Vec<_>>()
-                                            .into_boxed_slice(),
-                                    )
-                                }
+                    let is_attrs = match arg {
+                        Argument::Simple { .. } => {
+                            let hit = pos_idx == 0;
+                            pos_idx += 1;
+                            hit
+                        }
+                        Argument::Keyword { name, .. } => name.as_str() == "attrs",
+                        _ => false,
+                    };
+                    if is_attrs {
+                        if let TyKind::Dict(_, _, Some(lit)) = ty.kind() {
+                            attrs_expr = lit.expr;
+                            attrs = Some(
+                                lit.known_keys
+                                    .iter()
+                                    .filter_map(|(name, ty)| match ty.kind() {
+                                        TyKind::Attribute(Some(attr)) => Some(AttributeData {
+                                            name: Name::from_str(name.value(db)),
+                                            attr: attr.clone(),
+                                        }),
+                                        _ => None,
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .into_boxed_slice(),
+                            );
+                        }
+                    } else if let Argument::Keyword { name, .. } = arg {
+                        if name.as_str() == "doc" {
+                            if let TyKind::String(Some(s)) = ty.kind() {
+                                doc = Some(*s);
                             }
-                            "doc" => {
-                                if let TyKind::String(Some(s)) = ty.kind() {
-                                    doc = Some(*s);
-                                }
-                            }
-                            _ => {}
                         }
                     }
                 }
 
-                TyKind::TagClass(Arc::new(TagClass { attrs, doc }))
+                TyKind::TagClass(Arc::new(TagClass {
+                    attrs,
+                    doc,
+                    attrs_expr,
+                }))
             }
 
             (None, "module_extension") => {
                 let mut doc = None;
                 let mut tag_classes = None;
+                let mut tag_classes_expr = None;
+                let mut pos_idx = 0usize;
                 for (arg, ty) in args {
-                    if let Argument::Keyword { name, .. } = arg {
-                        match name.as_str() {
-                            "doc" => {
-                                if let TyKind::String(Some(s)) = ty.kind() {
-                                    doc = Some(s.value(db).clone());
-                                }
+                    let is_tag_classes = match arg {
+                        Argument::Simple { .. } => {
+                            let hit = pos_idx == 1;
+                            pos_idx += 1;
+                            hit
+                        }
+                        Argument::Keyword { name, .. } => name.as_str() == "tag_classes",
+                        _ => false,
+                    };
+                    if is_tag_classes {
+                        let lit = match ty.kind() {
+                            TyKind::Dict(_, _, Some(lit)) => lit,
+                            _ => continue,
+                        };
+                        tag_classes_expr = lit.expr;
+                        tag_classes = Some(
+                            lit.known_keys
+                                .iter()
+                                .filter_map(|(name, ty)| match ty.kind() {
+                                    TyKind::TagClass(tag_class) => Some(TagClassData {
+                                        name: Name::from_str(name.value(db)),
+                                        tag_class: tag_class.clone(),
+                                    }),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .into_boxed_slice(),
+                        );
+                    } else if let Argument::Keyword { name, .. } = arg {
+                        if name.as_str() == "doc" {
+                            if let TyKind::String(Some(s)) = ty.kind() {
+                                doc = Some(s.value(db).clone());
                             }
-                            "tag_classes" => {
-                                let lit = match ty.kind() {
-                                    TyKind::Dict(_, _, Some(lit)) => lit,
-                                    _ => continue,
-                                };
-
-                                tag_classes = Some(
-                                    lit.known_keys
-                                        .iter()
-                                        .filter_map(|(name, ty)| match ty.kind() {
-                                            TyKind::TagClass(tag_class) => Some(TagClassData {
-                                                name: Name::from_str(name.value(db)),
-                                                tag_class: tag_class.clone(),
-                                            }),
-                                            _ => None,
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .into_boxed_slice(),
-                                );
-                            }
-                            _ => {}
                         }
                     }
                 }
 
-                TyKind::ModuleExtension(Arc::new(ModuleExtension { doc, tag_classes }))
+                TyKind::ModuleExtension(Arc::new(ModuleExtension {
+                    doc,
+                    tag_classes,
+                    tag_classes_expr,
+                }))
             }
 
             (None, "macro") => {
-                let mut attrs = None;
+                let mut explicit_attrs: Option<RuleAttributes> = None;
+                let mut inherited_attrs: Vec<(Name, Option<Attribute>)> = Vec::new();
+                let mut inherited_disallowed: Vec<Name> = Vec::new();
                 let mut doc = None;
                 for (arg, ty) in args {
                     if let Argument::Keyword { name, .. } = arg {
@@ -505,20 +679,127 @@ impl BuiltinFunction {
                             }
                             "attrs" => {
                                 if let TyKind::Dict(_, _, Some(lit)) = ty.kind() {
-                                    attrs = Some(Arc::new(attrs_from_dict_literal(db, lit, true)))
+                                    explicit_attrs = Some(attrs_from_dict_literal(db, lit, true));
                                 }
                             }
+                            "inherit_attrs" => match ty.kind() {
+                                TyKind::String(Some(s)) if s.value(db).as_ref() == "common" => {
+                                    let common = common_attributes_query(db);
+                                    for (name, attr) in common.build(db) {
+                                        inherited_attrs.push((name.clone(), Some(attr.clone())));
+                                    }
+                                }
+                                TyKind::Rule(rule) => {
+                                    let common = common_attributes_query(db);
+                                    for (name, attr) in common.build(db) {
+                                        inherited_attrs.push((name.clone(), Some(attr.clone())));
+                                    }
+                                    if let Some(rule_attrs) = &rule.attrs {
+                                        inherited_attrs.extend(rule_attrs.attrs.iter().cloned());
+                                    }
+                                }
+                                TyKind::Macro(parent_macro) => {
+                                    if let Some(parent_attrs) = &parent_macro.attrs {
+                                        inherited_attrs.extend(parent_attrs.attrs.iter().cloned());
+                                    }
+                                    inherited_disallowed
+                                        .extend(parent_macro.disallowed.iter().cloned());
+                                }
+                                TyKind::BuiltinFunction(func) => {
+                                    for param in func.params(db) {
+                                        if let BuiltinFunctionParam::Simple {
+                                            name,
+                                            type_ref,
+                                            doc,
+                                            is_mandatory,
+                                            ..
+                                        } = param
+                                        {
+                                            let kind = attr_kind_from_type_ref(type_ref);
+                                            inherited_attrs.push((
+                                                name.clone(),
+                                                Some(Attribute::new(
+                                                    kind,
+                                                    Some(InternedString::new(
+                                                        db,
+                                                        doc.clone().into_boxed_str(),
+                                                    )),
+                                                    *is_mandatory,
+                                                    None,
+                                                )),
+                                            ));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            },
                             _ => {}
                         }
                     }
                 }
 
-                TyKind::Macro(Macro { attrs, doc })
+                // Implicit attributes present on every Bazel 8/9 symbolic macro.
+                let mut base_attrs = vec![
+                    (
+                        Name::new_inline("name"),
+                        Some(Attribute::new(
+                            AttributeKind::String,
+                            Some(InternedString::new(
+                                db,
+                                "A unique name for this macro instance.".into(),
+                            )),
+                            true,
+                            None,
+                        )),
+                    ),
+                    (
+                        Name::new_inline("visibility"),
+                        Some(Attribute::new(
+                            AttributeKind::LabelList,
+                            Some(InternedString::new(
+                                db,
+                                "Controls visibility of targets declared by this macro.".into(),
+                            )),
+                            false,
+                            None,
+                        )),
+                    ),
+                ];
+
+                // Merge inherited attrs onto implicit base attrs (without duplicating `name`/`visibility`).
+                for (name, attr) in inherited_attrs {
+                    if let Some(existing) = base_attrs.iter_mut().find(|(n, _)| *n == name) {
+                        existing.1 = attr;
+                    } else {
+                        base_attrs.push((name, attr));
+                    }
+                }
+
+                let explicit_expr = explicit_attrs.as_ref().and_then(|a| a.expr);
+                let mut disallowed: Vec<Name> = inherited_disallowed;
+                let merged = if let Some(explicit) = explicit_attrs {
+                    // Any attr re-declared in the child is no longer disallowed.
+                    disallowed.retain(|d| !explicit.attrs.iter().any(|(n, _)| n == d));
+                    let mut out = merge_rule_attributes(&base_attrs, explicit);
+                    out.expr = explicit_expr;
+                    out
+                } else {
+                    RuleAttributes {
+                        attrs: base_attrs,
+                        expr: None,
+                    }
+                };
+
+                TyKind::Macro(Macro {
+                    attrs: Some(Arc::new(merged)),
+                    doc,
+                    disallowed: disallowed.into_boxed_slice(),
+                })
             }
 
             (None, "use_extension") => {
-                let expr = resolve_load_like(db, &mut args)?;
-                let module_extension = match tcx.infer_expr(expr.file, expr.value).kind() {
+                let ty = resolve_load_like(tcx, &mut args, "extension_bzl_file", "extension_name")?;
+                let module_extension = match ty.kind() {
                     TyKind::ModuleExtension(module_extension) => module_extension.clone(),
                     _ => return None,
                 };
@@ -526,8 +807,7 @@ impl BuiltinFunction {
             }
 
             (None, "use_repo_rule") => {
-                let expr = resolve_load_like(db, &mut args)?;
-                let ty = tcx.infer_expr(expr.file, expr.value);
+                let ty = resolve_load_like(tcx, &mut args, "repo_rule_bzl_file", "repo_rule_name")?;
                 return match ty.kind() {
                     TyKind::Rule(TyRule {
                         kind: RuleKind::Repository,
@@ -625,6 +905,7 @@ pub struct BuiltinDefs {
     pub rules: Builtins,
 }
 
+#[allow(clippy::clone_on_copy)]
 #[salsa::tracked]
 pub(crate) fn builtin_providers_query(db: &dyn Db, defs: BuiltinDefs) -> BuiltinProviders {
     // Collect all known provider types.
@@ -664,6 +945,7 @@ pub(crate) fn builtin_globals(db: &dyn Db, dialect: Dialect) -> BuiltinGlobals {
     builtin_globals_query(db, defs)
 }
 
+#[allow(clippy::clone_on_copy)]
 #[salsa::tracked]
 pub(crate) fn builtin_globals_query(db: &dyn Db, defs: BuiltinDefs) -> BuiltinGlobals {
     let builtins = defs.builtins(db);
@@ -710,6 +992,7 @@ pub(crate) fn builtin_types(db: &dyn Db, dialect: Dialect) -> BuiltinTypes {
     builtin_types_query(db, defs)
 }
 
+#[allow(clippy::clone_on_copy)]
 #[salsa::tracked]
 pub(crate) fn builtin_types_query(db: &dyn Db, defs: BuiltinDefs) -> BuiltinTypes {
     let mut types = FxHashMap::default();
@@ -739,6 +1022,7 @@ pub(crate) fn builtin_types_query(db: &dyn Db, defs: BuiltinDefs) -> BuiltinType
         // Collect fields and methods.
         let mut fields = Vec::new();
         let mut methods = Vec::new();
+        let mut seen_fields = HashSet::new();
         let mut seen_methods = HashSet::new();
         let workspace_builtins = make_workspace_builtins();
 
@@ -770,15 +1054,14 @@ pub(crate) fn builtin_types_query(db: &dyn Db, defs: BuiltinDefs) -> BuiltinType
             }
         }
 
-        for field in type_.field.iter().chain(
-            missing_module_members
-                .remove(&type_.name)
-                .unwrap_or_default()
-                .iter(),
-        ) {
+        let missing_fields = missing_module_members
+            .remove(&type_.name)
+            .unwrap_or_default();
+
+        for field in type_.field.iter().chain(missing_fields.iter()) {
             if let Some(callable) = &field.callable {
                 // Filter out duplicates.
-                if !seen_methods.contains(&field.name.as_str()) {
+                if seen_methods.insert(field.name.as_str()) {
                     match providers.get(field.name.as_str()) {
                         Some(provider) => {
                             fields.push(BuiltinField {
@@ -798,7 +1081,7 @@ pub(crate) fn builtin_types_query(db: &dyn Db, defs: BuiltinDefs) -> BuiltinType
                         }
                     }
                 }
-            } else {
+            } else if seen_fields.insert(field.name.as_str()) {
                 let type_ref = match providers.get(field.name.as_str()) {
                     Some(provider) => TypeRef::Provider(*provider),
                     None => maybe_field_type_ref_override(&type_.name, &field.name)
@@ -963,6 +1246,7 @@ impl CommonAttributes {
     }
 }
 
+#[allow(clippy::clone_on_copy)]
 #[salsa::tracked]
 pub(crate) fn common_attributes_query(db: &dyn Db) -> CommonAttributes {
     let map_attrs = |attrs: Vec<attr::Attribute>| {
@@ -981,6 +1265,9 @@ pub(crate) fn common_attributes_query(db: &dyn Db) -> CommonAttributes {
                             attr::AttributeKind::Label => Label,
                             attr::AttributeKind::LabelKeyedStringDict => LabelKeyedStringDict,
                             attr::AttributeKind::LabelList => LabelList,
+                            attr::AttributeKind::LabelListDict => LabelListDict,
+                            attr::AttributeKind::DormantLabel => DormantLabel,
+                            attr::AttributeKind::DormantLabelList => DormantLabelList,
                             attr::AttributeKind::Output => Output,
                             attr::AttributeKind::OutputList => OutputList,
                             attr::AttributeKind::String => String,
@@ -1014,32 +1301,443 @@ fn normalize_doc_text(text: &str) -> String {
 }
 
 fn normalize_doc(text: &str, is_type: bool) -> String {
-    // The main thing we need to normalize is that many Bazel types in
-    // builtins file are wrapped with HTML tags, e.g. `<a>None</a>`.
-    // We fix this by removing any text between angle brackets.
+    if !is_type {
+        return html_to_markdown(text);
+    }
+
+    // For type parsing, strip HTML tags and decode entities to plain text.
     let mut s = String::new();
     let mut in_tag = false;
-    let chars = text.chars();
     let mut tag = String::new();
 
-    for ch in chars {
+    for ch in text.chars() {
         match (ch, in_tag) {
             ('<', _) => in_tag = true,
             ('>', _) => {
-                match tag.as_str() {
-                    "p" => s.push_str("\n\n"),
-                    "code" | "/code" if !is_type => s.push('`'),
-                    _ => {}
+                if tag == "p" {
+                    s.push_str("\n\n");
                 }
                 in_tag = false;
-                tag.truncate(0);
+                tag.clear();
             }
             (_, true) => tag.push(ch),
             (_, false) => s.push(ch),
         }
     }
 
-    s.to_string()
+    decode_html_entities(&s)
+}
+
+fn is_known_html_tag(tag_name: &str) -> bool {
+    matches!(
+        tag_name,
+        "a" | "b"
+            | "strong"
+            | "i"
+            | "em"
+            | "var"
+            | "code"
+            | "tt"
+            | "pre"
+            | "p"
+            | "br"
+            | "ul"
+            | "ol"
+            | "li"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tr"
+            | "th"
+            | "td"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "div"
+            | "span"
+            | "hr"
+    )
+}
+
+fn extract_href_attr(attrs: &str) -> Option<String> {
+    let lower = attrs.to_ascii_lowercase();
+    let idx = lower.find("href=")?;
+    let rest = &attrs[idx + 5..];
+    let (quote, after_quote) = if let Some(r) = rest.strip_prefix('"') {
+        ('"', r)
+    } else if let Some(r) = rest.strip_prefix('\'') {
+        ('\'', r)
+    } else {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        return Some(rest[..end].to_string());
+    };
+    let end = after_quote.find(quote)?;
+    Some(after_quote[..end].to_string())
+}
+
+fn resolve_bazel_doc_href(href: &str) -> Option<String> {
+    let href = href.trim();
+    if href.is_empty() || href.starts_with('#') {
+        return None;
+    }
+    if href.starts_with("https://") || href.starts_with("http://") {
+        return Some(href.to_string());
+    }
+    if let Some(rest) = href.strip_prefix("../") {
+        let (path, frag) = match rest.split_once('#') {
+            Some((p, f)) => (p, Some(f)),
+            None => (rest, None),
+        };
+        let path = path.strip_suffix(".html").unwrap_or(path);
+        return Some(match frag {
+            Some(f) => format!("https://bazel.build/rules/lib/{path}#{f}"),
+            None => format!("https://bazel.build/rules/lib/{path}"),
+        });
+    }
+    if href.starts_with("/docs/") {
+        return Some(format!("https://bazel.build{href}"));
+    }
+    if !href.contains('/') {
+        let (path, frag) = match href.split_once('#') {
+            Some((p, f)) => (p, Some(f)),
+            None => (href, None),
+        };
+        if let Some(stem) = path.strip_suffix(".html") {
+            return Some(match frag {
+                Some(f) => format!("https://bazel.build/rules/lib/builtins/{stem}#{f}"),
+                None => format!("https://bazel.build/rules/lib/builtins/{stem}"),
+            });
+        }
+    }
+    None
+}
+
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(semi) = after_amp.find(';') {
+            if semi <= 10 {
+                let entity = &after_amp[..semi];
+                let decoded = match entity {
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "amp" => Some('&'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    "mdash" => Some('—'),
+                    "ndash" => Some('–'),
+                    _ => {
+                        if let Some(hex) = entity
+                            .strip_prefix("#x")
+                            .or_else(|| entity.strip_prefix("#X"))
+                        {
+                            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                        } else if let Some(dec) = entity.strip_prefix('#') {
+                            dec.parse::<u32>().ok().and_then(char::from_u32)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    rest = &after_amp[semi + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn collapse_blank_lines(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut newlines = 0usize;
+    for ch in input.chars() {
+        if ch == '\n' {
+            newlines += 1;
+            if newlines <= 2 {
+                out.push('\n');
+            }
+        } else {
+            newlines = 0;
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn flush_table(rows: &mut Vec<(bool, Vec<String>)>, out: &mut String) {
+    if rows.is_empty() {
+        return;
+    }
+    let col_count = rows.iter().map(|(_, cells)| cells.len()).max().unwrap_or(0);
+    if col_count == 0 {
+        rows.clear();
+        return;
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push('\n');
+    for (idx, (_, cells)) in rows.iter().enumerate() {
+        out.push('|');
+        for col in 0..col_count {
+            let cell = cells
+                .get(col)
+                .map(|c| c.replace('\n', " ").trim().to_string())
+                .unwrap_or_default();
+            out.push(' ');
+            out.push_str(&cell);
+            out.push_str(" |");
+        }
+        out.push('\n');
+        if idx == 0 {
+            out.push('|');
+            for _ in 0..col_count {
+                out.push_str(" --- |");
+            }
+            out.push('\n');
+        }
+    }
+    out.push('\n');
+    rows.clear();
+}
+
+fn html_to_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_pre = false;
+    let mut in_code = false;
+    let mut link_stack: Vec<Option<String>> = Vec::new();
+    let mut in_table = false;
+    let mut table_rows: Vec<(bool, Vec<String>)> = Vec::new();
+    let mut current_row_is_header = false;
+    let mut current_row: Vec<String> = Vec::new();
+    let mut current_cell: Option<String> = None;
+
+    let mut i = 0usize;
+    let bytes = text.as_bytes();
+
+    let push_text = |chunk: &str,
+                     out: &mut String,
+                     current_cell: &mut Option<String>,
+                     decode_entities: bool| {
+        let decoded = if decode_entities {
+            decode_html_entities(chunk)
+        } else {
+            chunk.to_string()
+        };
+        if let Some(cell) = current_cell.as_mut() {
+            cell.push_str(&decoded);
+        } else {
+            out.push_str(&decoded);
+        }
+    };
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(rel_end) = text[i..].find('>') {
+                let raw_tag = &text[i + 1..i + rel_end];
+                let trimmed = raw_tag.trim();
+                let is_closing = trimmed.starts_with('/');
+                let body = trimmed
+                    .strip_prefix('/')
+                    .unwrap_or(trimmed)
+                    .trim_end_matches('/')
+                    .trim();
+                let (tag_name_raw, attrs) = match body.find(|c: char| c.is_whitespace()) {
+                    Some(pos) => (&body[..pos], body[pos..].trim()),
+                    None => (body, ""),
+                };
+                let tag_name = tag_name_raw.to_ascii_lowercase();
+
+                if !tag_name.is_empty() && is_known_html_tag(&tag_name) {
+                    i += rel_end + 1;
+                    match (tag_name.as_str(), is_closing) {
+                        ("pre", false) => {
+                            in_pre = true;
+                            push_text("\n```\n", &mut out, &mut current_cell, false);
+                        }
+                        ("pre", true) => {
+                            in_pre = false;
+                            push_text("\n```\n", &mut out, &mut current_cell, false);
+                        }
+                        ("code" | "tt", false) => {
+                            if !in_pre {
+                                in_code = true;
+                                push_text("`", &mut out, &mut current_cell, false);
+                            }
+                        }
+                        ("code" | "tt", true) => {
+                            if !in_pre {
+                                in_code = false;
+                                push_text("`", &mut out, &mut current_cell, false);
+                            }
+                        }
+                        ("a", false) => {
+                            let resolved = if !in_pre && !in_code {
+                                extract_href_attr(attrs).and_then(|h| resolve_bazel_doc_href(&h))
+                            } else {
+                                None
+                            };
+                            if resolved.is_some() {
+                                push_text("[", &mut out, &mut current_cell, false);
+                            }
+                            link_stack.push(resolved);
+                        }
+                        ("a", true) => {
+                            if let Some(Some(url)) = link_stack.pop() {
+                                let suffix = format!("]({url})");
+                                push_text(&suffix, &mut out, &mut current_cell, false);
+                            }
+                        }
+                        ("b" | "strong", _) => {
+                            if !in_pre && !in_code {
+                                push_text("**", &mut out, &mut current_cell, false);
+                            }
+                        }
+                        ("i" | "em" | "var", _) => {
+                            if !in_pre && !in_code {
+                                push_text("*", &mut out, &mut current_cell, false);
+                            }
+                        }
+                        ("br", _) => {
+                            push_text("\n", &mut out, &mut current_cell, false);
+                        }
+                        ("p", false) => {
+                            if current_cell.is_none() {
+                                out.push_str("\n\n");
+                            } else {
+                                push_text(" ", &mut out, &mut current_cell, false);
+                            }
+                        }
+                        ("p", true) => {
+                            if current_cell.is_none() {
+                                out.push('\n');
+                            }
+                        }
+                        ("hr", _) => {
+                            push_text("\n---\n", &mut out, &mut current_cell, false);
+                        }
+                        ("ul" | "ol" | "dl", false) | ("ul" | "ol" | "dl", true) => {
+                            if current_cell.is_none() {
+                                out.push('\n');
+                            }
+                        }
+                        ("li", false) => {
+                            if current_cell.is_none() {
+                                out.push_str("\n- ");
+                            } else {
+                                push_text("; ", &mut out, &mut current_cell, false);
+                            }
+                        }
+                        ("dt", false) => {
+                            push_text("\n- **", &mut out, &mut current_cell, false);
+                        }
+                        ("dt", true) => {
+                            push_text("**", &mut out, &mut current_cell, false);
+                        }
+                        ("dd", false) => {
+                            push_text(": ", &mut out, &mut current_cell, false);
+                        }
+                        ("h1" | "h2" | "h3", false) => {
+                            push_text("\n### ", &mut out, &mut current_cell, false);
+                        }
+                        ("h4" | "h5" | "h6", false) => {
+                            push_text("\n#### ", &mut out, &mut current_cell, false);
+                        }
+                        ("h1" | "h2" | "h3" | "h4" | "h5" | "h6", true) => {
+                            push_text("\n", &mut out, &mut current_cell, false);
+                        }
+                        ("table", false) => {
+                            in_table = true;
+                            table_rows.clear();
+                            current_row.clear();
+                            current_cell = None;
+                        }
+                        ("table", true) => {
+                            if let Some(cell) = current_cell.take() {
+                                current_row.push(cell);
+                            }
+                            if !current_row.is_empty() {
+                                table_rows.push((
+                                    current_row_is_header,
+                                    std::mem::take(&mut current_row),
+                                ));
+                            }
+                            flush_table(&mut table_rows, &mut out);
+                            in_table = false;
+                        }
+                        ("tr", false) if in_table => {
+                            current_row.clear();
+                            current_row_is_header = false;
+                        }
+                        ("tr", true) if in_table => {
+                            if let Some(cell) = current_cell.take() {
+                                current_row.push(cell);
+                            }
+                            if !current_row.is_empty() {
+                                table_rows.push((
+                                    current_row_is_header,
+                                    std::mem::take(&mut current_row),
+                                ));
+                            }
+                        }
+                        ("th", false) if in_table => {
+                            current_row_is_header = true;
+                            current_cell = Some(String::new());
+                        }
+                        ("td", false) if in_table => {
+                            current_cell = Some(String::new());
+                        }
+                        ("th" | "td", true) if in_table => {
+                            if let Some(cell) = current_cell.take() {
+                                current_row.push(cell);
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+            }
+            push_text("<", &mut out, &mut current_cell, false);
+            i += 1;
+            continue;
+        }
+
+        let next_lt = text[i..].find('<').map(|off| i + off).unwrap_or(text.len());
+        let chunk = &text[i..next_lt];
+        push_text(chunk, &mut out, &mut current_cell, true);
+        i = next_lt;
+    }
+
+    if in_table {
+        if let Some(cell) = current_cell.take() {
+            current_row.push(cell);
+        }
+        if !current_row.is_empty() {
+            table_rows.push((current_row_is_header, current_row));
+        }
+        flush_table(&mut table_rows, &mut out);
+    }
+
+    collapse_blank_lines(&out)
 }
 
 fn maybe_strip_iterable_or_dict(type_ref: TypeRef) -> TypeRef {
@@ -1076,16 +1774,30 @@ fn parse_type_ref(text: &str) -> TypeRef {
                     type_ref_with_single_arg("Sequence", element)
                 }
                 (Some("List" | "list"), element) => type_ref_with_single_arg("list", element),
-                (Some("Dict" | "dict" | "Dictionary"), element) => TypeRef::Name(
-                    Name::new_inline("dict"),
-                    Some(
-                        vec![
-                            TypeRef::from_str_opt("string"),
-                            element.map_or(TypeRef::Unknown, parse_type_ref),
-                        ]
-                        .into_boxed_slice(),
-                    ),
-                ),
+                (Some("Depset" | "depset"), Some(element)) => {
+                    type_ref_with_single_arg("depset", Some(element))
+                }
+                (Some("Depset" | "depset"), None) => TypeRef::from_str_opt("depset"),
+                (Some("Dict" | "dict" | "Dictionary"), element) => {
+                    if let Some((key, val)) = element.and_then(|e| e.split_once(" to ")) {
+                        let key = key.strip_suffix('s').unwrap_or(key);
+                        TypeRef::Name(
+                            Name::new_inline("dict"),
+                            Some(vec![parse_type_ref(key), parse_type_ref(val)].into_boxed_slice()),
+                        )
+                    } else {
+                        TypeRef::Name(
+                            Name::new_inline("dict"),
+                            Some(
+                                vec![
+                                    TypeRef::from_str_opt("string"),
+                                    element.map_or(TypeRef::Unknown, parse_type_ref),
+                                ]
+                                .into_boxed_slice(),
+                            ),
+                        )
+                    }
+                }
                 (Some("String"), _) => TypeRef::from_str_opt("string"),
                 (Some("Boolean" | "boolean"), _) => TypeRef::from_str_opt("bool"),
                 (Some("label"), _) => TypeRef::from_str_opt("Label"),
@@ -1113,6 +1825,60 @@ fn type_ref_with_single_arg(name: &str, element: Option<&str>) -> TypeRef {
     )
 }
 
+pub(crate) fn collect_iterable_elem_tys(ty: &Ty, out: &mut Vec<Ty>) {
+    let push_concrete = |elem: &Ty, out: &mut Vec<Ty>| {
+        let widened = elem.widen();
+        if !matches!(
+            widened.kind(),
+            TyKind::Unknown | TyKind::Any | TyKind::Unbound | TyKind::Never | TyKind::None
+        ) {
+            out.push(widened);
+        }
+    };
+    match ty.kind() {
+        TyKind::List(elem)
+        | TyKind::Depset(elem)
+        | TyKind::Tuple(Tuple::Variable(elem))
+        | TyKind::Protocol(Protocol::Iterable(elem) | Protocol::Sequence(elem)) => {
+            push_concrete(elem, out);
+        }
+        TyKind::Tuple(Tuple::Simple(elems)) => {
+            for elem in elems {
+                push_concrete(elem, out);
+            }
+        }
+        TyKind::Range => out.push(Ty::int()),
+        TyKind::Union(tys) => {
+            for variant in tys {
+                if !matches!(variant.kind(), TyKind::None) {
+                    collect_iterable_elem_tys(variant, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_depset_elem_tys(ty: &Ty, out: &mut Vec<Ty>) {
+    match ty.kind() {
+        TyKind::Depset(elem) => {
+            let widened = elem.widen();
+            if !matches!(
+                widened.kind(),
+                TyKind::Unknown | TyKind::Any | TyKind::Unbound | TyKind::Never | TyKind::None
+            ) {
+                out.push(widened);
+            }
+        }
+        TyKind::Union(tys) => {
+            for variant in tys {
+                collect_depset_elem_tys(variant, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn maybe_field_type_ref_override(typ: &str, field: &str) -> Option<TypeRef> {
     let type_ref = match (typ, field) {
         ("ctx", "executable" | "file" | "outputs") => TypeRef::Name(
@@ -1130,10 +1896,55 @@ fn maybe_field_type_ref_override(typ: &str, field: &str) -> Option<TypeRef> {
                 .into_boxed_slice(),
             ),
         ),
+        ("DefaultInfo" | "runfiles", "files") => type_ref_with_single_arg("depset", Some("File")),
+        ("runfiles", "empty_filenames") => type_ref_with_single_arg("depset", Some("string")),
+        ("runfiles", "symlinks" | "root_symlinks") => {
+            type_ref_with_single_arg("depset", Some("SymlinkEntry"))
+        }
         _ => return None,
     };
 
     Some(type_ref)
+}
+
+fn merge_rule_attributes(
+    base: &[(Name, Option<Attribute>)],
+    child: RuleAttributes,
+) -> RuleAttributes {
+    let mut attrs = base.to_vec();
+    for (name, attr) in child.attrs {
+        if let Some(existing) = attrs.iter_mut().find(|(n, _)| *n == name) {
+            existing.1 = attr;
+        } else {
+            attrs.push((name, attr));
+        }
+    }
+    RuleAttributes {
+        attrs,
+        expr: child.expr,
+    }
+}
+
+fn attr_kind_from_type_ref(type_ref: &TypeRef) -> AttributeKind {
+    match type_ref {
+        TypeRef::Name(name, args) => match name.as_str() {
+            "bool" => AttributeKind::Bool,
+            "int" => AttributeKind::Int,
+            "string" => AttributeKind::String,
+            "Label" => AttributeKind::Label,
+            "list" | "Sequence" | "Iterable" => match args.as_deref() {
+                Some([TypeRef::Name(inner, None)]) => match inner.as_str() {
+                    "int" => AttributeKind::IntList,
+                    "Label" => AttributeKind::LabelList,
+                    _ => AttributeKind::StringList,
+                },
+                _ => AttributeKind::StringList,
+            },
+            "dict" => AttributeKind::StringDict,
+            _ => AttributeKind::String,
+        },
+        _ => AttributeKind::String,
+    }
 }
 
 fn attrs_from_dict_literal(db: &dyn Db, lit: &DictLiteral, allow_none: bool) -> RuleAttributes {
@@ -1145,6 +1956,13 @@ fn attrs_from_dict_literal(db: &dyn Db, lit: &DictLiteral, allow_none: bool) -> 
                 TyKind::Attribute(Some(attr)) => {
                     Some((Name::from_str(name.value(db)), Some(attr.clone())))
                 }
+                TyKind::Union(tys) => tys
+                    .iter()
+                    .find_map(|t| match t.kind() {
+                        TyKind::Attribute(Some(attr)) => Some(attr.clone()),
+                        _ => None,
+                    })
+                    .map(|attr| (Name::from_str(name.value(db)), Some(attr))),
                 TyKind::None if allow_none => Some((Name::from_str(name.value(db)), None)),
                 _ => None,
             })
@@ -1164,6 +1982,40 @@ mod tests {
         assert_eq!(
             normalize_doc_text("<a>int</a>; or <a>string</a>").as_str(),
             "int; or string"
-        )
+        );
+    }
+
+    #[test]
+    fn test_html_to_markdown_normalization() {
+        assert_eq!(
+            normalize_doc_text(
+                r#"See <a href="../builtins/depset.html#to_list">to_list</a> and <a href="/docs/user-manual#flag--copt">--copt</a>."#
+            ),
+            "See [to_list](https://bazel.build/rules/lib/builtins/depset#to_list) and [--copt](https://bazel.build/docs/user-manual#flag--copt)."
+        );
+        assert_eq!(
+            normalize_doc_text(
+                "Use <b>foo</b>, <i>bar</i>, and <code>//&lt;package&gt;:&lt;target&gt;</code> &mdash; &#123;ok&#125;."
+            ),
+            "Use **foo**, *bar*, and `//<package>:<target>` — {ok}."
+        );
+        assert_eq!(
+            normalize_doc_text("Syntax: //&lt;package&gt; or <package>"),
+            "Syntax: //<package> or <package>"
+        );
+        assert_eq!(
+            normalize_doc_text("Items:<ul><li>one</li><li>two</li></ul>"),
+            "Items:\n\n- one\n- two"
+        );
+        assert_eq!(
+            normalize_doc_text(
+                "<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>"
+            ),
+            "| A | B |\n| --- | --- |\n| 1 | 2 |"
+        );
+        assert_eq!(
+            normalize_doc_text("<pre>x = 1 &lt; 2</pre>"),
+            "```\nx = 1 < 2\n```"
+        );
     }
 }

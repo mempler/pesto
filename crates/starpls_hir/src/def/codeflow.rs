@@ -345,7 +345,7 @@ pub(crate) struct CodeFlowGraphResult {
     pub(crate) cfg: CodeFlowGraph,
 }
 
-#[allow(unused)]
+#[allow(unused, clippy::clone_on_copy)]
 #[salsa::tracked]
 pub(crate) fn code_flow_graph(db: &dyn Db, file: File) -> CodeFlowGraphResult {
     let info = lower(db, file);

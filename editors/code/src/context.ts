@@ -37,9 +37,26 @@ export class Context {
     const client = await this.getOrCreateClient();
     await client.start();
 
-    // Register commands with the VSCode API.
+    // Register commands and the Starlark Debug Adapter factory with the VSCode API.
     console.log('context: registering commands');
     this.registerCommands();
+    this.registerDebugAdapter();
+  }
+
+  private registerDebugAdapter() {
+    const disposable = vscode.debug.registerDebugAdapterDescriptorFactory('starlark', {
+      createDebugAdapterDescriptor: async () => {
+        const serverPath = await this.ensureServerInstalled();
+        const config = vscode.workspace.getConfiguration('starpls');
+        const bazelPath = config.get<string>('bazelPath');
+        const args = ['dap'];
+        if (bazelPath) {
+          args.push('--bazel_path', bazelPath);
+        }
+        return new vscode.DebugAdapterExecutable(serverPath, args);
+      },
+    });
+    this.disposables.push(disposable);
   }
 
   async stop() {
@@ -55,11 +72,49 @@ export class Context {
     // Determine the path to the server executable, installing it if necessary.
     const serverPath = await this.ensureServerInstalled();
 
+    // Build CLI arguments from VS Code configuration.
+    const config = vscode.workspace.getConfiguration('starpls');
+    const args: string[] = ['server'];
+    const bazelPath = config.get<string>('bazelPath');
+    if (bazelPath) {
+      args.push('--bazel_path', bazelPath);
+    }
+    const buildifierPath = config.get<string>('buildifierPath');
+    if (buildifierPath) {
+      args.push('--buildifier_path', buildifierPath);
+    }
+    if (config.get<boolean>('buildifierLint.enable')) {
+      args.push('--enable_buildifier_lint');
+    }
+    if (config.get<boolean>('enableLabelCompletions')) {
+      args.push('--experimental_enable_label_completions');
+    }
+    if (config.get<boolean>('gotoDefinitionSkipReExports')) {
+      args.push('--experimental_goto_definition_skip_re_exports');
+    }
+    if (config.get<boolean>('inlayHints.enable') === false) {
+      args.push('--disable_inlay_hints');
+    }
+    if (config.get<boolean>('semanticTokens.enable') === false) {
+      args.push('--disable_semantic_tokens');
+    }
+    if (config.get<boolean>('codeLens.enable') === false) {
+      args.push('--disable_code_lens');
+    }
+    if (config.get<boolean>('workspaceIndexing.enable') === false) {
+      args.push('--disable_workspace_indexing');
+    }
+
     // Set up language client/server options.
-    const executable: Executable = { command: serverPath };
+    const executable: Executable = { command: serverPath, args };
     const serverOptions: ServerOptions = { debug: executable, run: executable };
     const clientOptions: LanguageClientOptions = {
       documentSelector: [{ scheme: 'file', language: 'starlark' }],
+      synchronize: {
+        fileEvents: vscode.workspace.createFileSystemWatcher(
+          '**/{BUILD,BUILD.bazel,MODULE.bazel,*.MODULE.bazel,REPO.bazel,VENDOR.bazel,WORKSPACE,WORKSPACE.bazel,*.bzl,*.scl}',
+        ),
+      },
     };
 
     return this._client = new LanguageClient(
@@ -71,8 +126,12 @@ export class Context {
   }
 
   private async ensureServerInstalled(): Promise<string> {
+    const config = vscode.workspace.getConfiguration('starpls');
+    const configuredPath = config.get<string>('serverPath');
     const defaultServerPath = path.join(this.extensionContext.extensionPath, '/bin/starpls');
-    const serverPath = process.env.__STARPLS_SERVER_DEBUG ? process.env.__STARPLS_SERVER_DEBUG : defaultServerPath;
+    const serverPath = process.env.__STARPLS_SERVER_DEBUG
+      || configuredPath
+      || defaultServerPath;
     console.log('context: using server executable at %s', serverPath);
     return serverPath;
   }

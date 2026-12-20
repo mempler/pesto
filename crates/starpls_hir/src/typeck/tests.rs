@@ -54,8 +54,13 @@ fn check_infer_with_options(input: &str, expect: Expect, options: InferenceOptio
     builder.add_function("provider");
     builder.add_function("rule");
     builder.add_function("macro");
+    builder.add_function("subrule");
+    builder.add_function("aspect");
+    builder.add_function("module_extension");
+    builder.add_function("select");
     builder.add_function("struct");
     builder.add_type(FixtureType::new("File", vec![], vec![]));
+    builder.add_type(FixtureType::new("Target", vec![], vec![]));
     builder.add_type(FixtureType::new(
         "ctx",
         vec![
@@ -67,6 +72,12 @@ fn check_infer_with_options(input: &str, expect: Expect, options: InferenceOptio
         ],
         vec![],
     ));
+    builder.add_type(FixtureType::new(
+        "subrule_ctx",
+        vec![("attr", "struct")],
+        vec![],
+    ));
+    builder.add_type(FixtureType::new("module_ctx", vec![], vec![]));
     builder.add_type(FixtureType::new(
         "repository_ctx",
         vec![("attr", "struct")],
@@ -99,11 +110,14 @@ fn check_infer_with_options(input: &str, expect: Expect, options: InferenceOptio
         vec![],
         vec![
             "bool",
+            "dormant_label",
+            "dormant_label_list",
             "int",
             "int_list",
             "label",
             "label_keyed_string_dict",
             "label_list",
+            "label_list_dict",
             "output",
             "output_list",
             "string",
@@ -438,14 +452,14 @@ def foo(a, b, *args, d, **kwargs):
 foo(1, 2, 3, 4, d=5, e=6)
 "#,
         expect![[r#"
-            46..49 "foo": def foo(a, b, *args: Unknown, d, **kwargs: Unknown) -> Unknown
+            46..49 "foo": def foo(a: int, b: int, *args, d: int, **kwargs) -> None
             50..51 "1": Literal[1]
             53..54 "2": Literal[2]
             56..57 "3": Literal[3]
             59..60 "4": Literal[4]
             64..65 "5": Literal[5]
             69..70 "6": Literal[6]
-            46..71 "foo(1, 2, 3, 4, d=5, e=6)": Unknown
+            46..71 "foo(1, 2, 3, 4, d=5, e=6)": None
         "#]],
     );
 }
@@ -460,12 +474,12 @@ def foo(*args, **kwargs):
 foo(1, 2, a=3, b=4)
 "#,
         expect![[r#"
-            37..40 "foo": def foo(*args: Unknown, **kwargs: Unknown) -> Unknown
+            37..40 "foo": def foo(*args, **kwargs) -> None
             41..42 "1": Literal[1]
             44..45 "2": Literal[2]
             49..50 "3": Literal[3]
             54..55 "4": Literal[4]
-            37..56 "foo(1, 2, a=3, b=4)": Unknown
+            37..56 "foo(1, 2, a=3, b=4)": None
         "#]],
     );
 }
@@ -481,12 +495,12 @@ foo(1)
 foo(baz=1)
     "#,
         expect![[r#"
-            25..28 "foo": def foo(bar) -> Unknown
+            25..28 "foo": def foo(bar: int) -> None
             29..30 "1": Literal[1]
-            25..31 "foo(1)": Unknown
-            32..35 "foo": def foo(bar) -> Unknown
+            25..31 "foo(1)": None
+            32..35 "foo": def foo(bar: int) -> None
             40..41 "1": Literal[1]
-            32..42 "foo(baz=1)": Unknown
+            32..42 "foo(baz=1)": None
 
             32..42 Argument missing for parameter(s) "bar"
             40..41 Unexpected keyword argument "baz"
@@ -506,16 +520,16 @@ foo(2, bar=3)
 foo(bar=4)
 "#,
         expect![[r#"
-            28..31 "foo": def foo(*, bar) -> Unknown
+            28..31 "foo": def foo(*, bar: int) -> None
             32..33 "1": Literal[1]
-            28..34 "foo(1)": Unknown
-            35..38 "foo": def foo(*, bar) -> Unknown
+            28..34 "foo(1)": None
+            35..38 "foo": def foo(*, bar: int) -> None
             39..40 "2": Literal[2]
             46..47 "3": Literal[3]
-            35..48 "foo(2, bar=3)": Unknown
-            49..52 "foo": def foo(*, bar) -> Unknown
+            35..48 "foo(2, bar=3)": None
+            49..52 "foo": def foo(*, bar: int) -> None
             57..58 "4": Literal[4]
-            49..59 "foo(bar=4)": Unknown
+            49..59 "foo(bar=4)": None
 
             28..34 Argument missing for parameter(s) "bar"
             32..33 Unexpected positional argument
@@ -534,10 +548,10 @@ def foo(bar):
 foo(bar=1, bar=2)
 "#,
         expect![[r#"
-            25..28 "foo": def foo(bar) -> Unknown
+            25..28 "foo": def foo(bar: int) -> None
             33..34 "1": Literal[1]
             40..41 "2": Literal[2]
-            25..42 "foo(bar=1, bar=2)": Unknown
+            25..42 "foo(bar=1, bar=2)": None
 
             40..41 Unexpected keyword argument "bar"
         "#]],
@@ -563,22 +577,22 @@ foo(**kwargs, *args)
             33..35 "[]": list[Unknown]
             36..42 "kwargs": dict[Unknown, Unknown]
             45..47 "{}": dict[Unknown, Unknown]
-            48..51 "foo": def foo(x, y) -> Unknown
+            48..51 "foo": def foo(x, y: int) -> None
             54..55 "1": Literal[1]
             57..58 "2": Literal[2]
-            48..59 "foo(y=1, 2)": Unknown
-            60..63 "foo": def foo(x, y) -> Unknown
+            48..59 "foo(y=1, 2)": None
+            60..63 "foo": def foo(x, y: int) -> None
             66..72 "kwargs": dict[Unknown, Unknown]
             74..75 "2": Literal[2]
-            60..76 "foo(**kwargs, 2)": Unknown
-            77..80 "foo": def foo(x, y) -> Unknown
+            60..76 "foo(**kwargs, 2)": None
+            77..80 "foo": def foo(x, y: int) -> None
             83..84 "1": Literal[1]
             87..91 "args": list[Unknown]
-            77..92 "foo(y=1, *args)": Unknown
-            93..96 "foo": def foo(x, y) -> Unknown
+            77..92 "foo(y=1, *args)": None
+            93..96 "foo": def foo(x, y: int) -> None
             99..105 "kwargs": dict[Unknown, Unknown]
             108..112 "args": list[Unknown]
-            93..113 "foo(**kwargs, *args)": Unknown
+            93..113 "foo(**kwargs, *args)": None
 
             57..58 Positional argument cannot follow keyword arguments
             74..75 Positional argument cannot follow keyword argument unpacking
@@ -822,7 +836,7 @@ info2 = DataInfo()
             52..66 "data_info_ctor": ProviderRawConstructor
             42..66 "DataInfo, data_info_ctor": tuple[Provider[DataInfo], ProviderRawConstructor]
             69..77 "provider": def provider(*args, **kwargs) -> Unknown
-            85..93 "validate": def validate(*args: Unknown, **kwargs: Unknown) -> Unknown
+            85..93 "validate": def validate(*args, **kwargs) -> None
             69..94 "provider(init = validate)": tuple[Provider[DataInfo], ProviderRawConstructor]
             95..100 "info1": DataInfo
             103..111 "DataInfo": Provider[DataInfo]
@@ -946,18 +960,18 @@ infos = f(info1)
             99..107 "DataInfo": Provider[DataInfo]
             114..119 "\"abc\"": Literal["abc"]
             99..120 "DataInfo(foo = \"abc\")": DataInfo
-            180..185 "print": def print(*args: Any, str: string = None) -> None
+            180..185 "print": def print(*args: Any, sep: string = None) -> None
             186..190 "info": DataInfo
             186..194 "info.foo": Unknown
             180..195 "print(info.foo)": None
             208..212 "info": DataInfo
             207..213 "[info]": list[DataInfo]
             215..220 "info1": DataInfo
-            223..224 "a": def a() -> Unknown
-            223..226 "a()": Unknown
+            223..224 "a": def a() -> DataInfo
+            223..226 "a()": DataInfo
             244..249 "info2": DataInfo | None
-            252..253 "a": def a() -> Unknown
-            252..255 "a()": Unknown
+            252..253 "a": def a() -> DataInfo
+            252..255 "a()": DataInfo
             280..285 "infos": list[DataInfo]
             288..289 "f": def f(info: DataInfo) -> list[DataInfo]
             290..295 "info1": DataInfo
@@ -1228,8 +1242,8 @@ def foo(*nums):
             172..173 "g": Unknown
             176..178 "{}": dict[Unknown, Unknown]
             176..181 "{}[:]": Unknown
-            230..234 "nums": tuple[Unknown, ...]
-            230..237 "nums[:]": list[Unknown]
+            230..234 "nums": tuple[int, ...]
+            230..237 "nums[:]": list[int]
 
             50..53 `start`, `stop`, and `step` operands must be integers or `None`
             59..60 `start`, `stop`, and `step` operands must be integers or `None`
@@ -1316,7 +1330,7 @@ miniature(
         expect![[r#"
             24..33 "miniature": macro
             36..41 "macro": def macro(*args, **kwargs) -> Unknown
-            64..69 "_impl": def _impl() -> Unknown
+            64..69 "_impl": def _impl() -> None
             93..96 "\"a\"": Literal["a"]
             98..102 "attr": attr
             98..109 "attr.string": def string(*args, **kwargs) -> Unknown
@@ -1341,10 +1355,246 @@ miniature(
             271..276 "\"abc\"": Literal["abc"]
             211..279 "miniature(\n    a = \"abc\",\n    b = 1,\n    d = \"abc\",\n    e = \"abc\",\n)": None
 
-            211..279 Argument missing for attribute(s) "c"
+            211..279 Argument missing for attribute(s) "name", "c"
             245..246 Argument of type "Literal[1]" cannot be assigned to parameter of type "string"
             256..261 Cannot set attribute "d"
         "#]],
+    );
+}
+
+#[test]
+fn test_macro_inherit_attrs_and_impl_params() {
+    check_infer_with_options(
+        r#"
+def _base_impl(ctx):
+    return ctx.attr.base_flag
+
+base_rule = rule(
+    implementation = _base_impl,
+    attrs = {
+        "base_flag": attr.bool(),
+    },
+)
+
+def _macro_impl(name, visibility, base_flag, extra):
+    name
+    visibility
+    base_flag
+    extra
+
+child_macro = macro(
+    implementation = _macro_impl,
+    inherit_attrs = base_rule,
+    attrs = {
+        "extra": attr.string(mandatory = True),
+    },
+)
+
+def _child2_impl(name, extra):
+    name
+    extra
+
+child2 = macro(
+    implementation = _child2_impl,
+    inherit_attrs = child_macro,
+    attrs = {
+        "base_flag": None,
+    },
+)
+
+child2(name = "foo", base_flag = True, extra = 123)
+"#,
+        expect![[r#"
+            33..36 "ctx": ctx
+            33..41 "ctx.attr": struct
+            33..51 "ctx.attr.base_flag": bool
+            53..62 "base_rule": rule
+            65..69 "rule": def rule(*args, **kwargs) -> Unknown
+            92..102 "_base_impl": def _base_impl(ctx: ctx) -> bool
+            126..137 "\"base_flag\"": Literal["base_flag"]
+            139..143 "attr": attr
+            139..148 "attr.bool": def bool(*args, **kwargs) -> Unknown
+            139..150 "attr.bool()": Attribute
+            116..157 "{\n        \"base_flag\": attr.bool(),\n    }": dict[string, Attribute]
+            65..160 "rule(\n    implementation = _base_impl,\n    attrs = {\n        \"base_flag\": attr.bool(),\n    },\n)": rule
+            219..223 "name": string
+            228..238 "visibility": list[Label]
+            243..252 "base_flag": bool
+            257..262 "extra": string
+            264..275 "child_macro": macro
+            278..283 "macro": def macro(*args, **kwargs) -> Unknown
+            306..317 "_macro_impl": def _macro_impl(name: string, visibility: list[Label], base_flag: bool, extra: string) -> None
+            339..348 "base_rule": rule
+            372..379 "\"extra\"": Literal["extra"]
+            381..385 "attr": attr
+            381..392 "attr.string": def string(*args, **kwargs) -> Unknown
+            405..409 "True": Literal[True]
+            381..410 "attr.string(mandatory = True)": Attribute
+            362..417 "{\n        \"extra\": attr.string(mandatory = True),\n    }": dict[string, Attribute]
+            278..420 "macro(\n    implementation = _macro_impl,\n    inherit_attrs = base_rule,\n    attrs = {\n        \"extra\": attr.string(mandatory = True),\n    },\n)": macro
+            457..461 "name": string
+            466..471 "extra": string
+            473..479 "child2": macro
+            482..487 "macro": def macro(*args, **kwargs) -> Unknown
+            510..522 "_child2_impl": def _child2_impl(name: string, extra: string) -> None
+            544..555 "child_macro": macro
+            579..590 "\"base_flag\"": Literal["base_flag"]
+            592..596 "None": None
+            569..603 "{\n        \"base_flag\": None,\n    }": dict[string, None]
+            482..606 "macro(\n    implementation = _child2_impl,\n    inherit_attrs = child_macro,\n    attrs = {\n        \"base_flag\": None,\n    },\n)": macro
+            608..614 "child2": macro
+            622..627 "\"foo\"": Literal["foo"]
+            641..645 "True": Literal[True]
+            655..658 "123": Literal[123]
+            608..659 "child2(name = \"foo\", base_flag = True, extra = 123)": None
+
+            641..645 Cannot set attribute "base_flag"
+            655..658 Argument of type "Literal[123]" cannot be assigned to parameter of type "string"
+        "#]],
+        InferenceOptions {
+            infer_ctx_attributes: true,
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn test_rule_parent_and_subrule() {
+    check_infer_with_options(
+        r#"
+def _parent_impl(ctx):
+    return ctx.attr.p
+
+parent_rule = rule(
+    implementation = _parent_impl,
+    attrs = {"p": attr.int()},
+)
+
+child_rule = rule(
+    implementation = _parent_impl,
+    parent = parent_rule,
+    attrs = {"c": attr.string()},
+)
+
+child_rule(name = "t", p = "bad", c = 123)
+
+def _sr_impl(subrule_ctx, x, _tool):
+    subrule_ctx
+    x
+    _tool
+    return 42
+
+my_sr = subrule(
+    implementation = _sr_impl,
+    attrs = {"_tool": attr.label()},
+)
+
+r = my_sr(1)
+r
+"#,
+        expect![[r#"
+            35..38 "ctx": ctx
+            35..43 "ctx.attr": struct
+            35..45 "ctx.attr.p": int
+            47..58 "parent_rule": rule
+            61..65 "rule": def rule(*args, **kwargs) -> Unknown
+            88..100 "_parent_impl": def _parent_impl(ctx: ctx) -> int
+            115..118 "\"p\"": Literal["p"]
+            120..124 "attr": attr
+            120..128 "attr.int": def int(*args, **kwargs) -> Unknown
+            120..130 "attr.int()": Attribute
+            114..131 "{\"p\": attr.int()}": dict[string, Attribute]
+            61..134 "rule(\n    implementation = _parent_impl,\n    attrs = {\"p\": attr.int()},\n)": rule
+            136..146 "child_rule": rule
+            149..153 "rule": def rule(*args, **kwargs) -> Unknown
+            176..188 "_parent_impl": def _parent_impl(ctx: ctx) -> int
+            203..214 "parent_rule": rule
+            229..232 "\"c\"": Literal["c"]
+            234..238 "attr": attr
+            234..245 "attr.string": def string(*args, **kwargs) -> Unknown
+            234..247 "attr.string()": Attribute
+            228..248 "{\"c\": attr.string()}": dict[string, Attribute]
+            149..251 "rule(\n    implementation = _parent_impl,\n    parent = parent_rule,\n    attrs = {\"c\": attr.string()},\n)": rule
+            253..263 "child_rule": rule
+            271..274 "\"t\"": Literal["t"]
+            280..285 "\"bad\"": Literal["bad"]
+            291..294 "123": Literal[123]
+            253..295 "child_rule(name = \"t\", p = \"bad\", c = 123)": None
+            338..349 "subrule_ctx": subrule_ctx
+            354..355 "x": Unknown
+            360..365 "_tool": Target
+            377..379 "42": Literal[42]
+            381..386 "my_sr": Subrule
+            389..396 "subrule": def subrule(*args, **kwargs) -> Unknown
+            419..427 "_sr_impl": def _sr_impl(subrule_ctx: subrule_ctx, x, _tool: Target) -> int
+            442..449 "\"_tool\"": Literal["_tool"]
+            451..455 "attr": attr
+            451..461 "attr.label": def label(*args, **kwargs) -> Unknown
+            451..463 "attr.label()": Attribute
+            441..464 "{\"_tool\": attr.label()}": dict[string, Attribute]
+            389..467 "subrule(\n    implementation = _sr_impl,\n    attrs = {\"_tool\": attr.label()},\n)": Subrule
+            469..470 "r": int
+            473..478 "my_sr": Subrule
+            479..480 "1": Literal[1]
+            473..481 "my_sr(1)": int
+            482..483 "r": int
+
+            280..285 Argument of type "Literal["bad"]" cannot be assigned to parameter of type "int"
+            291..294 Argument of type "Literal[123]" cannot be assigned to parameter of type "string"
+        "#]],
+        InferenceOptions {
+            infer_ctx_attributes: true,
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn test_aspect_and_module_extension_impl_params() {
+    check_infer_with_options(
+        r#"
+def _aspect_impl(target, ctx):
+    target
+    ctx
+    return ctx.attr._tool
+
+my_aspect = aspect(
+    implementation = _aspect_impl,
+    attrs = {"_tool": attr.label()},
+)
+
+def _ext_impl(module_ctx):
+    module_ctx
+
+my_ext = module_extension(
+    implementation = _ext_impl,
+)
+"#,
+        expect![[r#"
+            36..42 "target": Target
+            47..50 "ctx": ctx
+            62..65 "ctx": ctx
+            62..70 "ctx.attr": struct
+            62..76 "ctx.attr._tool": Target
+            78..87 "my_aspect": Aspect
+            90..96 "aspect": def aspect(*args, **kwargs) -> Unknown
+            119..131 "_aspect_impl": def _aspect_impl(target: Target, ctx: ctx) -> Target
+            146..153 "\"_tool\"": Literal["_tool"]
+            155..159 "attr": attr
+            155..165 "attr.label": def label(*args, **kwargs) -> Unknown
+            155..167 "attr.label()": Attribute
+            145..168 "{\"_tool\": attr.label()}": dict[string, Attribute]
+            90..171 "aspect(\n    implementation = _aspect_impl,\n    attrs = {\"_tool\": attr.label()},\n)": Aspect
+            204..214 "module_ctx": module_ctx
+            216..222 "my_ext": module_extension
+            225..241 "module_extension": def module_extension(*args, **kwargs) -> Unknown
+            264..273 "_ext_impl": def _ext_impl(module_ctx: module_ctx) -> None
+            225..276 "module_extension(\n    implementation = _ext_impl,\n)": module_extension
+        "#]],
+        InferenceOptions {
+            infer_ctx_attributes: true,
+            ..Default::default()
+        },
     );
 }
 
@@ -1410,20 +1660,20 @@ my_rule = repository_rule(
             56..69 "ctx.attr.srcs": list[Target]
             71..78 "my_rule": rule
             81..85 "rule": def rule(*args, **kwargs) -> Unknown
-            108..118 "_rule_impl": def _rule_impl(ctx) -> Unknown
+            108..118 "_rule_impl": def _rule_impl(ctx: ctx) -> None
             142..148 "\"srcs\"": Literal["srcs"]
             150..154 "attr": attr
             150..165 "attr.label_list": def label_list(*args, **kwargs) -> Unknown
             150..167 "attr.label_list()": Attribute
             132..174 "{\n        \"srcs\": attr.label_list(),\n    }": dict[string, Attribute]
             81..177 "rule(\n    implementation = _rule_impl,\n    attrs = {\n        \"srcs\": attr.label_list(),\n    },\n)": rule
-            226..230 "srcs": list[Unknown]
+            226..230 "srcs": list[Label]
             233..247 "repository_ctx": repository_ctx
             233..252 "repository_ctx.attr": struct
-            233..257 "repository_ctx.attr.srcs": list[Unknown]
+            233..257 "repository_ctx.attr.srcs": list[Label]
             259..266 "my_rule": repository_rule
             269..284 "repository_rule": def repository_rule(implementation: Unknown, attrs: dict[string, Unknown] | None = None, local: bool = None, environ: Sequence[string] = [], configure: bool = False, remotable: bool = False, doc: string | None = None) -> callable
-            307..328 "_repository_rule_impl": def _repository_rule_impl(repository_ctx) -> Unknown
+            307..328 "_repository_rule_impl": def _repository_rule_impl(repository_ctx: repository_ctx) -> None
             352..358 "\"srcs\"": Literal["srcs"]
             360..364 "attr": attr
             360..375 "attr.label_list": def label_list(*args, **kwargs) -> Unknown
@@ -1519,7 +1769,7 @@ my_rule = rule(
             206..216 "ctx.attr.m": dict[string, list[string]]
             218..225 "my_rule": rule
             228..232 "rule": def rule(*args, **kwargs) -> Unknown
-            255..265 "_rule_impl": def _rule_impl(ctx) -> Unknown
+            255..265 "_rule_impl": def _rule_impl(ctx: ctx) -> None
             289..292 "\"a\"": Literal["a"]
             294..298 "attr": attr
             294..303 "attr.bool": def bool(*args, **kwargs) -> Unknown
@@ -1606,19 +1856,19 @@ my_rule = repository_rule(
         expect![[r#"
             26..29 "ctx": repository_ctx
             26..34 "ctx.attr": struct
-            26..36 "ctx.attr.a": Unknown
+            26..36 "ctx.attr.a": Label
             41..44 "ctx": repository_ctx
             41..49 "ctx.attr": struct
-            41..51 "ctx.attr.b": dict[Unknown, string]
+            41..51 "ctx.attr.b": dict[Label, string]
             56..59 "ctx": repository_ctx
             56..64 "ctx.attr": struct
-            56..66 "ctx.attr.c": list[Unknown]
+            56..66 "ctx.attr.c": list[Label]
             71..74 "ctx": repository_ctx
             71..79 "ctx.attr": struct
-            71..81 "ctx.attr.d": dict[string, Unknown]
+            71..81 "ctx.attr.d": dict[string, Label]
             83..90 "my_rule": repository_rule
             93..108 "repository_rule": def repository_rule(implementation: Unknown, attrs: dict[string, Unknown] | None = None, local: bool = None, environ: Sequence[string] = [], configure: bool = False, remotable: bool = False, doc: string | None = None) -> callable
-            131..141 "_rule_impl": def _rule_impl(ctx) -> Unknown
+            131..141 "_rule_impl": def _rule_impl(ctx: repository_ctx) -> None
             165..168 "\"a\"": Literal["a"]
             170..174 "attr": attr
             170..180 "attr.label": def label(*args, **kwargs) -> Unknown
@@ -1648,7 +1898,7 @@ my_rule = repository_rule(
 
 #[test]
 fn test_infer_ctx_attrs_disabled() {
-    check_infer(
+    check_infer_with_options(
         r#"
 def _rule_impl(ctx):
     foo = ctx.file.foo
@@ -1672,7 +1922,7 @@ my_rule = rule(
             56..69 "ctx.attr.srcs": Unknown
             71..78 "my_rule": rule
             81..85 "rule": def rule(*args, **kwargs) -> Unknown
-            108..118 "_rule_impl": def _rule_impl(ctx) -> Unknown
+            108..118 "_rule_impl": def _rule_impl(ctx) -> None
             142..148 "\"srcs\"": Literal["srcs"]
             150..154 "attr": attr
             150..165 "attr.label_list": def label_list(*args, **kwargs) -> Unknown
@@ -1680,6 +1930,11 @@ my_rule = rule(
             132..174 "{\n        \"srcs\": attr.label_list(),\n    }": dict[string, Attribute]
             81..177 "rule(\n    implementation = _rule_impl,\n    attrs = {\n        \"srcs\": attr.label_list(),\n    },\n)": rule
         "#]],
+        InferenceOptions {
+            infer_ctx_attributes: false,
+            allow_unused_definitions: true,
+            ..Default::default()
+        },
     );
 }
 
@@ -1707,7 +1962,7 @@ foo(
         expect![[r#"
             31..34 "foo": rule
             37..41 "rule": def rule(*args, **kwargs) -> Unknown
-            64..73 "_foo_impl": def _foo_impl(ctx) -> Unknown
+            64..73 "_foo_impl": def _foo_impl(ctx: ctx) -> None
             97..102 "\"bar\"": Literal["bar"]
             104..108 "attr": attr
             104..115 "attr.string": def string(*args, **kwargs) -> Unknown
@@ -2219,16 +2474,16 @@ def baz():
             67..68 "y": Literal["foo"]
             71..76 "\"bar\"": Literal["bar"]
             67..76 "y + \"bar\"": Literal["foobar"]
-            140..143 "baz": def baz() -> Unknown
-            140..145 "baz()": Unknown
-            191..195 "_bar": def _bar() -> Unknown
-            191..197 "_bar()": Unknown
+            140..143 "baz": def baz() -> None
+            140..145 "baz()": None
+            191..195 "_bar": def _bar() -> None
+            191..197 "_bar()": None
             217..221 "True": Literal[True]
             231..232 "x": Literal[1]
             235..236 "1": Literal[1]
             255..256 "x": Literal[2]
             259..260 "2": Literal[2]
-            265..270 "print": def print(*args: Any, str: string = None) -> None
+            265..270 "print": def print(*args: Any, sep: string = None) -> None
             271..272 "x": Literal[2]
             265..273 "print(x)": None
             278..279 "_": Literal[123]
@@ -2333,10 +2588,10 @@ def f():
             36..37 "3": Literal[3]
             29..38 "[1, 2, 3]": list[int]
             11..39 "[x + foo for x in [1, 2, 3]]": list[int]
-            50..51 "x": Unknown
+            50..51 "x": int
             54..57 "foo": int
-            50..57 "x + foo": Unknown
-            40..57 "lambda x: x + foo": def lambda(x) -> Unknown
+            50..57 "x + foo": int
+            40..57 "lambda x: x + foo": def lambda(x: int) -> int
             71..74 "foo": int
             79..80 "y": Literal[1]
             83..84 "1": Literal[1]
@@ -2353,9 +2608,1161 @@ def f():
 }
 
 #[test]
+fn test_select_type_unwrapping() {
+    check_infer(
+        r#"
+x = select({"//a": ["hello"], "//conditions:default": ["world"]}) + ["!"]
+x
+"#,
+        expect![[r#"
+            1..2 "x": list[string]
+            5..11 "select": def select(*args, **kwargs) -> Unknown
+            13..18 "\"//a\"": Literal["//a"]
+            21..28 "\"hello\"": Literal["hello"]
+            20..29 "[\"hello\"]": list[string]
+            31..53 "\"//conditions:default\"": Literal["//conditions:default"]
+            56..63 "\"world\"": Literal["world"]
+            55..64 "[\"world\"]": list[string]
+            12..65 "{\"//a\": [\"hello\"], \"//conditions:default\": [\"world\"]}": dict[string, list[string]]
+            5..66 "select({\"//a\": [\"hello\"], \"//conditions:default\": [\"world\"]})": list[string]
+            70..73 "\"!\"": Literal["!"]
+            69..74 "[\"!\"]": list[string]
+            5..74 "select({\"//a\": [\"hello\"], \"//conditions:default\": [\"world\"]}) + [\"!\"]": list[string]
+            75..76 "x": list[string]
+        "#]],
+    );
+}
+
+#[test]
 fn test_assign_int_literal_to_bool() {
     let db = TestDatabaseBuilder::default().build();
 
     assert!(assign_tys(&db, &TyKind::Int(Some(1)).intern(), &Ty::bool()));
     assert!(assign_tys(&db, &TyKind::Int(Some(0)).intern(), &Ty::bool()));
+}
+
+#[test]
+fn test_scl_and_vendor_api_context() {
+    let mut builder = TestDatabaseBuilder::default();
+    builder.add_function("rule");
+    let mut db = builder.build();
+
+    let scl_file = db.create_file(
+        FileId(0),
+        Dialect::Bazel,
+        Some(FileInfo::Bazel {
+            api_context: APIContext::Scl,
+            is_external: false,
+        }),
+        "x = len([1, 2])\ny = rule()\n".to_string(),
+    );
+    let vendor_file = db.create_file(
+        FileId(1),
+        Dialect::Bazel,
+        Some(FileInfo::Bazel {
+            api_context: APIContext::Vendor,
+            is_external: false,
+        }),
+        "ignore(\"@foo\")\n".to_string(),
+    );
+    let sema = crate::Semantics::new(&db);
+    let scl_scope = sema.scope_for_module(scl_file);
+    assert!(!scl_scope
+        .resolve_name(&crate::Name::from_str("len"))
+        .is_empty());
+    assert!(scl_scope
+        .resolve_name(&crate::Name::from_str("rule"))
+        .is_empty());
+
+    let vendor_scope = sema.scope_for_module(vendor_file);
+    assert!(vendor_scope
+        .resolve_name(&crate::Name::from_str("rule"))
+        .is_empty());
+}
+
+#[test]
+fn test_infer_func_return_types() {
+    check_infer(
+        r#"
+def no_ret():
+    pass
+
+def single_ret():
+    return "hello"
+
+def multi_ret(flag):
+    if flag:
+        return 1
+    return "a"
+
+def fallthrough(flag):
+    if flag:
+        return 1
+
+def bare_ret(flag):
+    if flag:
+        return
+    return 1
+
+def exhaustive(flag):
+    if flag:
+        return 1
+    else:
+        return "b"
+
+def with_fail(flag):
+    if flag:
+        return 1
+    fail("bad")
+
+def always_fail():
+    fail("boom")
+
+def self_rec(n):
+    if n:
+        return self_rec(0)
+    return 1
+
+def mutual_a(n):
+    return mutual_b(n)
+
+def mutual_b(n):
+    return mutual_a(n)
+
+def explicit_unknown():
+    # type: () -> Unknown
+    return 1
+
+f = lambda x: x + 1
+
+r1 = no_ret()
+r2 = single_ret()
+r3 = multi_ret(True)
+r4 = fallthrough(True)
+r5 = bare_ret(True)
+r6 = exhaustive(True)
+r7 = with_fail(True)
+r8 = self_rec(1)
+r9 = mutual_a(1)
+r10 = explicit_unknown()
+r11 = f(2)
+"#,
+        expect![[r#"
+            54..61 "\"hello\"": Literal["hello"]
+            91..95 "flag": bool
+            112..113 "1": Literal[1]
+            125..128 "\"a\"": Literal["a"]
+            160..164 "flag": bool
+            181..182 "1": Literal[1]
+            211..215 "flag": bool
+            243..244 "1": Literal[1]
+            275..279 "flag": bool
+            296..297 "1": Literal[1]
+            323..326 "\"b\"": Literal["b"]
+            356..360 "flag": bool
+            377..378 "1": Literal[1]
+            383..387 "fail": def fail(msg: string = None, attr: string = None, sep: Literal[" "] = None, *args: Any) -> Never
+            388..393 "\"bad\"": Literal["bad"]
+            383..394 "fail(\"bad\")": Never
+            419..423 "fail": def fail(msg: string = None, attr: string = None, sep: Literal[" "] = None, *args: Any) -> Never
+            424..430 "\"boom\"": Literal["boom"]
+            419..431 "fail(\"boom\")": Never
+            457..458 "n": int
+            475..483 "self_rec": def self_rec(n: int) -> Unknown | int
+            484..485 "0": Literal[0]
+            475..486 "self_rec(0)": Unknown
+            498..499 "1": Literal[1]
+            529..537 "mutual_b": def mutual_b(n: int) -> Unknown
+            538..539 "n": int
+            529..540 "mutual_b(n)": Unknown
+            570..578 "mutual_a": def mutual_a(n: int) -> Unknown
+            579..580 "n": int
+            570..581 "mutual_a(n)": Unknown
+            644..645 "1": Literal[1]
+            647..648 "f": def lambda(x: int) -> int
+            661..662 "x": int
+            665..666 "1": Literal[1]
+            661..666 "x + 1": int
+            651..666 "lambda x: x + 1": def lambda(x: int) -> int
+            668..670 "r1": None
+            673..679 "no_ret": def no_ret() -> None
+            673..681 "no_ret()": None
+            682..684 "r2": string
+            687..697 "single_ret": def single_ret() -> string
+            687..699 "single_ret()": string
+            700..702 "r3": int | string
+            705..714 "multi_ret": def multi_ret(flag: bool) -> int | string
+            715..719 "True": Literal[True]
+            705..720 "multi_ret(True)": int | string
+            721..723 "r4": int | None
+            726..737 "fallthrough": def fallthrough(flag: bool) -> int | None
+            738..742 "True": Literal[True]
+            726..743 "fallthrough(True)": int | None
+            744..746 "r5": int | None
+            749..757 "bare_ret": def bare_ret(flag: bool) -> int | None
+            758..762 "True": Literal[True]
+            749..763 "bare_ret(True)": int | None
+            764..766 "r6": int | string
+            769..779 "exhaustive": def exhaustive(flag: bool) -> int | string
+            780..784 "True": Literal[True]
+            769..785 "exhaustive(True)": int | string
+            786..788 "r7": int
+            791..800 "with_fail": def with_fail(flag: bool) -> int
+            801..805 "True": Literal[True]
+            791..806 "with_fail(True)": int
+            807..809 "r8": Unknown | int
+            812..820 "self_rec": def self_rec(n: int) -> Unknown | int
+            821..822 "1": Literal[1]
+            812..823 "self_rec(1)": Unknown | int
+            824..826 "r9": Unknown
+            829..837 "mutual_a": def mutual_a(n: int) -> Unknown
+            838..839 "1": Literal[1]
+            829..840 "mutual_a(1)": Unknown
+            841..844 "r10": Unknown
+            847..863 "explicit_unknown": def explicit_unknown() -> Unknown
+            847..865 "explicit_unknown()": Unknown
+            866..869 "r11": int
+            872..873 "f": def lambda(x: int) -> int
+            874..875 "2": Literal[2]
+            872..876 "f(2)": int
+        "#]],
+    );
+}
+
+#[test]
+fn test_infer_func_param_types_and_kwargs_forwarding() {
+    let code = r#"
+COPTS = ["-Wall"]
+TAGS = ["no_asan"]
+
+def _impl(ctx):
+    pass
+
+base_bin = rule(
+    implementation = _impl,
+    attrs = {
+        "srcs": attr.label_list(),
+        "deps": attr.label_list(),
+        "copts": attr.string_list(),
+        "linkopts": attr.string_list(),
+        "additional_linker_inputs": attr.label_list(),
+    },
+)
+
+def bin_wrapper(**kwargs):
+    base_bin(**kwargs)
+
+def kernel_cc_binary(
+        name,
+        linker_script,
+        srcs = [],
+        deps = [],
+        copts = [],
+        linkopts = [],
+        tags = [],
+        visibility = None,
+        **kwargs):
+    """Defines a freestanding kernel binary."""
+    elf_name = name + "_elf"
+    bin_wrapper(
+        name = elf_name,
+        srcs = srcs,
+        additional_linker_inputs = [linker_script],
+        copts = COPTS + copts,
+        deps = deps,
+        linkopts = ["-T", "$(location %s)" % linker_script] + linkopts,
+        tags = TAGS + tags,
+        visibility = visibility,
+        **kwargs
+    )
+
+def with_defaults(a = 0, b = "", c = False, d = [], e = ["x"], f = None, g = None):
+    if g == None:
+        g = []
+    return g
+
+def with_ops(s, xs, d, fmt_arg, or_list):
+    s.startswith("a")
+    xs.append("b")
+    d.items()
+    _ = "%d" % fmt_arg
+    or_list = or_list or []
+    return or_list
+
+def with_stardoc(alpha, beta, gamma):
+    """
+    Args:
+        alpha (str): Name string.
+        beta (list[int], optional): Numbers.
+        gamma (default: []): Ignored prose.
+    """
+    pass
+
+kernel_cc_binary
+with_defaults
+with_ops
+with_stardoc
+"#;
+    let mut builder = TestDatabaseBuilder::default();
+    builder.add_function("rule");
+    builder.add_type(FixtureType::new(
+        "attr",
+        vec![],
+        vec!["label_list", "string_list"],
+    ));
+    builder.add_global("attr", "attr");
+    builder.set_inference_options(InferenceOptions {
+        allow_unused_definitions: true,
+        ..Default::default()
+    });
+    let mut db = builder.build();
+    let file = db.create_file(
+        FileId(0),
+        Dialect::Bazel,
+        Some(FileInfo::Bazel {
+            api_context: APIContext::Bzl,
+            is_external: false,
+        }),
+        code.to_string(),
+    );
+    let sema = crate::Semantics::new(&db);
+    let diagnostics = db.gcx.with_tcx(&db, |tcx| tcx.diagnostics_for_file(file));
+    assert!(
+        diagnostics.is_empty(),
+        "unexpected diagnostics: {diagnostics:?}"
+    );
+    let module = sema.parse(file).tree(&db);
+    let find_fn = |name: &str| {
+        module
+            .statements()
+            .find_map(|stmt| match stmt {
+                starpls_syntax::ast::Statement::Def(def)
+                    if def
+                        .name()
+                        .and_then(|n| n.name())
+                        .is_some_and(|t| t.text() == name) =>
+                {
+                    sema.callable_for_def(file, def)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    assert_eq!(
+        find_fn("kernel_cc_binary").ty(&db).display(&db).to_string(),
+        "def kernel_cc_binary(name: string, linker_script: Label, srcs: list[Label] = [], deps: list[Label] = [], copts: list[string] = [], linkopts: list[string] = [], tags: list[string] = [], visibility: list[Label] | None = None, **kwargs) -> None"
+    );
+    assert_eq!(
+        find_fn("with_defaults").ty(&db).display(&db).to_string(),
+        "def with_defaults(a: int = 0, b: string = \"\", c: bool = False, d: list[Unknown] = [], e: list[string] = [\"x\"], f = None, g: list[Unknown] | None = None) -> list[Unknown]"
+    );
+    assert_eq!(
+        find_fn("with_ops").ty(&db).display(&db).to_string(),
+        "def with_ops(s: string, xs: list[string], d: dict[Unknown, Unknown], fmt_arg: int, or_list: list[Unknown]) -> list[Unknown]"
+    );
+    assert_eq!(
+        find_fn("with_stardoc").ty(&db).display(&db).to_string(),
+        "def with_stardoc(alpha: string, beta: list[int], gamma) -> None"
+    );
+}
+
+#[test]
+fn test_format_function_in_diagnostic_no_deadlock() {
+    let mut db = TestDatabaseBuilder::default().build();
+    let file = db.create_file(
+        FileId(0),
+        Dialect::Bazel,
+        Some(FileInfo::Bazel {
+            api_context: APIContext::Bzl,
+            is_external: false,
+        }),
+        "def foo(x = 1):\n    return x\n\ny = [foo] + 1\n".to_string(),
+    );
+    let diags = db.gcx.with_tcx(&db, |tcx| tcx.diagnostics_for_file(file));
+    assert!(!diags.is_empty());
+}
+
+#[test]
+fn test_rules_cc_dict_union_large_dict_and_compound_arg_propagation() {
+    let mut builder = TestDatabaseBuilder::default();
+    builder.add_function("rule");
+    builder.add_function("struct");
+    builder.add_function("dict");
+    builder.add_function("list");
+    builder.add_type(FixtureType::new(
+        "attr",
+        vec![],
+        vec!["label_list", "string_list", "bool", "string", "label"],
+    ));
+    builder.add_global("attr", "attr");
+    builder.set_inference_options(InferenceOptions {
+        allow_unused_definitions: true,
+        ..Default::default()
+    });
+    let mut db = builder.build();
+
+    let code = r#"
+def _impl(ctx):
+    pass
+
+def _get_empty_attrs():
+    return {}
+
+def _get_extra_attr():
+    return attr.label()
+
+common_attrs = {
+    "srcs": attr.label_list(),
+    "copts": attr.string_list(),
+    "k01": attr.bool(),
+    "k02": attr.bool(),
+    "k03": attr.bool(),
+    "k04": attr.bool(),
+    "k05": attr.bool(),
+    "k06": attr.bool(),
+    "k07": attr.bool(),
+    "k08": attr.bool(),
+    "k09": attr.bool(),
+    "k10": attr.bool(),
+    "k11": attr.bool(),
+    "k12": attr.bool(),
+    "k13": attr.bool(),
+    "k14": attr.bool(),
+    "k15": attr.bool(),
+    "k16": attr.bool(),
+    "k17": attr.bool(),
+    "k18": attr.bool(),
+    "k19": attr.bool(),
+    "k20": attr.bool(),
+    "k21": attr.bool(),
+    "k22": attr.bool(),
+    "k23": attr.bool(),
+    "k24": attr.bool(),
+    "k25": attr.bool(),
+    "k26": attr.bool(),
+    "k27": attr.bool(),
+    "k28": attr.bool(),
+    "k29": attr.bool(),
+    "k30": attr.bool(),
+    "k31": attr.bool(),
+    "k32": attr.bool(),
+    "k33": attr.bool(),
+}
+
+semantics = struct(
+    get_empty = _get_empty_attrs,
+    get_extra = _get_extra_attr,
+)
+
+cc_library = rule(
+    implementation = _impl,
+    attrs = common_attrs | {
+        "hdrs": attr.label_list(),
+        "deps": attr.label_list(),
+        "extra": semantics.get_extra(),
+        "licenses": attr.string_list() if True else attr.string(),
+    } | semantics.get_empty(),
+)
+
+cc_dict_rule = rule(
+    implementation = _impl,
+    attrs = dict(common_attrs, deps = attr.label_list()),
+)
+
+def kernel_cc_library(
+        name,
+        srcs = [],
+        hdrs = [],
+        copts = [],
+        deps = [],
+        tags = [],
+        features = [],
+        **kwargs):
+    cc_library(
+        name = name,
+        srcs = srcs,
+        hdrs = hdrs,
+        copts = copts,
+        deps = deps,
+        tags = tags,
+        features = ["dbg"] + features,
+        **kwargs
+    )
+
+def compound_and_alias(srcs = None, copts = [], deps = [], extra_srcs = [], cond = False, unknown_base = None):
+    local_srcs = srcs or []
+    cc_dict_rule(
+        name = "t",
+        srcs = local_srcs,
+        copts = unknown_base + copts,
+        deps = list(deps),
+    )
+    cc_library(
+        name = "t2",
+        srcs = extra_srcs if cond else [],
+    )
+"#;
+
+    let file = db.create_file(
+        FileId(0),
+        Dialect::Bazel,
+        Some(FileInfo::Bazel {
+            api_context: APIContext::Bzl,
+            is_external: false,
+        }),
+        code.to_string(),
+    );
+    let sema = crate::Semantics::new(&db);
+    let module = sema.parse(file).tree(&db);
+    let find_fn = |name: &str| {
+        module
+            .statements()
+            .find_map(|stmt| match stmt {
+                starpls_syntax::ast::Statement::Def(def)
+                    if def
+                        .name()
+                        .and_then(|n| n.name())
+                        .is_some_and(|t| t.text() == name) =>
+                {
+                    sema.callable_for_def(file, def)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    assert_eq!(
+        find_fn("kernel_cc_library").ty(&db).display(&db).to_string(),
+        "def kernel_cc_library(name: string, srcs: list[Label] = [], hdrs: list[Label] = [], copts: list[string] = [], deps: list[Label] = [], tags: list[string] = [], features: list[string] = [], **kwargs) -> None"
+    );
+    assert_eq!(
+        find_fn("compound_and_alias").ty(&db).display(&db).to_string(),
+        "def compound_and_alias(srcs: list[Label] | None = None, copts: list[string] = [], deps: list[Label] = [], extra_srcs: list[Label] = [], cond: bool = False, unknown_base: list[string] | None = None) -> None"
+    );
+}
+
+#[test]
+fn test_bidirectional_param_and_ctx_inference() {
+    let mut builder = TestDatabaseBuilder::default();
+    builder.add_function("rule");
+    builder.add_type(FixtureType::new("File", vec![], vec![]));
+    builder.add_type(FixtureType::new("Target", vec![], vec![]));
+    builder.add_type(FixtureType::new(
+        "ctx",
+        vec![("attr", "struct"), ("actions", "struct")],
+        vec![],
+    ));
+    builder.add_type(FixtureType::new("transition", vec![], vec![]));
+    builder.add_function("transition");
+    builder.add_type(FixtureType::new("attr", vec![], vec!["label_list", "int"]));
+    builder.add_global("attr", "attr");
+    builder.set_inference_options(InferenceOptions {
+        allow_unused_definitions: true,
+        ..Default::default()
+    });
+    let mut db = builder.build();
+
+    let code = r#"
+def _helper(ctx, out):
+    ctx.actions
+    return ctx.attr.size_mb
+
+def _impl(ctx):
+    out = ctx.attr.name
+    return _helper(ctx, out)
+
+my_rule = rule(
+    implementation = _impl,
+    attrs = {
+        "srcs": attr.label_list(),
+        "size_mb": attr.int(),
+    },
+)
+
+def make_action(ctx):
+    return ctx.actions
+
+def inner_wins(srcs = []):
+    my_rule(name = "a", srcs = srcs)
+
+inner_wins(["a.c"])
+
+def outer_fills(x, y):
+    return x
+
+outer_fills("hi", 42)
+
+def outer_refines(xs = []):
+    return xs
+
+outer_refines([1, 2])
+
+def kw_only(*, flag):
+    return flag
+
+kw_only(123)
+"#;
+
+    let file = db.create_file(
+        FileId(0),
+        Dialect::Bazel,
+        Some(FileInfo::Bazel {
+            api_context: APIContext::Bzl,
+            is_external: false,
+        }),
+        code.to_string(),
+    );
+    let sema = crate::Semantics::new(&db);
+    let module = sema.parse(file).tree(&db);
+    let find_fn = |name: &str| {
+        module
+            .statements()
+            .find_map(|stmt| match stmt {
+                starpls_syntax::ast::Statement::Def(def)
+                    if def
+                        .name()
+                        .and_then(|n| n.name())
+                        .is_some_and(|t| t.text() == name) =>
+                {
+                    sema.callable_for_def(file, def)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    assert_eq!(
+        find_fn("_helper").ty(&db).display(&db).to_string(),
+        "def _helper(ctx: ctx, out: string) -> int"
+    );
+    assert_eq!(
+        find_fn("_impl").ty(&db).display(&db).to_string(),
+        "def _impl(ctx: ctx) -> int"
+    );
+    assert_eq!(
+        find_fn("make_action").ty(&db).display(&db).to_string(),
+        "def make_action(ctx: ctx) -> struct"
+    );
+    assert_eq!(
+        find_fn("inner_wins").ty(&db).display(&db).to_string(),
+        "def inner_wins(srcs: list[Label] = []) -> None"
+    );
+    assert_eq!(
+        find_fn("outer_fills").ty(&db).display(&db).to_string(),
+        "def outer_fills(x: string, y: int) -> string"
+    );
+    assert_eq!(
+        find_fn("outer_refines").ty(&db).display(&db).to_string(),
+        "def outer_refines(xs: list[int] = []) -> list[int]"
+    );
+    assert_eq!(
+        find_fn("kw_only").ty(&db).display(&db).to_string(),
+        "def kw_only(*, flag) -> Unknown"
+    );
+}
+
+#[test]
+fn test_depset_generics_and_empty_containers() {
+    let mut builder = TestDatabaseBuilder::default();
+    builder.add_function("rule");
+    builder.add_function("depset");
+    builder.add_function("DefaultInfo");
+    builder.add_type(FixtureType::new("File", vec![("path", "string")], vec![]));
+    builder.add_type(FixtureType::new("Target", vec![], vec![]));
+    builder.add_type(FixtureType::new("depset", vec![], vec!["to_list"]));
+    builder.add_type(FixtureType::new(
+        "DefaultInfo",
+        vec![("files", "depset")],
+        vec![],
+    ));
+    builder.add_type(FixtureType::new("actions", vec![], vec!["declare_file"]));
+    builder.add_type(FixtureType::new(
+        "ctx",
+        vec![("attr", "struct"), ("actions", "actions")],
+        vec![],
+    ));
+    builder.add_type(FixtureType::new(
+        "attr",
+        vec![],
+        vec!["label_keyed_string_dict"],
+    ));
+    builder.add_global("attr", "attr");
+    builder.set_inference_options(InferenceOptions {
+        allow_unused_definitions: true,
+        ..Default::default()
+    });
+    let mut db = builder.build();
+
+    let code = r#"
+d_empty = depset()
+d_str = depset(["a", "b"])
+d_trans = depset(direct = ["c"], transitive = [d_str])
+l_str = d_trans.to_list()
+d_annot = depset(["x"]) # type: depset[string]
+d_bad = depset([1]) # type: depset[string]
+
+def _impl(ctx):
+    out = ctx.attr.name
+    inputs = []
+    for target, dest_path in ctx.attr.files.items():
+        t_files = target.files
+        target_files = t_files.to_list()
+        src = target_files[0]
+        inputs.append(src)
+    d_out = depset(target_files)
+    info = DefaultInfo(files = d_out)
+    info_files = info.files
+    return [info]
+
+my_rule = rule(
+    implementation = _impl,
+    attrs = {
+        "files": attr.label_keyed_string_dict(),
+    },
+)
+
+def unwrap_depset(d):
+    return d.to_list()
+
+unwrap_depset(depset([1, 2]))
+
+def mut_examples():
+    xs = []
+    xs.extend([1, 2])
+    ys = []
+    ys += ["a"]
+    d = {}
+    d["k"] = 1
+    cyc = []
+    cyc.append(cyc[0])
+    return xs
+"#;
+
+    let file = db.create_file(
+        FileId(0),
+        Dialect::Bazel,
+        Some(FileInfo::Bazel {
+            api_context: APIContext::Bzl,
+            is_external: false,
+        }),
+        code.to_string(),
+    );
+    let sema = crate::Semantics::new(&db);
+    let module = sema.parse(file).tree(&db);
+
+    let find_var_ty = |name: &str| {
+        module
+            .syntax()
+            .descendants()
+            .filter_map(starpls_syntax::ast::AssignStmt::cast)
+            .find_map(|assign| match assign.lhs()? {
+                starpls_syntax::ast::Expression::Name(n)
+                    if n.name().is_some_and(|t| t.text() == name) =>
+                {
+                    sema.type_of_expr(file, &starpls_syntax::ast::Expression::Name(n))
+                        .map(|t| t.display(&db).to_string())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("variable `{name}` not found"))
+    };
+
+    let find_fn = |name: &str| {
+        module
+            .statements()
+            .find_map(|stmt| match stmt {
+                starpls_syntax::ast::Statement::Def(def)
+                    if def
+                        .name()
+                        .and_then(|n| n.name())
+                        .is_some_and(|t| t.text() == name) =>
+                {
+                    sema.callable_for_def(file, def)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    assert_eq!(find_var_ty("d_empty"), "depset[Unknown]");
+    assert_eq!(find_var_ty("d_str"), "depset[string]");
+    assert_eq!(find_var_ty("d_trans"), "depset[string]");
+    assert_eq!(find_var_ty("l_str"), "list[string]");
+    assert_eq!(find_var_ty("d_annot"), "depset[string]");
+    assert_eq!(find_var_ty("d_bad"), "depset[string]");
+    assert_eq!(find_var_ty("t_files"), "depset[File]");
+    assert_eq!(find_var_ty("target_files"), "list[File]");
+    assert_eq!(find_var_ty("src"), "File");
+    assert_eq!(find_var_ty("inputs"), "list[File]");
+    assert_eq!(find_var_ty("d_out"), "depset[File]");
+    assert_eq!(find_var_ty("info_files"), "depset[File]");
+
+    assert_eq!(
+        find_fn("unwrap_depset").ty(&db).display(&db).to_string(),
+        "def unwrap_depset(d: depset[int]) -> list[int]"
+    );
+    assert_eq!(find_var_ty("xs"), "list[int]");
+    assert_eq!(find_var_ty("ys"), "list[string]");
+    assert_eq!(find_var_ty("d"), "dict[string, int]");
+    assert_eq!(find_var_ty("cyc"), "list[Unknown]");
+
+    let diags: Vec<_> = db
+        .gcx()
+        .with_tcx(&db, |tcx| tcx.diagnostics_for_file(file))
+        .into_iter()
+        .map(|d| d.message)
+        .collect();
+    assert!(
+        diags
+            .iter()
+            .any(|m| m.contains("depset[int]") && m.contains("depset[string]")),
+        "expected depset assignability error, got: {diags:?}"
+    );
+}
+
+#[test]
+fn test_upstream_pr_and_issue_fixes() {
+    // 1. PR #444 / Issue #441: union return type comments & Optional[T]
+    check_infer(
+        r#"
+def baz():
+    # type: () -> string | int | None
+    pass
+
+def opt():
+    # type: () -> Optional[string]
+    pass
+
+a = baz()
+b = opt()
+"#,
+        expect![[r#"
+            116..117 "a": string | int | None
+            120..123 "baz": def baz() -> string | int | None
+            120..125 "baz()": string | int | None
+            126..127 "b": string | None
+            130..133 "opt": def opt() -> string | None
+            130..135 "opt()": string | None
+        "#]],
+    );
+
+    // 2. PR #438 / Issue #257: bare `*` marker in function type comments
+    check_infer(
+        r#"
+def bazel_env(*, name, tools = {}, **kwargs):
+    # type: (string, dict[string, string], **string) -> None
+    pass
+
+bazel_env(name = "ok", tools = {"a": "b"})
+bazel_env(name = {})
+"#,
+        expect![[r#"
+            32..34 "{}": dict[Unknown, Unknown]
+            118..127 "bazel_env": def bazel_env(*, name: string, tools: dict[string, string] = {}, **kwargs: string) -> None
+            135..139 "\"ok\"": Literal["ok"]
+            150..153 "\"a\"": Literal["a"]
+            155..158 "\"b\"": Literal["b"]
+            149..159 "{\"a\": \"b\"}": dict[string, string]
+            118..160 "bazel_env(name = \"ok\", tools = {\"a\": \"b\"})": None
+            161..170 "bazel_env": def bazel_env(*, name: string, tools: dict[string, string] = {}, **kwargs: string) -> None
+            178..180 "{}": dict[Unknown, Unknown]
+            161..181 "bazel_env(name = {})": None
+
+            178..180 Argument of type "dict[Unknown, Unknown]" cannot be assigned to parameter of type "string"
+        "#]],
+    );
+
+    // 3. PR #440 / Issue #439: loop iterable referencing loop variable name
+    check_infer(
+        r#"
+def f():
+    for x in [1, 2]:
+        for x in [x]:
+            x
+"#,
+        expect![[r#"
+            18..19 "x": int
+            24..25 "1": Literal[1]
+            27..28 "2": Literal[2]
+            23..29 "[1, 2]": list[int]
+            43..44 "x": int
+            49..50 "x": int
+            48..51 "[x]": list[int]
+            65..66 "x": int
+        "#]],
+    );
+    check_infer(
+        r#"
+for x in x:
+    x
+"#,
+        expect![[r#"
+            5..6 "x": Unknown
+            10..11 "x": Unbound
+            17..18 "x": Unknown
+
+            10..11 "x" is not defined
+        "#]],
+    );
+
+    // 4. PR #423: `print(..., sep = ...)`
+    check_infer(
+        r#"print("a", sep = ",")"#,
+        expect![[r#"
+            0..5 "print": def print(*args: Any, sep: string = None) -> None
+            6..9 "\"a\"": Literal["a"]
+            17..20 "\",\"": Literal[","]
+            0..21 "print(\"a\", sep = \",\")": None
+        "#]],
+    );
+
+    // 5. Issue #386: empty container in `if` expr and list `+`
+    check_infer(
+        r#"
+def f(cond):
+    args = ["foo"] + (["--bar"] if cond else [])
+    d = {"a": 1} if cond else {}
+    return args
+"#,
+        expect![[r#"
+            18..22 "args": list[string]
+            26..31 "\"foo\"": Literal["foo"]
+            25..32 "[\"foo\"]": list[string]
+            37..44 "\"--bar\"": Literal["--bar"]
+            36..45 "[\"--bar\"]": list[string]
+            49..53 "cond": Unknown
+            59..61 "[]": list[Unknown]
+            36..61 "[\"--bar\"] if cond else []": list[string]
+            35..62 "([\"--bar\"] if cond else [])": list[string]
+            25..62 "[\"foo\"] + ([\"--bar\"] if cond else [])": list[string]
+            67..68 "d": dict[string, int]
+            72..75 "\"a\"": Literal["a"]
+            77..78 "1": Literal[1]
+            71..79 "{\"a\": 1}": dict[string, int]
+            83..87 "cond": Unknown
+            93..95 "{}": dict[Unknown, Unknown]
+            71..95 "{\"a\": 1} if cond else {}": dict[string, int]
+            107..111 "args": list[string]
+        "#]],
+    );
+
+    // 6. Issue #171: union binary ops
+    check_infer(
+        r#"
+def f(x, y):
+    # type: (Any | Unknown, int | float) -> None
+    s = "prefix_" + x
+    n = y + 1
+"#,
+        expect![[r#"
+            67..68 "s": Unknown
+            71..80 "\"prefix_\"": Literal["prefix_"]
+            83..84 "x": Any | Unknown
+            71..84 "\"prefix_\" + x": Unknown
+            89..90 "n": int | float
+            93..94 "y": int | float
+            97..98 "1": Literal[1]
+            93..98 "y + 1": int | float
+        "#]],
+    );
+
+    // 7. Issue #406: calling a union of callables
+    check_infer(
+        r#"
+def func1():
+    return 1
+
+def func2():
+    return "a"
+
+def f(cond):
+    my_func = func1 if cond else func2
+    res = my_func()
+"#,
+        expect![[r#"
+            25..26 "1": Literal[1]
+            52..55 "\"a\"": Literal["a"]
+            74..81 "my_func": def func1() -> int | def func2() -> string
+            84..89 "func1": def func1() -> int
+            93..97 "cond": Unknown
+            103..108 "func2": def func2() -> string
+            84..108 "func1 if cond else func2": def func1() -> int | def func2() -> string
+            113..116 "res": int | string
+            119..126 "my_func": def func1() -> int | def func2() -> string
+            119..128 "my_func()": int | string
+        "#]],
+    );
+
+    // 8. Issues #405 & #367: variable read before reassignment inside a loop
+    check_infer_with_unused_definitions(
+        r#"
+def foo():
+    found = False
+    for i in range(10):
+        if found:
+            break
+        if i == 5:
+            found = True
+    return ""
+"#,
+        expect![[r#"
+            16..21 "found": Literal[False]
+            24..29 "False": Literal[False]
+            38..39 "i": int
+            43..48 "range": def range(x0: int, x1: int = None, x2: int = None) -> range
+            49..51 "10": Literal[10]
+            43..52 "range(10)": range
+            65..70 "found": Literal[False]
+            101..102 "i": int
+            106..107 "5": Literal[5]
+            101..107 "i == 5": bool
+            121..126 "found": Literal[True]
+            129..133 "True": Literal[True]
+            145..147 "\"\"": Literal[""]
+        "#]],
+    );
+
+    // 9. Issue #417: struct field inference through function return
+    check_infer(
+        r#"
+def make_s():
+    return struct(field1 = 1, field2 = "hi")
+
+s = make_s()
+f1 = s.field1
+"#,
+        expect![[r#"
+            26..32 "struct": def struct(*args, **kwargs) -> Unknown
+            42..43 "1": Literal[1]
+            54..58 "\"hi\"": Literal["hi"]
+            26..59 "struct(field1 = 1, field2 = \"hi\")": struct
+            61..62 "s": struct
+            65..71 "make_s": def make_s() -> struct
+            65..73 "make_s()": struct
+            74..76 "f1": Literal[1]
+            79..80 "s": struct
+            79..87 "s.field1": Literal[1]
+        "#]],
+    );
+
+    // 10. PR #425 & #428/#419: `flag_alias` and `bazel_dep(repo_name = None)`
+    let mut db = TestDatabaseBuilder::default().build();
+    let file = db.create_file(
+        FileId(0),
+        Dialect::Bazel,
+        Some(FileInfo::Bazel {
+            api_context: APIContext::Module,
+            is_external: false,
+        }),
+        r#"
+flag_alias(name = "foo", starlark_flag = "//defs:foo")
+bazel_dep(name = "rules_cc", version = "0.1.0", repo_name = None)
+"#
+        .to_string(),
+    );
+    let diagnostics = db.gcx.with_tcx(&db, |tcx| tcx.diagnostics_for_file(file));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+
+    // 11. Issues #388 & #102: `macro(inherit_attrs = ...)` and `callable` protocol
+    let mut db = TestDatabaseBuilder::default();
+    db.add_function("rule");
+    db.add_function("macro");
+    let db = db.build();
+    let rule_ty = TyKind::Rule(crate::typeck::Rule {
+        kind: crate::typeck::RuleKind::Build,
+        doc: None,
+        attrs: None,
+    })
+    .intern();
+    let (callable_ty, errs) = crate::typeck::resolve_builtin_type_ref(
+        &db,
+        &crate::typeck::TypeRef::from_str_opt("callable"),
+    );
+    assert!(errs.is_empty());
+    assert!(assign_tys(&db, &rule_ty, &callable_ty));
+    let (rule_ref_ty, errs) =
+        crate::typeck::resolve_builtin_type_ref(&db, &crate::typeck::TypeRef::from_str_opt("rule"));
+    assert!(errs.is_empty());
+    assert!(assign_tys(&db, &rule_ty, &rule_ref_ty));
+}
+
+#[test]
+fn test_native_type_annotations() {
+    let mut db = TestDatabaseBuilder::default();
+    db.add_function("str");
+    let mut db = db.build();
+    let src = r#"
+def f(x: int, y: list[string] = [], *args: int, **kwargs: Any) -> bool | None:
+    if x > 0:
+        return True
+    return None
+
+z: dict[string, int] = {"a": 1}
+w: str = "hi"
+u = None  # type: Union[string, None]
+r = f(1)
+"#;
+    let file = db.create_file(
+        FileId(0),
+        Dialect::Bazel,
+        Some(FileInfo::Bazel {
+            api_context: APIContext::Bzl,
+            is_external: false,
+        }),
+        src.to_string(),
+    );
+    let diagnostics = db.gcx.with_tcx(&db, |tcx| tcx.diagnostics_for_file(file));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    let mut parse_errors = Vec::new();
+    starpls_syntax::parse_module(src, &mut |err| parse_errors.push(err));
+    assert!(parse_errors.is_empty(), "{parse_errors:#?}");
+
+    let sema = crate::Semantics::new(&db);
+    let parse = sema.parse(file);
+    let root = parse.syntax(&db);
+    let r_ty = root
+        .descendants()
+        .filter_map(starpls_syntax::ast::AssignStmt::cast)
+        .find(|s| s.lhs().is_some_and(|l| l.syntax().text() == "r"))
+        .and_then(|s| sema.type_of_expr(file, &s.lhs()?))
+        .unwrap();
+    assert_eq!(r_ty.display(&db).to_string(), "bool | None");
+}
+
+#[test]
+fn test_return_type_checking() {
+    let mut db = TestDatabaseBuilder::default().build();
+    let file = db.create_file(
+        FileId(0),
+        Dialect::Bazel,
+        Some(FileInfo::Bazel {
+            api_context: APIContext::Bzl,
+            is_external: false,
+        }),
+        r#"
+def bad() -> int:
+    return "oops"
+
+def good(flag: bool) -> int | None:
+    if flag:
+        return 1
+    return None
+
+def outer() -> int:
+    def inner() -> string:
+        return "ok"
+    _ = inner()
+    return 42
+"#
+        .to_string(),
+    );
+    let diagnostics = db.gcx.with_tcx(&db, |tcx| tcx.diagnostics_for_file(file));
+    let ret_errors: Vec<_> = diagnostics
+        .iter()
+        .filter(|d| d.message.contains("not assignable to declared return type"))
+        .collect();
+    assert_eq!(ret_errors.len(), 1, "{diagnostics:#?}");
+    assert!(ret_errors[0].message.contains("Literal[\"oops\"]"));
+    assert!(ret_errors[0].message.contains("\"int\""));
 }

@@ -65,10 +65,8 @@ pub fn attribute_type_string_from_discriminator(value: Discriminator) -> String 
         IntegerList => "List of ints",
         LabelListDict => "Dict of Labels",
         StringDict => "Dict of strings",
-        // TODO(withered-magic): Handle StringListDict.
-        StringListDict => "Unknown",
-        // TODO(withered-magic): Handle LabelKeyedStringDict.
-        LabelKeyedStringDict => "Unknown",
+        StringListDict => "Dict of strings to Lists of strings",
+        LabelKeyedStringDict => "Dict of Labels to strings",
         _ => "Unknown",
     }
     .to_string()

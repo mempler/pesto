@@ -8,8 +8,5 @@ edition = "2021"
 [dependencies]
 starpls_lexer = { path = "../starpls_lexer" }
 starpls_parser = { path = "../starpls_parser" }
-rowan = "0.15.11"
-line-index = "0.1.0"
-
-[build-dependencies]
-cc = "*"
+rowan = "0.17.0"
+line-index = "0.1.2"

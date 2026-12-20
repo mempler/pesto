@@ -3,11 +3,15 @@ use crate::marker::CompletedMarker;
 use crate::syntax_kind::SyntaxKindSet;
 use crate::SyntaxKind;
 
-const TYPE_START: SyntaxKindSet = SyntaxKindSet::new(&[T![ident], ELLIPSIS]);
+const TYPE_START: SyntaxKindSet = SyntaxKindSet::new(&[T![ident], T![None], T!['('], ELLIPSIS]);
 
 const PARAMETER_TYPE_START: SyntaxKindSet = TYPE_START.union(SyntaxKindSet::new(&[T![*], T![**]]));
 
 const EMPTY: SyntaxKindSet = SyntaxKindSet::new(&[]);
+
+fn at_ellipsis(p: &Parser) -> bool {
+    p.at(ELLIPSIS) || (p.at(T![.]) && p.nth(1) == T![.] && p.nth(2) == T![.])
+}
 
 pub(crate) fn types(p: &mut Parser, stop: Option<SyntaxKind>) {
     let cond = |p: &mut Parser| match stop {
@@ -23,7 +27,7 @@ pub(crate) fn types(p: &mut Parser, stop: Option<SyntaxKind>) {
             p.error_recover_until("Expected \",\"", EMPTY);
             break;
         }
-        if !p.at_kinds(TYPE_START) {
+        if !p.at_kinds(TYPE_START) && !at_ellipsis(p) {
             p.error_recover_until("Expected type", EMPTY);
             break;
         }
@@ -42,7 +46,7 @@ pub(crate) fn parameter_types(p: &mut Parser) {
 pub(crate) fn parameter_type(p: &mut Parser) {
     let m = p.start();
     match p.current() {
-        T![ident] => {
+        T![ident] | T![None] | T!['('] => {
             union_type(p);
             m.complete(p, SIMPLE_PARAMETER_TYPE);
         }
@@ -58,6 +62,12 @@ pub(crate) fn parameter_type(p: &mut Parser) {
         }
         ELLIPSIS => {
             p.bump(ELLIPSIS);
+            m.complete(p, SIMPLE_PARAMETER_TYPE);
+        }
+        _ if at_ellipsis(p) => {
+            p.bump(T![.]);
+            p.bump(T![.]);
+            p.bump(T![.]);
             m.complete(p, SIMPLE_PARAMETER_TYPE);
         }
         _ => unreachable!(),
@@ -113,6 +123,13 @@ pub(crate) fn type_(p: &mut Parser) -> Option<CompletedMarker> {
             p.bump(ELLIPSIS);
             m.complete(p, ELLIPSIS_TYPE)
         }
+        _ if at_ellipsis(p) => {
+            let m = p.start();
+            p.bump(T![.]);
+            p.bump(T![.]);
+            p.bump(T![.]);
+            m.complete(p, ELLIPSIS_TYPE)
+        }
         _ => {
             p.error_recover_until("Expected type", EMPTY);
             return None;
@@ -123,7 +140,7 @@ pub(crate) fn type_(p: &mut Parser) -> Option<CompletedMarker> {
 pub(crate) fn function_type(p: &mut Parser) -> CompletedMarker {
     let m = p.start();
     p.bump(T!['(']);
-    if p.at_kinds(TYPE_START) {
+    if p.at_kinds(PARAMETER_TYPE_START) || at_ellipsis(p) {
         let m = p.start();
         parameter_types(p);
         m.complete(p, PARAMETER_TYPES);
@@ -132,11 +149,16 @@ pub(crate) fn function_type(p: &mut Parser) -> CompletedMarker {
         p.error_recover_until("\"(\" was not closed", EMPTY);
         return m.complete(p, FUNCTION_TYPE);
     }
-    if !p.eat(ARROW) {
+    if p.eat(ARROW) {
+        // Consumed single ARROW token from type-comment lexer.
+    } else if p.at(T![-]) && p.nth(1) == T![>] {
+        p.bump(T![-]);
+        p.bump(T![>]);
+    } else {
         p.error_recover_until("Expected \"->\"", EMPTY);
         return m.complete(p, FUNCTION_TYPE);
     }
-    type_(p);
+    union_type(p);
     m.complete(p, FUNCTION_TYPE)
 }
 

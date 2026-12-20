@@ -25,6 +25,7 @@ pub(crate) struct Intrinsics {
     pub(crate) bytes_base_class: IntrinsicClass,
     pub(crate) list_base_class: IntrinsicClass,
     pub(crate) dict_base_class: IntrinsicClass,
+    pub(crate) depset_base_class: IntrinsicClass,
 }
 
 /// This serves to pre-intern common types.
@@ -94,6 +95,7 @@ pub(crate) struct IntrinsicFieldTypes {
     pub(crate) field_tys: Vec<Binders>,
 }
 
+#[allow(clippy::clone_on_copy)]
 #[salsa::tracked]
 pub(crate) fn intrinsic_field_types(db: &dyn Db, class: IntrinsicClass) -> IntrinsicFieldTypes {
     let field_tys = class
@@ -131,15 +133,32 @@ impl IntrinsicFunction {
             return None;
         }
 
-        let known_keys = args
-            .filter_map(|(arg, ty)| match arg {
-                Argument::Keyword { name, .. } => Some((
-                    InternedString::new(db, name.as_str().to_string().into_boxed_str()),
-                    ty.clone(),
-                )),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let mut known_keys: Vec<(InternedString, Ty)> = Vec::new();
+        let mut insert_or_replace = |key: InternedString, val: Ty| {
+            if let Some((_, existing)) = known_keys.iter_mut().find(|(k, _)| *k == key) {
+                *existing = val;
+            } else {
+                known_keys.push((key, val));
+            }
+        };
+        for (arg, ty) in args {
+            match arg {
+                Argument::Keyword { name, .. } => {
+                    insert_or_replace(
+                        InternedString::new(db, name.as_str().to_string().into_boxed_str()),
+                        ty.clone(),
+                    );
+                }
+                Argument::Simple { .. } | Argument::UnpackedDict { .. } => {
+                    if let TyKind::Dict(_, _, Some(lit)) = ty.kind() {
+                        for (k, v) in lit.known_keys.iter() {
+                            insert_or_replace(*k, v.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
 
         let key_ty = if known_keys.is_empty() {
             Ty::unknown()
@@ -217,6 +236,7 @@ impl IntrinsicFunctionParam {
     }
 }
 
+#[allow(clippy::clone_on_copy)]
 #[salsa::tracked]
 pub(crate) fn intrinsic_functions(db: &dyn Db) -> IntrinsicFunctions {
     // TODO(withered-magic): Many of these signatures are wrong
@@ -578,7 +598,7 @@ determined by the host application.
         vec![
             ArgsList { ty: Any.intern() },
             Keyword {
-                name: Name::new_inline("str"),
+                name: Name::new_inline("sep"),
                 ty: Ty::string(),
                 deprecated: false,
             },
@@ -781,6 +801,7 @@ zip(range(10), ["a", "b", "c"])         # [(0, "a"), (1, "b"), (2, "c")]
     IntrinsicFunctions::new(db, functions)
 }
 
+#[allow(clippy::clone_on_copy)]
 #[salsa::tracked]
 pub(crate) fn intrinsic_types(db: &dyn Db) -> Intrinsics {
     Intrinsics::new(
@@ -790,6 +811,7 @@ pub(crate) fn intrinsic_types(db: &dyn Db) -> Intrinsics {
         make_bytes_base_class(db),
         make_list_base_class(db),
         make_dict_base_class(db),
+        make_depset_base_class(db),
     )
 }
 
@@ -1845,6 +1867,23 @@ x.values()                              # [1, 2]
                 2,
             ),
         ],
+    )
+}
+
+fn make_depset_base_class(db: &dyn Db) -> IntrinsicClass {
+    use TyKind::*;
+    IntrinsicClass::new(
+        db,
+        crate::Name::new_inline("depset"),
+        1,
+        vec![function_field(
+            db,
+            "to_list",
+            r#"Returns a list of the elements, without duplicates, in the depset's traversal order. Note that order is unspecified (but deterministic) for elements that were added more than once to the depset. Order is also unspecified for `"default"`-ordered depsets, and for elements of child depsets whose order differs from that of the parent depset. The list is a copy; modifying it has no effect on the depset and vice versa."#,
+            vec![],
+            List(BoundVar(0).intern()),
+            1,
+        )],
     )
 }
 

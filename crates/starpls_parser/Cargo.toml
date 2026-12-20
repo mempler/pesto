@@ -7,8 +7,8 @@ edition = "2021"
 
 [dependencies]
 drop_bomb = "0.1.5"
-runfiles = { path = "../../vendor/runfiles" }
 starpls_lexer = { path = "../starpls_lexer" }
 
 [dev-dependencies]
-expect-test = "1.4.1"
+expect-test = "1.5.1"
+runfiles = { path = "../../vendor/runfiles" }

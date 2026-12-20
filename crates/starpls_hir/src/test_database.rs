@@ -95,6 +95,14 @@ impl starpls_common::Db for TestDatabase {
     fn resolve_build_file(&self, _file_id: FileId) -> Option<String> {
         None
     }
+
+    fn resolve_file_label(&self, _file_id: FileId) -> Option<String> {
+        None
+    }
+
+    fn resolve_package_dir(&self, _file_id: FileId) -> Option<PathBuf> {
+        None
+    }
 }
 
 impl crate::Db for TestDatabase {

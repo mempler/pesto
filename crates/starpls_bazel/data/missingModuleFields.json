@@ -225,5 +225,188 @@
         "return_type": "CcInfo"
       }
     }
+  ],
+  "attr": [
+    {
+      "name": "label_list_dict",
+      "doc": "Creates a dictionary attribute mapping strings to lists of labels.",
+      "callable": {
+        "params": [
+          {
+            "name": "allow_empty",
+            "type": "bool",
+            "doc": "True if the dictionary can be empty.",
+            "default_value": "True",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "allow_files",
+            "type": "bool; or sequence of strings; or None",
+            "doc": "Whether File targets are allowed.",
+            "default_value": "None",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "default",
+            "type": "dict",
+            "doc": "A default value of the attribute.",
+            "default_value": "{}",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "doc",
+            "type": "string",
+            "doc": "A description of the attribute.",
+            "default_value": "''",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "mandatory",
+            "type": "bool",
+            "doc": "If True, the value must be specified explicitly.",
+            "default_value": "False",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "providers",
+            "type": "sequence of providers; or sequence of sequences of providers",
+            "doc": "The providers that must be given by any dependency appearing in this attribute.",
+            "default_value": "[]",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "configurable",
+            "type": "bool; or None",
+            "doc": "Whether the attribute is configurable in a symbolic macro.",
+            "default_value": "None",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          }
+        ],
+        "return_type": "Attribute"
+      }
+    },
+    {
+      "name": "dormant_label",
+      "doc": "Creates a dormant label attribute whose dependency is not analyzed unless materialized.",
+      "callable": {
+        "params": [
+          {
+            "name": "default",
+            "type": "Label; or string; or None",
+            "doc": "A default value of the attribute.",
+            "default_value": "None",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "doc",
+            "type": "string",
+            "doc": "A description of the attribute.",
+            "default_value": "''",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "mandatory",
+            "type": "bool",
+            "doc": "If True, the value must be specified explicitly.",
+            "default_value": "False",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "providers",
+            "type": "sequence of providers; or sequence of sequences of providers",
+            "doc": "The providers that must be given by any dependency appearing in this attribute.",
+            "default_value": "[]",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          }
+        ],
+        "return_type": "Attribute"
+      }
+    },
+    {
+      "name": "dormant_label_list",
+      "doc": "Creates a list-of-dormant-labels attribute whose dependencies are not analyzed unless materialized.",
+      "callable": {
+        "params": [
+          {
+            "name": "allow_empty",
+            "type": "bool",
+            "doc": "True if the list can be empty.",
+            "default_value": "True",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "default",
+            "type": "List of Labels; or List of strings",
+            "doc": "A default value of the attribute.",
+            "default_value": "[]",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "doc",
+            "type": "string",
+            "doc": "A description of the attribute.",
+            "default_value": "''",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "mandatory",
+            "type": "bool",
+            "doc": "If True, the value must be specified explicitly.",
+            "default_value": "False",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          },
+          {
+            "name": "providers",
+            "type": "sequence of providers; or sequence of sequences of providers",
+            "doc": "The providers that must be given by any dependency appearing in this attribute.",
+            "default_value": "[]",
+            "is_mandatory": false,
+            "is_star_arg": false,
+            "is_star_star_arg": false
+          }
+        ],
+        "return_type": "Attribute"
+      }
+    }
+  ],
+  "config": [
+    {
+      "name": "no_config",
+      "doc": "Creates a transition to the empty (no-config) configuration.",
+      "callable": {
+        "params": [],
+        "return_type": "transition"
+      }
+    }
   ]
 }

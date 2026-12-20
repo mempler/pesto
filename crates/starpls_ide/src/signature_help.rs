@@ -8,8 +8,8 @@ use starpls_syntax::ast::Direction;
 use starpls_syntax::ast::{self};
 use starpls_syntax::T;
 
+use crate::hover::format::format_doc_markdown;
 use crate::util::pick_best_token;
-use crate::util::unindent_doc;
 use crate::Database;
 use crate::FilePosition;
 
@@ -148,18 +148,46 @@ pub(crate) fn signature_help(
     Some(SignatureHelp {
         signatures: vec![SignatureInfo {
             label,
-            documentation: func.doc(db).map(|doc| unindent_doc(&doc)),
+            documentation: func.doc(db).map(|doc| format_doc_markdown(&doc)),
             parameters: Some(
                 params
                     .into_iter()
                     .zip(param_labels.into_iter())
                     .map(|((param, _), label)| ParameterInfo {
                         label,
-                        documentation: param.doc(db).map(|doc| unindent_doc(&doc)),
+                        documentation: param.doc(db).map(|doc| format_doc_markdown(&doc)),
                     })
                     .collect(),
             ),
             active_parameter: Some(active_parameter),
         }],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Analysis;
+    use crate::FilePosition;
+
+    #[test]
+    fn test_signature_help_inferred_types_and_defaults() {
+        let (analysis, fixture) = Analysis::from_single_file_fixture(
+            r#"
+def greet(name, prefix = "hi", **kwargs):
+    return prefix + name
+
+greet("wo$0rld")
+"#,
+        );
+        let (file_id, pos) = fixture.cursor_pos.unwrap();
+        let help = analysis
+            .snapshot()
+            .signature_help(FilePosition { file_id, pos })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            help.signatures[0].label,
+            "def greet(name: string, prefix: string = \"hi\", **kwargs) -> string"
+        );
+    }
 }

@@ -24,6 +24,7 @@ use starpls_syntax::ast::AstPtr;
 use starpls_syntax::ast::SyntaxNodePtr;
 use starpls_syntax::TextSize;
 use starpls_syntax::T;
+use typeck::builtins::builtin_types;
 use typeck::builtins::BuiltinFunction;
 use typeck::intrinsics::IntrinsicFunction;
 use typeck::resolve_type_ref;
@@ -34,6 +35,7 @@ use typeck::Macro;
 use typeck::Provider;
 use typeck::Rule;
 use typeck::RuleParam;
+use typeck::Subrule;
 use typeck::Substitution;
 use typeck::TagClass;
 use typeck::TagParam;
@@ -93,6 +95,7 @@ pub struct Jar(
     typeck::builtins::builtin_types_query,
     typeck::builtins::CommonAttributes,
     typeck::builtins::common_attributes_query,
+    typeck::fallback_label_type,
     typeck::intrinsics::Intrinsics,
     typeck::intrinsics::IntrinsicClass,
     typeck::intrinsics::IntrinsicFieldTypes,
@@ -133,6 +136,22 @@ impl<'a> Semantics<'a> {
         Self { db }
     }
 
+    pub fn builtin_type_names(&self, dialect: Dialect) -> Vec<(String, String)> {
+        builtin_types(self.db, dialect)
+            .types(self.db)
+            .iter()
+            .map(|(name, ty)| {
+                let doc = match ty.kind() {
+                    TyKind::BuiltinType(bt, _) => bt.doc(self.db).clone(),
+                    TyKind::Provider(Provider::Builtin(bp)) => bp.doc(self.db).clone(),
+                    TyKind::ProviderInstance(Provider::Builtin(bp)) => bp.doc(self.db).clone(),
+                    _ => String::new(),
+                };
+                (name.clone(), doc)
+            })
+            .collect()
+    }
+
     pub fn parse(&self, file: File) -> Parse {
         parse(self.db, file)
     }
@@ -166,18 +185,28 @@ impl<'a> Semantics<'a> {
                     } else {
                         return None;
                     }
-                } else if let Some(assign_stmt) = type_comment
-                    .syntax()
-                    .siblings_with_tokens(ast::Direction::Prev)
-                    .take_while(|el| !matches!(el.kind(), T!['\n'] | T![;]))
-                    .filter_map(|el| el.into_node())
-                    .find_map(ast::AssignStmt::cast)
-                {
-                    AstPtr::new(&ast::Statement::Assign(assign_stmt))
                 } else {
-                    return None;
+                    let assign_stmt = type_comment
+                        .syntax()
+                        .siblings_with_tokens(ast::Direction::Prev)
+                        .take_while(|el| !matches!(el.kind(), T!['\n'] | T![;]))
+                        .filter_map(|el| el.into_node())
+                        .find_map(ast::AssignStmt::cast)?;
+                    AstPtr::new(&ast::Statement::Assign(assign_stmt))
                 };
 
+                let stmt = source_map(self.db, file).stmt_map.get(&ptr)?;
+                Some(InFile { file, value: *stmt })
+            })
+            .or_else(|| {
+                let ptr = node.syntax().ancestors().find_map(|ancestor| {
+                    if let Some(def_stmt) = ast::DefStmt::cast(ancestor.clone()) {
+                        Some(AstPtr::new(&ast::Statement::Def(def_stmt)))
+                    } else {
+                        ast::AssignStmt::cast(ancestor)
+                            .map(|assign_stmt| AstPtr::new(&ast::Statement::Assign(assign_stmt)))
+                    }
+                })?;
                 let stmt = source_map(self.db, file).stmt_map.get(&ptr)?;
                 Some(InFile { file, value: *stmt })
             });
@@ -210,6 +239,7 @@ impl<'a> Semantics<'a> {
             ),
             TyKind::Tag(tag_class) => Callable(CallableInner::Tag(tag_class.clone())),
             TyKind::Macro(makro) => Callable(CallableInner::Macro(makro.clone())),
+            TyKind::Subrule(subrule) => Callable(CallableInner::Subrule(subrule.clone())),
             _ => return None,
         })
     }
@@ -276,19 +306,19 @@ impl<'a> Semantics<'a> {
         })
     }
 
-    pub fn scope_for_module(&self, file: File) -> SemanticsScope {
+    pub fn scope_for_module(&self, file: File) -> SemanticsScope<'_> {
         let resolver = Resolver::new_for_module(self.db, file);
         SemanticsScope { resolver }
     }
 
-    pub fn scope_for_expr(&self, file: File, expr: &ast::Expression) -> Option<SemanticsScope> {
+    pub fn scope_for_expr(&self, file: File, expr: &ast::Expression) -> Option<SemanticsScope<'_>> {
         let ptr = AstPtr::new(expr);
         let expr = source_map(self.db, file).expr_map.get(&ptr)?;
         let resolver = Resolver::new_for_expr(self.db, file, *expr);
         Some(SemanticsScope { resolver })
     }
 
-    pub fn scope_for_offset(&self, file: File, offset: TextSize) -> SemanticsScope {
+    pub fn scope_for_offset(&self, file: File, offset: TextSize) -> SemanticsScope<'_> {
         let resolver = Resolver::new_for_offset(self.db, file, offset);
         SemanticsScope { resolver }
     }
@@ -372,6 +402,7 @@ impl Type {
                     | TyKind::ProviderRawConstructor(_, _)
                     | TyKind::Tag(_)
                     | TyKind::Macro(_)
+                    | TyKind::Subrule(_)
             )
     }
 
@@ -394,6 +425,13 @@ impl Type {
         match self.ty.kind() {
             TyKind::BuiltinFunction(func) => Some(func.doc(db).clone()),
             TyKind::BuiltinType(ty, _) => Some(ty.doc(db).clone()),
+            TyKind::Depset(_) => builtin_types(db, Dialect::Bazel)
+                .types(db)
+                .get("depset")
+                .and_then(|ty| match ty.kind() {
+                    TyKind::BuiltinType(bt, _) => Some(bt.doc(db).clone()),
+                    _ => None,
+                }),
             TyKind::Function(def) => def.func().doc(db).map(|doc| doc.to_string()),
             TyKind::IntrinsicFunction(func, _) => Some(func.doc(db).clone()),
             TyKind::Rule(rule) => rule.doc.as_ref().map(Box::to_string),
@@ -429,7 +467,7 @@ impl Type {
                             name: name.clone(),
                             doc: attr.doc.as_ref().map(|doc| doc.value(db).to_string()),
                         }),
-                        attr.resolved_ty(rule_kind).into(),
+                        attr.resolved_ty(db, rule_kind).into(),
                     )
                 })
             }));
@@ -462,6 +500,43 @@ impl Type {
         }
     }
 
+    pub fn is_module_extension(&self) -> bool {
+        matches!(self.ty.kind(), TyKind::ModuleExtension(_))
+    }
+
+    pub fn is_module_extension_proxy(&self) -> bool {
+        matches!(self.ty.kind(), TyKind::ModuleExtensionProxy(_))
+    }
+
+    pub fn is_repository_rule(&self) -> bool {
+        matches!(
+            self.ty.kind(),
+            TyKind::Rule(Rule {
+                kind: typeck::RuleKind::Repository,
+                ..
+            })
+        )
+    }
+
+    pub fn module_extension_tags_source(&self, db: &dyn Db) -> Option<InFile<ast::DictExpr>> {
+        let dict_expr = match self.ty.kind() {
+            TyKind::ModuleExtension(ext) | TyKind::ModuleExtensionProxy(ext) => {
+                ext.tag_classes_expr?
+            }
+            _ => return None,
+        };
+        source_map(db, dict_expr.file)
+            .expr_map_back
+            .get(&dict_expr.value)
+            .and_then(|ptr| ptr.clone().cast::<ast::DictExpr>())
+            .and_then(|ptr| {
+                Some(InFile {
+                    file: dict_expr.file,
+                    value: ptr.try_to_node(&parse(db, dict_expr.file).syntax(db))?,
+                })
+            })
+    }
+
     pub fn known_keys(&self, db: &dyn Db) -> Option<Vec<String>> {
         self.ty.known_keys().map(|known_keys| {
             known_keys
@@ -481,6 +556,149 @@ impl Type {
     pub fn variable_tuple_element_ty(&self) -> Option<Type> {
         match self.ty.kind() {
             TyKind::Tuple(Tuple::Variable(ty)) => Some(ty.clone().into()),
+            _ => None,
+        }
+    }
+
+    pub fn is_subrule(&self) -> bool {
+        matches!(self.ty.kind(), TyKind::Subrule(_))
+    }
+
+    pub fn is_unknown_or_any(&self) -> bool {
+        matches!(
+            self.ty.kind(),
+            TyKind::Unknown | TyKind::Any | TyKind::Unbound
+        )
+    }
+
+    pub fn is_macro_or_rule(&self) -> bool {
+        matches!(self.ty.kind(), TyKind::Rule(_) | TyKind::Macro(_))
+    }
+
+    pub fn is_rule(&self) -> bool {
+        matches!(self.ty.kind(), TyKind::Rule(_))
+    }
+
+    pub fn is_macro(&self) -> bool {
+        matches!(self.ty.kind(), TyKind::Macro(_))
+    }
+
+    pub fn is_tag(&self) -> bool {
+        matches!(self.ty.kind(), TyKind::Tag(_))
+    }
+
+    pub fn is_aspect(&self) -> bool {
+        matches!(self.ty.kind(), TyKind::Aspect(_))
+    }
+
+    pub fn is_provider(&self) -> bool {
+        matches!(
+            self.ty.kind(),
+            TyKind::Provider(_) | TyKind::ProviderInstance(_)
+        )
+    }
+
+    pub fn is_provider_constructor(&self) -> bool {
+        matches!(self.ty.kind(), TyKind::Provider(_))
+    }
+
+    pub fn bazel_doc_url(&self, db: &dyn Db) -> Option<String> {
+        match self.ty.kind() {
+            TyKind::BuiltinType(bt, _) => {
+                let name = bt.name(db);
+                let section = match name.as_str() {
+                    "attr" | "native" => "toplevel",
+                    _ => "builtins",
+                };
+                Some(format!("https://bazel.build/rules/lib/{section}/{name}"))
+            }
+            TyKind::Depset(_) => Some("https://bazel.build/rules/lib/builtins/depset".to_string()),
+            TyKind::Target => Some("https://bazel.build/rules/lib/builtins/Target".to_string()),
+            TyKind::Provider(Provider::Builtin(bp))
+            | TyKind::ProviderInstance(Provider::Builtin(bp)) => Some(format!(
+                "https://bazel.build/rules/lib/providers/{}",
+                bp.name(db)
+            )),
+            TyKind::BuiltinFunction(func) => {
+                let name = func.name(db);
+                if let Some(parent) = func.parent_type(db) {
+                    let section = match parent.as_str() {
+                        "attr" | "native" => "toplevel",
+                        _ => "builtins",
+                    };
+                    Some(format!(
+                        "https://bazel.build/rules/lib/{section}/{parent}#{name}"
+                    ))
+                } else {
+                    Some(format!("https://bazel.build/rules/lib/globals/bzl#{name}"))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_builtin_namespace(&self) -> bool {
+        matches!(self.ty.kind(), TyKind::BuiltinType(_, _))
+    }
+
+    pub fn definition_source(&self, db: &dyn Db) -> Option<InFile<SyntaxNodePtr>> {
+        match self.ty.kind() {
+            TyKind::Provider(Provider::Custom(provider))
+            | TyKind::ProviderInstance(Provider::Custom(provider))
+            | TyKind::ProviderRawConstructor(_, Provider::Custom(provider)) => {
+                let expr = provider.fields.as_ref()?.expr?;
+                let ptr = source_map(db, expr.file)
+                    .expr_map_back
+                    .get(&expr.value)?
+                    .syntax_node_ptr();
+                Some(InFile {
+                    file: expr.file,
+                    value: ptr,
+                })
+            }
+            TyKind::Rule(rule) => {
+                let expr = rule.attrs.as_ref()?.expr?;
+                let ptr = source_map(db, expr.file)
+                    .expr_map_back
+                    .get(&expr.value)?
+                    .syntax_node_ptr();
+                Some(InFile {
+                    file: expr.file,
+                    value: ptr,
+                })
+            }
+            TyKind::Macro(makro) => {
+                let expr = makro.attrs.as_ref()?.expr?;
+                let ptr = source_map(db, expr.file)
+                    .expr_map_back
+                    .get(&expr.value)?
+                    .syntax_node_ptr();
+                Some(InFile {
+                    file: expr.file,
+                    value: ptr,
+                })
+            }
+            TyKind::Subrule(subrule) => subrule.implementation.as_ref()?.stmt().map(|stmt| {
+                let ptr = source_map(db, stmt.file)
+                    .stmt_map_back
+                    .get(&stmt.value)
+                    .expect("expected stmt ptr")
+                    .syntax_node_ptr();
+                InFile {
+                    file: stmt.file,
+                    value: ptr,
+                }
+            }),
+            TyKind::Struct(Some(typeck::Struct::Inline { call_expr, .. })) => {
+                let ptr = source_map(db, call_expr.file)
+                    .expr_map_back
+                    .get(&call_expr.value)?
+                    .syntax_node_ptr();
+                Some(InFile {
+                    file: call_expr.file,
+                    value: ptr,
+                })
+            }
             _ => None,
         }
     }
@@ -561,6 +779,7 @@ impl Callable {
             CallableInner::ProviderRawConstructor(ref name, _) => name.clone(),
             CallableInner::Tag(_) => Name::new_inline("tag"),
             CallableInner::Macro(_) => Name::new_inline("macro"),
+            CallableInner::Subrule(_) => Name::new_inline("subrule"),
         }
     }
 
@@ -586,6 +805,7 @@ impl Callable {
             }
             CallableInner::Tag(ref tag_class) => TyKind::Tag(tag_class.clone()).intern(),
             CallableInner::Macro(ref makro) => TyKind::Macro(makro.clone()).intern(),
+            CallableInner::Subrule(ref subrule) => TyKind::Subrule(subrule.clone()).intern(),
         }
         .into()
     }
@@ -614,6 +834,9 @@ impl Callable {
             }
             CallableInner::Macro(ref makro) => {
                 makro.doc.as_ref().map(|doc| doc.value(db).to_string())
+            }
+            CallableInner::Subrule(ref subrule) => {
+                subrule.doc.as_ref().map(|doc| doc.value(db).to_string())
             }
         }
     }
@@ -644,6 +867,8 @@ impl Callable {
     pub fn rule_attrs_source(&self, db: &dyn Db) -> Option<InFile<ast::DictExpr>> {
         let attrs_expr = match self.0 {
             CallableInner::Rule(ref rule) => rule.attrs.as_ref()?.expr?,
+            CallableInner::Macro(ref makro) => makro.attrs.as_ref()?.expr?,
+            CallableInner::Tag(ref tag) => tag.attrs_expr?,
             _ => return None,
         };
 
@@ -699,6 +924,9 @@ enum CallableInner {
 
     /// A Bazel symbolic macro.
     Macro(Macro),
+
+    /// A Bazel subrule.
+    Subrule(Arc<Subrule>),
 }
 
 /// A parameter for a function, rule, etc.
@@ -759,6 +987,14 @@ impl LoadItem {
                 Name::from_str(name)
             }
         }
+    }
+
+    /// The module label string from the enclosing `load(...)` statement.
+    pub fn module_label(&self, db: &dyn Db) -> Option<String> {
+        let load_stmt = self.load_stmt(db)?;
+        let tok = load_stmt.module()?.name()?;
+        let s = starpls_syntax::ast::AstToken::cast(tok).and_then(|s: ast::String| s.value())?;
+        Some(s.to_string())
     }
 }
 
@@ -860,6 +1096,7 @@ impl From<scope::ScopeDef> for ScopeDef {
     }
 }
 
+#[allow(clippy::clone_on_copy)]
 #[salsa::tracked]
 pub(crate) fn lower(db: &dyn Db, file: File) -> ModuleInfo {
     let parse = parse(db, file);

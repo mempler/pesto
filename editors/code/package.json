@@ -15,9 +15,61 @@
   "author": "",
   "license": "ISC",
   "engines": {
-    "vscode": "^1.75.0"
+    "vscode": "^1.91.0"
   },
   "contributes": {
+    "configuration": {
+      "title": "starpls",
+      "properties": {
+        "starpls.serverPath": {
+          "type": "string",
+          "description": "Custom path to the starpls executable."
+        },
+        "starpls.bazelPath": {
+          "type": "string",
+          "description": "Custom path to the Bazel executable."
+        },
+        "starpls.buildifierPath": {
+          "type": "string",
+          "description": "Custom path to the buildifier executable used for document formatting."
+        },
+        "starpls.buildifierLint.enable": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable buildifier lint diagnostics (requires buildifier)."
+        },
+        "starpls.enableLabelCompletions": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable experimental completions for Bazel labels in the current workspace."
+        },
+        "starpls.gotoDefinitionSkipReExports": {
+          "type": "boolean",
+          "default": false,
+          "description": "Skip re-exported load statements during Go to Definition."
+        },
+        "starpls.inlayHints.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable inlay hints for parameter names and inferred parameter types."
+        },
+        "starpls.semanticTokens.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable semantic token highlighting."
+        },
+        "starpls.codeLens.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable Build/Test Code Lenses for targets in BUILD files."
+        },
+        "starpls.workspaceIndexing.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable background indexing of workspace Starlark files for cross-file features."
+        }
+      }
+    },
     "commands": [
       {
         "command": "starpls.showHir",
@@ -33,6 +85,167 @@
         "command": "starpls.showVersion",
         "title": "Show Language Server Version",
         "category": "starpls"
+      },
+      {
+        "command": "starpls.bazelBuild",
+        "title": "Build Bazel Target",
+        "category": "starpls"
+      },
+      {
+        "command": "starpls.bazelTest",
+        "title": "Test Bazel Target",
+        "category": "starpls"
+      },
+      {
+        "command": "starpls.bazelDebug",
+        "title": "Debug Bazel Target (Starlark)",
+        "category": "starpls"
+      }
+    ],
+    "breakpoints": [
+      {
+        "language": "starlark"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "starlark",
+        "label": "Bazel Starlark (starpls)",
+        "languages": [
+          "starlark"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "targets"
+            ],
+            "properties": {
+              "targets": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Bazel targets to build/analyze under the Starlark debugger."
+              },
+              "bazelCommand": {
+                "type": "string",
+                "default": "build",
+                "description": "Bazel subcommand to run (e.g. build, test)."
+              },
+              "bazelPath": {
+                "type": "string",
+                "description": "Optional path to the Bazel binary."
+              },
+              "cwd": {
+                "type": "string",
+                "default": "${workspaceFolder}",
+                "description": "Working directory for running Bazel."
+              },
+              "startupArgs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": [],
+                "description": "Additional Bazel startup flags."
+              },
+              "bazelArgs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": [],
+                "description": "Additional flags passed after the Bazel subcommand."
+              },
+              "host": {
+                "type": "string",
+                "default": "127.0.0.1",
+                "description": "Bind address for Bazel's Starlark debug server."
+              },
+              "port": {
+                "type": "number",
+                "description": "Port for Bazel's Starlark debug server (defaults to an ephemeral free port)."
+              },
+              "resetAnalysis": {
+                "type": "boolean",
+                "default": true,
+                "description": "Pass --experimental_skylark_debug_reset_analysis to re-evaluate breakpointed files."
+              },
+              "nobuild": {
+                "type": "boolean",
+                "default": false,
+                "description": "Pass --nobuild to stop after analysis."
+              },
+              "verboseLogging": {
+                "type": "boolean",
+                "default": false,
+                "description": "Pass --experimental_skylark_debug_verbose_logging."
+              }
+            }
+          },
+          "attach": {
+            "properties": {
+              "host": {
+                "type": "string",
+                "default": "127.0.0.1",
+                "description": "Host where Bazel's Starlark debug server is listening."
+              },
+              "port": {
+                "type": "number",
+                "default": 7300,
+                "description": "Port where Bazel's Starlark debug server is listening."
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "starlark",
+            "request": "launch",
+            "name": "Debug Bazel Starlark",
+            "targets": [
+              "//..."
+            ],
+            "cwd": "${workspaceFolder}",
+            "nobuild": true,
+            "resetAnalysis": true
+          },
+          {
+            "type": "starlark",
+            "request": "attach",
+            "name": "Attach to Bazel Starlark Debug Server",
+            "host": "127.0.0.1",
+            "port": 7300
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Bazel Starlark: Launch",
+            "description": "Launch Bazel with --experimental_skylark_debug and attach starpls DAP.",
+            "body": {
+              "type": "starlark",
+              "request": "launch",
+              "name": "Debug Bazel Starlark",
+              "targets": [
+                "^\"//...\""
+              ],
+              "cwd": "^\"\\${workspaceFolder}\"",
+              "nobuild": true,
+              "resetAnalysis": true
+            }
+          },
+          {
+            "label": "Bazel Starlark: Attach",
+            "description": "Attach to a running Bazel Starlark debug server.",
+            "body": {
+              "type": "starlark",
+              "request": "attach",
+              "name": "Attach to Bazel Starlark",
+              "host": "127.0.0.1",
+              "port": 7300
+            }
+          }
+        ]
       }
     ],
     "grammars": [
@@ -51,23 +264,34 @@
         ],
         "extensions": [
           ".sky",
-          ".star"
+          ".star",
+          ".bzl",
+          ".scl"
+        ],
+        "filenames": [
+          "BUILD",
+          "BUILD.bazel",
+          "MODULE.bazel",
+          "REPO.bazel",
+          "VENDOR.bazel",
+          "WORKSPACE",
+          "WORKSPACE.bazel"
         ],
         "configuration": "./syntaxes/starlark.configuration.json"
       }
     ]
   },
   "devDependencies": {
-    "@bazel/bazelisk": "^1.19.0",
-    "@types/node": "^20.10.4",
-    "@types/vscode": "^1.75.0",
-    "@typescript-eslint/eslint-plugin": "^6.13.2",
-    "@typescript-eslint/parser": "^6.13.2",
-    "eslint": "^8.55.0",
-    "typescript": "5.3.3"
+    "@bazel/bazelisk": "^1.28.1",
+    "@types/node": "^26.6.12",
+    "@types/vscode": "^1.91.0",
+    "@typescript-eslint/eslint-plugin": "^8.76.0",
+    "@typescript-eslint/parser": "^8.76.0",
+    "eslint": "^10.17.0",
+    "typescript": "6.0.3"
   },
   "dependencies": {
-    "@bazel/ibazel": "^0.24.0",
-    "vscode-languageclient": "^8.1.0"
+    "@bazel/ibazel": "^0.28.0",
+    "vscode-languageclient": "^12.0.0"
   }
 }

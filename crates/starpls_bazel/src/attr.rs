@@ -21,6 +21,12 @@ pub enum AttributeKind {
     LabelKeyedStringDict,
     #[serde(rename = "List of Labels")]
     LabelList,
+    #[serde(rename = "Dictionary of Label lists")]
+    LabelListDict,
+    #[serde(rename = "Dormant Label")]
+    DormantLabel,
+    #[serde(rename = "List of Dormant Labels")]
+    DormantLabelList,
     // TODO(withered-magic): Add a `rename`.
     Output,
     #[serde(rename = "List of Outputs")]

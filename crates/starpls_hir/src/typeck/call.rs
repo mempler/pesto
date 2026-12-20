@@ -8,11 +8,13 @@ use smallvec::SmallVec;
 
 use crate::def::Argument;
 use crate::def::Param;
+use crate::module;
 use crate::typeck::builtins::BuiltinFunctionParam;
 use crate::typeck::intrinsics::IntrinsicFunctionParam;
 use crate::typeck::Macro;
 use crate::typeck::Provider;
 use crate::typeck::Rule;
+use crate::typeck::Subrule;
 use crate::typeck::TagClass;
 use crate::Db;
 use crate::ExprId;
@@ -229,6 +231,28 @@ impl Slots {
                 .collect(),
             disable_errors: true,
         }
+    }
+
+    pub(crate) fn from_subrule(db: &dyn Db, subrule: &Subrule) -> Option<Self> {
+        let impl_fn = subrule.implementation.as_ref()?;
+        let file = impl_fn.func().file(db);
+        let mod_info = module(db, file);
+        let params: Vec<_> = impl_fn
+            .func()
+            .params(db)
+            .iter()
+            .skip(1)
+            .filter_map(|param| {
+                let p = &mod_info[*param];
+                if let Param::Simple { name, .. } = p {
+                    if subrule.has_attr(name) {
+                        return None;
+                    }
+                }
+                Some(p.clone())
+            })
+            .collect();
+        Some(params[..].into())
     }
 
     pub(crate) fn from_tag_class(tag_class: &TagClass) -> Self {

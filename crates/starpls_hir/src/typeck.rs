@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fmt::Write;
 use std::iter;
 use std::panic::UnwindSafe;
@@ -158,11 +159,21 @@ impl std::fmt::Display for TypecheckCancelled {
 
 impl std::error::Error for Cancelled {}
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct InferenceOptions {
     pub infer_ctx_attributes: bool,
     pub use_code_flow_analysis: bool,
     pub allow_unused_definitions: bool,
+}
+
+impl Default for InferenceOptions {
+    fn default() -> Self {
+        Self {
+            infer_ctx_attributes: true,
+            use_code_flow_analysis: false,
+            allow_unused_definitions: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -260,14 +271,14 @@ impl Ty {
     pub(crate) fn fields<'a>(
         &'a self,
         db: &'a dyn Db,
-    ) -> Option<impl Iterator<Item = (Field, Ty)> + 'a> {
+    ) -> Option<Box<dyn Iterator<Item = (Field, Ty)> + 'a>> {
         let kind = self.kind();
         if let Some(class) = kind.builtin_class(db) {
-            return Some(Fields::Intrinsic(self.intrinsic_class_fields(db, class)));
+            return Some(Box::new(self.intrinsic_class_fields(db, class)));
         }
 
-        let fields = match kind {
-            TyKind::BuiltinType(ty, data) => Fields::Builtin(
+        let fields: Box<dyn Iterator<Item = (Field, Ty)> + 'a> = match kind {
+            TyKind::BuiltinType(ty, data) => Box::new(
                 ty.fields(db)
                     .iter()
                     .enumerate()
@@ -300,70 +311,103 @@ impl Ty {
             TyKind::Union(tys) => {
                 // TODO(withered-magic): Can probably do better than a Vec here?
                 let mut acc = Vec::new();
-                tys.iter().for_each(|ty| {
-                    let fields = match ty.fields(db) {
-                        Some(fields) => fields,
-                        None => return,
+                for ty in tys.iter() {
+                    let Some(fields) = ty.fields(db) else {
+                        continue;
                     };
 
                     for (field, ty) in fields {
                         acc.push((field, ty));
                     }
-                });
-                Fields::Union(acc.into_iter())
-            }
-            TyKind::Struct(strukt) => Fields::Struct(
-                strukt
-                    .as_ref()
-                    .and_then(|strukt| match strukt {
-                        Struct::Inline { fields, .. } => Some(fields),
-                        _ => None,
-                    })
-                    .into_iter()
-                    .flat_map(|fields| fields.iter())
-                    .map(|(name, ty)| {
-                        (
-                            Field(FieldInner::StructField {
-                                name: name.clone(),
-                                doc: None,
-                            }),
-                            ty.clone(),
-                        )
-                    }),
-            ),
-            TyKind::ProviderInstance(provider) => Fields::Provider(match provider {
-                Provider::Builtin(builtin_provier) => {
-                    ProviderFields::Builtin(builtin_provier.fields(db).iter().enumerate().map(
-                        |(index, field)| {
-                            (
-                                Field(FieldInner::ProviderField {
-                                    provider: provider.clone(),
-                                    index,
-                                }),
-                                resolve_builtin_type_ref(db, &field.type_ref).0,
-                            )
-                        },
-                    ))
                 }
-                Provider::Custom(custom_provider) => ProviderFields::Custom(
-                    custom_provider
-                        .fields
-                        .as_ref()?
-                        .fields
+                Box::new(acc.into_iter())
+            }
+            TyKind::Struct(strukt) => {
+                let entries: Vec<(Field, Ty)> = match strukt.as_ref() {
+                    Some(Struct::Inline { fields, .. }) => fields
                         .iter()
-                        .enumerate()
-                        .map(|(index, _)| {
+                        .map(|(name, ty)| {
                             (
-                                Field(FieldInner::ProviderField {
-                                    provider: provider.clone(),
-                                    index,
+                                Field(FieldInner::StructField {
+                                    name: name.clone(),
+                                    doc: None,
                                 }),
-                                Ty::unknown(),
+                                ty.clone(),
                             )
-                        }),
-                ),
-            }),
-            TyKind::ModuleExtensionProxy(module_extension) => Fields::ModuleExtensionProxy(
+                        })
+                        .collect(),
+                    Some(Struct::RuleAttributes { rule_kind, attrs }) => {
+                        let mut out = Vec::new();
+                        let mut seen = FxHashSet::default();
+                        for (name, attr) in &attrs.attrs {
+                            if let Some(attr) = attr {
+                                seen.insert(name.clone());
+                                out.push((
+                                    Field(FieldInner::StructField {
+                                        name: name.clone(),
+                                        doc: attr.doc.map(|d| d.value(db).to_string()),
+                                    }),
+                                    attr.resolved_ty(db, rule_kind),
+                                ));
+                            }
+                        }
+                        let common = common_attributes_query(db);
+                        let common_attrs = match rule_kind {
+                            RuleKind::Build => common.build(db),
+                            RuleKind::Repository => common.repository(db),
+                        };
+                        for (name, attr) in common_attrs {
+                            if !seen.contains(name) {
+                                out.push((
+                                    Field(FieldInner::StructField {
+                                        name: name.clone(),
+                                        doc: attr.doc.map(|d| d.value(db).to_string()),
+                                    }),
+                                    attr.resolved_ty(db, rule_kind),
+                                ));
+                            }
+                        }
+                        out
+                    }
+                    _ => Vec::new(),
+                };
+                Box::new(entries.into_iter())
+            }
+            TyKind::ProviderInstance(provider) => {
+                match provider {
+                    Provider::Builtin(builtin_provier) => {
+                        Box::new(builtin_provier.fields(db).iter().enumerate().map(
+                            |(index, field)| {
+                                (
+                                    Field(FieldInner::ProviderField {
+                                        provider: provider.clone(),
+                                        index,
+                                    }),
+                                    resolve_builtin_type_ref(db, &field.type_ref).0,
+                                )
+                            },
+                        ))
+                    }
+                    Provider::Custom(custom_provider) => Box::new(
+                        custom_provider
+                            .fields
+                            .as_ref()?
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .map(|(index, _)| {
+                                (
+                                    Field(FieldInner::ProviderField {
+                                        provider: provider.clone(),
+                                        index,
+                                    }),
+                                    Ty::unknown(),
+                                )
+                            }),
+                    ),
+                }
+            }
+            TyKind::ModuleExtensionProxy(module_extension) => Box::new(
                 module_extension
                     .tag_classes
                     .iter()
@@ -380,18 +424,55 @@ impl Ty {
                     }),
             ),
             TyKind::Target => {
-                let label_ty = builtin_types(db, Dialect::Bazel)
-                    .types(db)
-                    .get("Label")
+                let btypes = builtin_types(db, Dialect::Bazel).types(db);
+                let label_ty = Ty::label(db);
+                let file_ty = btypes.get("File").cloned().unwrap_or_else(Ty::unknown);
+                let depset_ty = Ty::depset(file_ty);
+                let runfiles_ty = btypes.get("runfiles").cloned().unwrap_or_else(Ty::unknown);
+                let files_to_run_ty = btypes
+                    .get("FilesToRunProvider")
                     .cloned()
                     .unwrap_or_else(Ty::unknown);
-                Fields::Static(iter::once((
-                    Field(FieldInner::StaticField {
-                        name: "label",
-                        doc: Some("The identifier of the target."),
-                    }),
-                    label_ty,
-                )))
+                Box::new(
+                        [
+                            (
+                                Field(FieldInner::StaticField {
+                                    name: "label",
+                                    doc: Some("The identifier of the target."),
+                                }),
+                                label_ty,
+                            ),
+                            (
+                                Field(FieldInner::StaticField {
+                                    name: "files",
+                                    doc: Some("The set of Files in the default outputs for this target. Equivalent to target[DefaultInfo].files."),
+                                }),
+                                depset_ty,
+                            ),
+                            (
+                                Field(FieldInner::StaticField {
+                                    name: "default_runfiles",
+                                    doc: Some("The default runfiles for this target. Equivalent to target[DefaultInfo].default_runfiles."),
+                                }),
+                                runfiles_ty.clone(),
+                            ),
+                            (
+                                Field(FieldInner::StaticField {
+                                    name: "data_runfiles",
+                                    doc: Some("The data runfiles for this target. Equivalent to target[DefaultInfo].data_runfiles."),
+                                }),
+                                runfiles_ty,
+                            ),
+                            (
+                                Field(FieldInner::StaticField {
+                                    name: "files_to_run",
+                                    doc: Some("The FilesToRunProvider for this target. Equivalent to target[DefaultInfo].files_to_run."),
+                                }),
+                                files_to_run_ty,
+                            ),
+                        ]
+                        .into_iter(),
+                    )
             }
             _ => return None,
         };
@@ -411,10 +492,10 @@ impl Ty {
             })
         });
 
-        // Build the substitution for lists and dicts.
+        // Build the substitution for lists, depsets, and dicts.
         let mut subst = Substitution::new();
         match self.kind() {
-            TyKind::List(ty) => {
+            TyKind::List(ty) | TyKind::Depset(ty) => {
                 subst.args.push(ty.clone());
             }
             TyKind::Dict(key_ty, value_ty, _) => {
@@ -488,7 +569,7 @@ impl Ty {
                 .map(|(index, (_, attr))| {
                     (
                         Param(RuleParam::BuiltinKeyword(kind.clone(), index).into()),
-                        attr.expected_ty(),
+                        attr.expected_ty(db),
                     )
                 });
 
@@ -511,7 +592,7 @@ impl Ty {
                                                     }
                                                     .into(),
                                                 ),
-                                                attr.expected_ty(),
+                                                attr.expected_ty(db),
                                             )
                                         })
                                     })
@@ -570,7 +651,7 @@ impl Ty {
                                 }
                                 .into(),
                             ),
-                            data.attr.expected_ty(),
+                            data.attr.expected_ty(db),
                         )
                     })
                     .chain(iter::once((
@@ -593,7 +674,7 @@ impl Ty {
                                         }
                                         .into(),
                                     ),
-                                    attr.expected_ty(),
+                                    attr.expected_ty(db),
                                 )
                             })
                         })
@@ -601,17 +682,37 @@ impl Ty {
                     .into_iter()
                     .flatten(),
             ),
+            TyKind::Subrule(subrule) => {
+                let impl_fn = subrule.implementation.as_ref()?;
+                let func = impl_fn.func();
+                let file = func.file(db);
+                let mod_info = module(db, file);
+                Params::Subrule(func.params(db).iter().enumerate().skip(1).filter_map(
+                    move |(index, param)| {
+                        if subrule.has_attr(mod_info[*param].name()) {
+                            return None;
+                        }
+                        let ty = with_tcx(db, |tcx| tcx.infer_param(file, *param));
+                        let param = Param(ParamInner::Param { func, index });
+                        Some((param, ty))
+                    },
+                ))
+            }
             _ => return None,
         })
     }
 
     pub(crate) fn ret_ty(&self, db: &dyn Db) -> Option<Ty> {
         Some(match self.kind() {
-            TyKind::Function(def) => resolve_builtin_type_ref_opt(db, def.func().ret_type_ref(db)),
+            TyKind::Function(def) => with_tcx(db, |tcx| tcx.infer_func_ret_ty(def)),
             TyKind::IntrinsicFunction(func, subst) => func.ret_ty(db).substitute(&subst.args),
             TyKind::BuiltinFunction(func) => resolve_builtin_type_ref(db, func.ret_type_ref(db)).0,
             TyKind::Provider(provider) | TyKind::ProviderRawConstructor(_, provider) => {
                 TyKind::ProviderInstance(provider.clone()).intern()
+            }
+            TyKind::Subrule(subrule) => {
+                let impl_fn = subrule.implementation.as_ref()?;
+                with_tcx(db, |tcx| tcx.infer_func_ret_ty(impl_fn))
             }
             TyKind::Tag(_) | TyKind::Macro(_) | TyKind::Rule(_) => Ty::none(),
             _ => return None,
@@ -648,6 +749,10 @@ impl Ty {
 
     pub(crate) fn list(ty: Ty) -> Ty {
         TyKind::List(ty).intern()
+    }
+
+    pub(crate) fn depset(ty: Ty) -> Ty {
+        TyKind::Depset(ty).intern()
     }
 
     pub(crate) fn dict(key_ty: Ty, value_ty: Ty, known_keys: Option<Arc<DictLiteral>>) -> Ty {
@@ -691,14 +796,77 @@ impl Ty {
         TyKind::Target.intern()
     }
 
+    pub(crate) fn label(db: &dyn Db) -> Ty {
+        builtin_types(db, Dialect::Bazel)
+            .types(db)
+            .get("Label")
+            .cloned()
+            .unwrap_or_else(|| TyKind::BuiltinType(fallback_label_type(db), None).intern())
+    }
+
     #[allow(unused)]
     fn is_any(&self) -> bool {
         self.kind() == &TyKind::Any
     }
 
-    #[allow(unused)]
-    fn is_unknown(&self) -> bool {
+    pub(crate) fn is_unknown(&self) -> bool {
         self.kind() == &TyKind::Unknown || self.kind() == &TyKind::Unbound
+    }
+
+    pub(crate) fn widen(&self) -> Ty {
+        match self.kind() {
+            TyKind::Bool(Some(_)) => Ty::bool(),
+            TyKind::Int(Some(_)) => Ty::int(),
+            TyKind::String(Some(_)) => Ty::string(),
+            TyKind::List(ty) => Ty::list(ty.widen()),
+            TyKind::Depset(ty) => Ty::depset(ty.widen()),
+            TyKind::Dict(k, v, lit) => {
+                let widened_lit = lit.as_ref().map(|lit| {
+                    Arc::new(DictLiteral {
+                        expr: lit.expr,
+                        known_keys: lit
+                            .known_keys
+                            .iter()
+                            .map(|(k, v)| (*k, v.widen()))
+                            .collect::<Vec<_>>()
+                            .into_boxed_slice(),
+                    })
+                });
+                Ty::dict(k.widen(), v.widen(), widened_lit)
+            }
+            TyKind::Tuple(Tuple::Simple(tys)) => {
+                TyKind::Tuple(Tuple::Simple(tys.iter().map(Ty::widen).collect())).intern()
+            }
+            TyKind::Tuple(Tuple::Variable(ty)) => {
+                TyKind::Tuple(Tuple::Variable(ty.widen())).intern()
+            }
+            TyKind::Union(tys) => Ty::union(tys.iter().map(Ty::widen)),
+            TyKind::Protocol(Protocol::Iterable(ty)) => {
+                TyKind::Protocol(Protocol::Iterable(ty.widen())).intern()
+            }
+            TyKind::Protocol(Protocol::Sequence(ty)) => {
+                TyKind::Protocol(Protocol::Sequence(ty.widen())).intern()
+            }
+            _ => self.clone(),
+        }
+    }
+
+    pub(crate) fn unwrap_optional(&self) -> Option<Ty> {
+        match self.kind() {
+            TyKind::Union(tys) if tys.iter().any(|t| matches!(t.kind(), TyKind::None)) => {
+                let non_none: SmallVec<[Ty; 2]> = tys
+                    .iter()
+                    .filter(|t| !matches!(t.kind(), TyKind::None))
+                    .cloned()
+                    .collect();
+                if non_none.is_empty() {
+                    None
+                } else {
+                    Some(Ty::union(non_none.into_iter()))
+                }
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn is_unbound(&self) -> bool {
@@ -716,6 +884,7 @@ impl Ty {
     pub(crate) fn substitute(&self, args: &[Ty]) -> Ty {
         match self.kind() {
             TyKind::List(ty) => Ty::list(ty.substitute(args)),
+            TyKind::Depset(ty) => Ty::depset(ty.substitute(args)),
             TyKind::Tuple(tup) => match tup {
                 Tuple::Simple(tys) => TyKind::Tuple(Tuple::Simple(
                     tys.iter().map(|ty| ty.substitute(args)).collect(),
@@ -745,6 +914,8 @@ impl Ty {
 
     fn eq(ty1: &Ty, ty2: &Ty) -> bool {
         match (ty1.kind(), ty2.kind()) {
+            (TyKind::List(ty1), TyKind::List(ty2)) => Ty::eq(ty1, ty2),
+            (TyKind::Depset(ty1), TyKind::Depset(ty2)) => Ty::eq(ty1, ty2),
             (TyKind::Dict(key_ty1, value_ty1, _), TyKind::Dict(key_ty2, value_ty2, _)) => {
                 key_ty1 == key_ty2 && value_ty1 == value_ty2
             }
@@ -897,6 +1068,14 @@ impl Param {
         })
     }
 
+    pub fn is_rule_or_tag_attr(&self) -> bool {
+        matches!(self.0, ParamInner::RuleParam(_) | ParamInner::TagParam(_))
+    }
+
+    pub fn is_common_rule_attr(&self) -> bool {
+        matches!(self.0, ParamInner::RuleParam(RuleParam::BuiltinKeyword(..)))
+    }
+
     pub fn is_args_list(&self, db: &dyn Db) -> bool {
         match self.0 {
             // TODO(withered-magic): Handle lambda parameters.
@@ -926,10 +1105,9 @@ impl Param {
                     HirDefParam::KwargsDict { .. }
                 )
             }
-            ParamInner::IntrinsicParam { parent, index } => matches!(
-                parent.params(db)[index],
-                IntrinsicFunctionParam::KwargsDict { .. }
-            ),
+            ParamInner::IntrinsicParam { parent, index } => {
+                matches!(parent.params(db)[index], IntrinsicFunctionParam::KwargsDict)
+            }
             ParamInner::BuiltinParam { parent, index } => matches!(
                 parent.params(db)[index],
                 BuiltinFunctionParam::KwargsDict { .. }
@@ -975,9 +1153,31 @@ impl Param {
         }
     }
 
+    pub fn is_mandatory(&self, db: &dyn Db) -> bool {
+        let common = common_attributes_query(db);
+        match &self.0 {
+            ParamInner::RuleParam(RuleParam::Keyword { attr, .. }) => attr.mandatory,
+            ParamInner::RuleParam(RuleParam::BuiltinKeyword(kind, index)) => {
+                common.get(db, kind.clone(), *index).1.mandatory
+            }
+            _ => false,
+        }
+    }
+
     pub fn default_value(&self, db: &dyn Db) -> Option<String> {
         let common = common_attributes_query(db);
         let attr = match &self.0 {
+            ParamInner::Param { func, index } => {
+                let file = func.file(db);
+                let module = module(db, file);
+                return match &module[func.params(db)[*index]] {
+                    HirDefParam::Simple {
+                        default: Some(default_expr),
+                        ..
+                    } => format_param_default(db, file, *default_expr),
+                    _ => None,
+                };
+            }
             ParamInner::BuiltinParam { parent, index } => match &parent.params(db)[*index] {
                 BuiltinFunctionParam::Simple { default_value, .. } => return default_value.clone(),
                 _ => return None,
@@ -1023,7 +1223,7 @@ where
     }
 }
 
-enum Params<I1, I2, I3, I4, I5, I6, I7, I8> {
+enum Params<I1, I2, I3, I4, I5, I6, I7, I8, I9> {
     Simple(I1),
     Intrinsic(I2),
     Builtin(I3),
@@ -1031,9 +1231,10 @@ enum Params<I1, I2, I3, I4, I5, I6, I7, I8> {
     Provider(ProviderParams<I5, I6>),
     Tag(I7),
     Macro(I8),
+    Subrule(I9),
 }
 
-impl<I1, I2, I3, I4, I5, I6, I7, I8> Iterator for Params<I1, I2, I3, I4, I5, I6, I7, I8>
+impl<I1, I2, I3, I4, I5, I6, I7, I8, I9> Iterator for Params<I1, I2, I3, I4, I5, I6, I7, I8, I9>
 where
     I1: Iterator<Item = (Param, Ty)>,
     I2: Iterator<Item = (Param, Ty)>,
@@ -1043,6 +1244,7 @@ where
     I6: Iterator<Item = (Param, Ty)>,
     I7: Iterator<Item = (Param, Ty)>,
     I8: Iterator<Item = (Param, Ty)>,
+    I9: Iterator<Item = (Param, Ty)>,
 {
     type Item = (Param, Ty);
 
@@ -1055,6 +1257,7 @@ where
             Params::Provider(it) => it.next(),
             Params::Tag(it) => it.next(),
             Params::Macro(it) => it.next(),
+            Params::Subrule(it) => it.next(),
         }
     }
 }
@@ -1162,62 +1365,6 @@ pub(crate) enum FieldInner {
     },
 }
 
-enum ProviderFields<I1, I2> {
-    Builtin(I1),
-    Custom(I2),
-}
-
-impl<I1, I2> Iterator for ProviderFields<I1, I2>
-where
-    I1: Iterator<Item = (Field, Ty)>,
-    I2: Iterator<Item = (Field, Ty)>,
-{
-    type Item = (Field, Ty);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            ProviderFields::Builtin(it) => it.next(),
-            ProviderFields::Custom(it) => it.next(),
-        }
-    }
-}
-
-enum Fields<I1, I2, I3, I4, I5, I6, I7, I8> {
-    Intrinsic(I1),
-    Builtin(I2),
-    Union(I3),
-    Struct(I4),
-    Provider(ProviderFields<I5, I6>),
-    ModuleExtensionProxy(I7),
-    Static(I8),
-}
-
-impl<I1, I2, I3, I4, I5, I6, I7, I8> Iterator for Fields<I1, I2, I3, I4, I5, I6, I7, I8>
-where
-    I1: Iterator<Item = (Field, Ty)>,
-    I2: Iterator<Item = (Field, Ty)>,
-    I3: Iterator<Item = (Field, Ty)>,
-    I4: Iterator<Item = (Field, Ty)>,
-    I5: Iterator<Item = (Field, Ty)>,
-    I6: Iterator<Item = (Field, Ty)>,
-    I7: Iterator<Item = (Field, Ty)>,
-    I8: Iterator<Item = (Field, Ty)>,
-{
-    type Item = (Field, Ty);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Intrinsic(it) => it.next(),
-            Self::Builtin(it) => it.next(),
-            Self::Union(it) => it.next(),
-            Self::Struct(it) => it.next(),
-            Self::Provider(it) => it.next(),
-            Self::ModuleExtensionProxy(it) => it.next(),
-            Self::Static(it) => it.next(),
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TyData {
     Attributes(RuleKind, Arc<RuleAttributes>),
@@ -1267,6 +1414,9 @@ pub(crate) enum TyKind {
 
     /// A list type, e.g. `list[string]`
     List(Ty),
+
+    /// A Bazel depset type, e.g. `depset[File]`
+    Depset(Ty),
 
     /// A fixed-size collection of elements.
     Tuple(Tuple),
@@ -1340,6 +1490,12 @@ pub(crate) enum TyKind {
 
     /// A Bazel symbolic macro.
     Macro(Macro),
+
+    /// A Bazel aspect.
+    Aspect(Arc<Aspect>),
+
+    /// A Bazel subrule.
+    Subrule(Arc<Subrule>),
 }
 
 impl_internable!(TyKind);
@@ -1358,6 +1514,9 @@ pub enum AttributeKind {
     Label,
     LabelKeyedStringDict,
     LabelList,
+    LabelListDict,
+    DormantLabel,
+    DormantLabelList,
     Output,
     OutputList,
     String,
@@ -1390,28 +1549,27 @@ impl Attribute {
         }
     }
 
-    pub fn expected_ty(&self) -> Ty {
+    pub fn expected_ty(&self, db: &dyn Db) -> Ty {
         match self.kind {
             AttributeKind::Bool => Ty::bool(),
             AttributeKind::Int => Ty::int(),
             AttributeKind::IntList => Ty::list(Ty::int()),
-            AttributeKind::String | AttributeKind::Label | AttributeKind::Output => Ty::string(),
-            AttributeKind::StringDict
-            | AttributeKind::LabelKeyedStringDict
-            | AttributeKind::StringKeyedLabelDict => Ty::dict(Ty::string(), Ty::string(), None),
-            AttributeKind::StringList | AttributeKind::LabelList | AttributeKind::OutputList => {
-                Ty::list(Ty::string())
-            }
+            AttributeKind::String | AttributeKind::Output => Ty::string(),
+            AttributeKind::Label | AttributeKind::DormantLabel => Ty::label(db),
+            AttributeKind::StringDict => Ty::dict(Ty::string(), Ty::string(), None),
+            AttributeKind::LabelKeyedStringDict => Ty::dict(Ty::label(db), Ty::string(), None),
+            AttributeKind::StringKeyedLabelDict => Ty::dict(Ty::string(), Ty::label(db), None),
+            AttributeKind::StringList | AttributeKind::OutputList => Ty::list(Ty::string()),
+            AttributeKind::LabelList | AttributeKind::DormantLabelList => Ty::list(Ty::label(db)),
+            AttributeKind::LabelListDict => Ty::dict(Ty::string(), Ty::list(Ty::label(db)), None),
             AttributeKind::StringListDict => Ty::dict(Ty::string(), Ty::list(Ty::string()), None),
         }
     }
 
-    pub fn resolved_ty(&self, rule_kind: &RuleKind) -> Ty {
+    pub fn resolved_ty(&self, db: &dyn Db, rule_kind: &RuleKind) -> Ty {
         let resolved_label_ty = || match rule_kind {
             RuleKind::Build => Ty::target(),
-            // TODO(withered-magic): This should be the `Label` type, maybe we should retrieve it
-            // from the builtins?
-            RuleKind::Repository => Ty::unknown(),
+            RuleKind::Repository => Ty::label(db),
         };
 
         match self.kind {
@@ -1430,10 +1588,28 @@ impl Attribute {
             }
             AttributeKind::StringList => Ty::list(Ty::string()),
             AttributeKind::LabelList => Ty::list(resolved_label_ty()),
+            AttributeKind::LabelListDict => {
+                Ty::dict(Ty::string(), Ty::list(resolved_label_ty()), None)
+            }
+            AttributeKind::DormantLabel => resolved_label_ty(),
+            AttributeKind::DormantLabelList => Ty::list(resolved_label_ty()),
             AttributeKind::OutputList => Ty::list(Ty::unknown()),
             AttributeKind::StringListDict => Ty::dict(Ty::string(), Ty::list(Ty::string()), None),
         }
     }
+}
+
+#[allow(clippy::clone_on_copy)]
+#[salsa::tracked]
+pub(crate) fn fallback_label_type(db: &dyn Db) -> BuiltinType {
+    BuiltinType::new(
+        db,
+        Name::new_inline("Label"),
+        vec![],
+        vec![],
+        String::new(),
+        None,
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1460,7 +1636,10 @@ pub(crate) struct Rule {
 }
 
 impl Rule {
-    pub(crate) fn attrs<'a>(&'a self, db: &'a dyn Db) -> impl Iterator<Item = (&Name, &Attribute)> {
+    pub(crate) fn attrs<'a>(
+        &'a self,
+        db: &'a dyn Db,
+    ) -> impl Iterator<Item = (&'a Name, &'a Attribute)> {
         // This chaining is done to put the `name` attribute first.
         let common = common_attributes_query(db);
         let mut common_attrs = match self.kind {
@@ -1549,6 +1728,7 @@ pub(crate) struct TagClassData {
 pub(crate) struct ModuleExtension {
     pub(crate) doc: Option<Box<str>>,
     pub(crate) tag_classes: Option<Box<[TagClassData]>>,
+    pub(crate) tag_classes_expr: Option<InFile<ExprId>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1561,6 +1741,7 @@ pub(crate) struct AttributeData {
 pub(crate) struct TagClass {
     pub(crate) attrs: Option<Box<[AttributeData]>>,
     pub(crate) doc: Option<InternedString>,
+    pub(crate) attrs_expr: Option<InFile<ExprId>>,
 }
 
 impl TyKind {
@@ -1574,6 +1755,7 @@ impl TyKind {
             TyKind::String(_) => intrinsics.string_base_class(db),
             TyKind::Bytes => intrinsics.bytes_base_class(db),
             TyKind::List(_) => intrinsics.list_base_class(db),
+            TyKind::Depset(_) => intrinsics.depset_base_class(db),
             TyKind::Dict(_, _, _) => intrinsics.dict_base_class(db),
             _ => return None,
         })
@@ -1586,6 +1768,8 @@ pub(crate) struct Macro {
     /// Attributes defined in the `attrs` argument to the `macro()` function.
     pub(crate) attrs: Option<Arc<RuleAttributes>>,
     pub(crate) doc: Option<InternedString>,
+    /// Disallowed attribute names inherited from a parent macro and not re-added.
+    pub(crate) disallowed: Box<[Name]>,
 }
 
 impl Macro {
@@ -1613,6 +1797,39 @@ impl Macro {
             })
             .into_iter()
             .flatten()
+            .chain(self.disallowed.iter())
+    }
+}
+
+/// A Bazel aspect created by the `aspect()` function.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Aspect {
+    pub(crate) attrs: Option<Arc<RuleAttributes>>,
+    pub(crate) doc: Option<InternedString>,
+}
+
+/// A Bazel subrule created by the `subrule()` function.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Subrule {
+    pub(crate) implementation: Option<FunctionDef>,
+    pub(crate) attrs: Option<Arc<RuleAttributes>>,
+    pub(crate) doc: Option<InternedString>,
+}
+
+impl Subrule {
+    pub(crate) fn has_attr(&self, name: &Name) -> bool {
+        self.attrs
+            .as_ref()
+            .is_some_and(|attrs| attrs.attrs.iter().any(|(n, _)| n == name))
+    }
+
+    pub(crate) fn attr(&self, name: &Name) -> Option<&Attribute> {
+        self.attrs.as_ref().and_then(|attrs| {
+            attrs
+                .attrs
+                .iter()
+                .find_map(|(n, attr)| (n == name).then_some(attr.as_ref()).flatten())
+        })
     }
 }
 
@@ -1677,6 +1894,7 @@ impl Substitution {
 pub enum Protocol {
     Iterable(Ty),
     Sequence(Ty),
+    Callable,
 }
 
 #[derive(Default)]
@@ -1696,7 +1914,7 @@ impl GlobalContext {
         }
     }
 
-    pub fn cancel(&self) -> CancelGuard {
+    pub fn cancel(&self) -> CancelGuard<'_> {
         CancelGuard::new(self)
     }
 
@@ -1704,7 +1922,16 @@ impl GlobalContext {
     where
         F: FnMut(&mut TyContext) -> T + std::panic::UnwindSafe,
     {
+        struct InTcxGuard(bool);
+        impl Drop for InTcxGuard {
+            fn drop(&mut self) {
+                IN_TCX.with(|flag| flag.set(self.0));
+            }
+        }
+
         let mut cx = self.cx.lock();
+        let prev = IN_TCX.with(|flag| flag.replace(true));
+        let _guard = InTcxGuard(prev);
         let mut tcx = TyContext {
             db,
             cx: &mut cx,
@@ -1713,6 +1940,20 @@ impl GlobalContext {
         };
         f(&mut tcx)
     }
+
+    pub fn try_with_tcx<F, T>(&self, db: &dyn Db, f: F) -> Option<T>
+    where
+        F: FnMut(&mut TyContext) -> T + std::panic::UnwindSafe,
+    {
+        if IN_TCX.with(Cell::get) {
+            return None;
+        }
+        Some(self.with_tcx(db, f))
+    }
+}
+
+thread_local! {
+    static IN_TCX: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) fn with_tcx<F, T>(db: &dyn Db, f: F) -> T
@@ -1720,6 +1961,34 @@ where
     F: FnMut(&mut TyContext) -> T + std::panic::UnwindSafe,
 {
     db.gcx().with_tcx(db, f)
+}
+
+pub(crate) fn try_with_tcx<F, T>(db: &dyn Db, f: F) -> Option<T>
+where
+    F: FnMut(&mut TyContext) -> T + std::panic::UnwindSafe,
+{
+    db.gcx().try_with_tcx(db, f)
+}
+
+pub(crate) fn format_param_default(
+    db: &dyn Db,
+    file: File,
+    default_expr: ExprId,
+) -> Option<String> {
+    let ptr = source_map(db, file).expr_map_back.get(&default_expr)?;
+    let node = ptr
+        .syntax_node_ptr()
+        .try_to_node(&parse(db, file).syntax(db))?;
+    let text = node.text().to_string();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('\n') && trimmed.len() <= 32 {
+        Some(trimmed.to_string())
+    } else {
+        Some("...".to_string())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1739,7 +2008,13 @@ pub(crate) struct InferenceContext {
     pub(crate) type_of_expr: FxHashMap<FileExprId, Ty>,
     pub(crate) type_of_load_item: FxHashMap<FileLoadItemId, Ty>,
     pub(crate) type_of_param: FxHashMap<FileParamId, Ty>,
+    pub(crate) active_params: FxHashSet<FileParamId>,
+    pub(crate) func_ret_ty: FxHashMap<InFile<StmtId>, Ty>,
+    pub(crate) active_func_ret_ty: FxHashSet<InFile<StmtId>>,
+    pub(crate) active_lambda_ret_ty: FxHashSet<InFile<ExprId>>,
     pub(crate) source_assign_done: FxHashSet<FileExprId>,
+    pub(crate) source_assign_in_progress: FxHashSet<FileExprId>,
+    pub(crate) active_container_refinements: FxHashSet<FileExprId>,
     pub(crate) flow_node_type_cache: FxHashMap<CodeFlowCacheKey, Option<Ty>>,
     pub(crate) definition_is_used: FxHashMap<InFile<Either<ExprId, StmtId>>, bool>,
 }
@@ -1813,10 +2088,7 @@ impl<'a, 'b> TypeRefResolver<'a, 'b> {
         mut next: &'c Name,
         mut segments: impl Iterator<Item = &'c Name>,
     ) -> Option<Ty> {
-        let (tcx, usage) = match &mut self.context {
-            Some(context) => context,
-            None => return None,
-        };
+        let (tcx, usage) = self.context.as_mut()?;
         let mut ty = tcx.infer_name(usage.file, name, usage.value)?;
         loop {
             ty = ty
@@ -1868,9 +2140,10 @@ impl<'a, 'b> TypeRefResolver<'a, 'b> {
             "bool" => types.bool.clone(),
             "int" => types.int.clone(),
             "float" => types.float.clone(),
-            "string" => types.string.clone(),
+            "string" | "str" => types.string.clone(),
             "bytes" => types.bytes.clone(),
             "list" => self.resolve_single_arg_type_constructor(args, TyKind::List),
+            "depset" | "Depset" => self.resolve_single_arg_type_constructor(args, TyKind::Depset),
             "dict" => {
                 args.as_ref()
                     .and_then(|args| {
@@ -1895,6 +2168,23 @@ impl<'a, 'b> TypeRefResolver<'a, 'b> {
                     .flat_map(|args| args.iter())
                     .map(|type_ref| self.resolve_type_ref_inner(type_ref)),
             ),
+            "Optional" => {
+                let inner = self.resolve_single_arg_type_constructor(args, |ty| ty.kind().clone());
+                Ty::union([inner, types.none.clone()].into_iter())
+            }
+            "rule" => TyKind::Rule(Rule {
+                kind: RuleKind::Build,
+                doc: None,
+                attrs: None,
+            })
+            .intern(),
+            "macro" => TyKind::Macro(Macro {
+                attrs: None,
+                doc: None,
+                disallowed: Box::new([]),
+            })
+            .intern(),
+            "callable" | "Callable" | "function" => TyKind::Protocol(Protocol::Callable).intern(),
             "struct" | "structure" => self.resolve_single_arg_type_constructor(args, |ty| {
                 TyKind::Struct(Some(Struct::FieldSignature { ty }))
             }),
@@ -2006,6 +2296,7 @@ pub(crate) fn assign_tys(db: &dyn Db, source: &Ty, target: &Ty) -> bool {
     // are always valid to avoid confusion.
     match (source.kind(), target.kind()) {
         (TyKind::Any | TyKind::Unknown, _) | (_, TyKind::Any | TyKind::Unknown) => true,
+        (TyKind::Depset(source), TyKind::Depset(target)) => assign_tys(db, source, target),
         (
             TyKind::List(source),
             TyKind::List(target) | TyKind::Protocol(Iterable(target) | Sequence(target)),
@@ -2032,6 +2323,7 @@ pub(crate) fn assign_tys(db: &dyn Db, source: &Ty, target: &Ty) -> bool {
             (Iterable(source), Iterable(target))
             | (Sequence(source), Sequence(target))
             | (Sequence(source), Iterable(target)) => assign_tys(db, source, target),
+            (Callable, Callable) => true,
             _ => false,
         },
         (TyKind::Dict(key_source, value_source, _), TyKind::Dict(key_target, value_target, _)) => {
@@ -2057,6 +2349,21 @@ pub(crate) fn assign_tys(db: &dyn Db, source: &Ty, target: &Ty) -> bool {
         // this once we support type guards.
         (_, TyKind::Union(tys)) => tys.iter().any(|target| assign_tys(db, source, target)),
         (TyKind::Union(tys), _) => tys.iter().any(|source| assign_tys(db, source, target)),
+        (TyKind::Rule(_), TyKind::Rule(_))
+        | (TyKind::BuiltinFunction(_), TyKind::Rule(_))
+        | (TyKind::Macro(_), TyKind::Macro(_))
+        | (
+            TyKind::Function(_)
+            | TyKind::BuiltinFunction(_)
+            | TyKind::IntrinsicFunction(_, _)
+            | TyKind::Rule(_)
+            | TyKind::Macro(_)
+            | TyKind::Provider(_)
+            | TyKind::ProviderRawConstructor(_, _)
+            | TyKind::Tag(_)
+            | TyKind::Subrule(_),
+            TyKind::Protocol(Protocol::Callable),
+        ) => true,
         (TyKind::BuiltinType(source, _), TyKind::BuiltinType(target, _)) => source == target,
         (TyKind::String(_), TyKind::String(_))
         | (TyKind::Attribute(_), TyKind::Attribute(_))

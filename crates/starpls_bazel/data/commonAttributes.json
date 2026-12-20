@@ -8,6 +8,20 @@
       "is_mandatory": true
     },
     {
+      "name": "applicable_licenses",
+      "type": "List of Labels",
+      "doc": "Alias for `package_metadata`.",
+      "default_value": "[]",
+      "is_mandatory": false
+    },
+    {
+      "name": "aspect_hints",
+      "type": "List of Labels",
+      "doc": "List of labels referencing targets that supply aspect-specific hints to this target.",
+      "default_value": "[]",
+      "is_mandatory": false
+    },
+    {
       "name": "compatible_with",
       "type": "List of Labels",
       "doc": "The list of environments this target can be built for, in addition to default-supported environments.\n\nThis is part of Bazel's constraint system, which lets users declare which targets can and cannot depend on each other. For example, externally deployable binaries shouldn't depend on libraries with company-secret code. See ConstraintSemantics for details.",
@@ -36,6 +50,13 @@
       "is_mandatory": false
     },
     {
+      "name": "exec_group_compatible_with",
+      "type": "Dictionary of Label lists",
+      "doc": "A dictionary mapping exec group names to lists of constraint values that must be present in the execution platform for that exec group.",
+      "default_value": "{}",
+      "is_mandatory": false
+    },
+    {
       "name": "exec_properties",
       "type": "Dictionary of strings",
       "doc": "A dictionary of strings that will be added to the `exec_properties` of a platform selected for this target. See `exec_properties` of the platform rule.\n\nIf a key is present in both the platform and target-level properties, the value will be taken from the target.",
@@ -46,6 +67,13 @@
       "name": "features",
       "type": "List of strings",
       "doc": "A feature is string tag that can be enabled or disabled on a target. The meaning of a feature depends on the rule itself.\n\nThis `features` attribute is combined with the package level `features` attribute. For example, if the features [\"a\", \"b\"] are enabled on the package level, and a target's `features` attribute contains [\"-a\", \"c\"], the features enabled for the rule will be \"b\" and \"c\". See example.",
+      "default_value": "[]",
+      "is_mandatory": false
+    },
+    {
+      "name": "package_metadata",
+      "type": "List of Labels",
+      "doc": "List of labels referencing targets providing metadata that applies to this target (for example, license declarations).",
       "default_value": "[]",
       "is_mandatory": false
     },
@@ -99,6 +127,13 @@
       "doc": "A unique name for the external repository.",
       "default_value": "",
       "is_mandatory": true
+    },
+    {
+      "name": "dev_dependency",
+      "type": "boolean",
+      "doc": "If true, this repository will not be created if the current module is not the root module or `--ignore_dev_dependency` is enabled.",
+      "default_value": "False",
+      "is_mandatory": false
     }
   ]
 }

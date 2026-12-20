@@ -1,12 +1,14 @@
 use clap::Parser;
 use clap::Subcommand;
 use commands::check::CheckCommand;
+use commands::dap::DapCommand;
 use commands::server::ServerCommand;
 
 mod bazel;
 mod commands;
 mod config;
 mod convert;
+mod dap;
 mod debouncer;
 mod diagnostics;
 mod dispatcher;
@@ -14,7 +16,10 @@ mod document;
 mod event_loop;
 mod extensions;
 mod handlers;
+#[cfg(test)]
+mod lsp_tests;
 mod server;
+mod stubs;
 mod task_pool;
 mod utils;
 
@@ -32,6 +37,9 @@ enum Commands {
 
     /// Start the language server.
     Server(ServerCommand),
+
+    /// Start the Bazel Starlark Debug Adapter (DAP).
+    Dap(DapCommand),
 
     /// Print version information and exit.
     Version,
@@ -52,6 +60,7 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Some(Commands::Check(cmd)) => cmd.run(),
         Some(Commands::Server(cmd)) => cmd.run(),
+        Some(Commands::Dap(cmd)) => cmd.run(),
         Some(Commands::Version) => run_version(),
         None => ServerCommand::default().run(),
     }

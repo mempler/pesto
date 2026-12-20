@@ -24,7 +24,7 @@ pub struct Label<'a> {
 }
 
 impl<'a> Label<'a> {
-    pub fn parse(input: &'a str) -> ParseResult {
+    pub fn parse(input: &'a str) -> ParseResult<'a> {
         Parser {
             chars: input.chars(),
             pos: 0,
@@ -209,7 +209,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.label.repo_start = self.pos;
         while let Some(c) = self.first() {
             match c {
-                'A'..='Z' | 'a'..='z' | '0'..='9' | '_' | '.' | '-' => {
+                'A'..='Z' | 'a'..='z' | '0'..='9' | '_' | '.' | '-' | '+' => {
                     self.bump();
                 }
                 '~' if self.pos > self.label.repo_start => {
@@ -455,6 +455,42 @@ mod tests {
             "",
             "python_runtimes",
         )
+    }
+
+    #[test]
+    fn test_canonical_plus() {
+        check(
+            "@@rules_python++pip+name_dep//:_pkg",
+            Canonical,
+            false,
+            "rules_python++pip+name_dep",
+            "",
+            "_pkg",
+        );
+        check(
+            "@@bazel_skylib+//lib:paths.bzl",
+            Canonical,
+            false,
+            "bazel_skylib+",
+            "lib",
+            "paths.bzl",
+        );
+        check(
+            "@@+_repo_rules+foo//:bar",
+            Canonical,
+            false,
+            "+_repo_rules+foo",
+            "",
+            "bar",
+        );
+        check(
+            "@@rules_rust+",
+            Canonical,
+            false,
+            "rules_rust+",
+            "",
+            "rules_rust+",
+        );
     }
 
     #[test]

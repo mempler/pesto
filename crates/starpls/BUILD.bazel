@@ -1,5 +1,5 @@
 load("@crates//:defs.bzl", "all_crate_deps")
-load("@rules_rust//rust:defs.bzl", "rust_binary")
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -23,4 +23,9 @@ genrule(
     ],
     outs = ["rustc_env_file"],
     cmd = "echo \"CARGO_PKG_VERSION=$$(grep 'version =' $(location :Cargo.toml) | awk '$$1 == \"version\" {print $$3}' | tr -d '\"')\" > $@",
+)
+
+rust_test(
+    name = "starpls_test",
+    crate = ":starpls",
 )

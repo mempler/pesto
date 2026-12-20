@@ -14,16 +14,19 @@ use std::sync::OnceLock;
 
 use dashmap::DashMap;
 use dashmap::SharedValue;
-use hashbrown::hash_map::RawEntryMut;
-use hashbrown::HashMap;
+use hashbrown::raw::RawTable;
 use rustc_hash::FxHasher;
 use triomphe::Arc;
 
 type InternMap<T> = DashMap<Arc<T>, (), BuildHasherDefault<FxHasher>>;
-type Guard<T> = dashmap::RwLockWriteGuard<
-    'static,
-    HashMap<Arc<T>, SharedValue<()>, BuildHasherDefault<FxHasher>>,
->;
+type Guard<T> = dashmap::RwLockWriteGuard<'static, RawTable<(Arc<T>, SharedValue<()>)>>;
+
+#[inline]
+fn hash_val<T: Hash + ?Sized>(hasher: &BuildHasherDefault<FxHasher>, val: &T) -> u64 {
+    let mut state = std::hash::BuildHasher::build_hasher(hasher);
+    val.hash(&mut state);
+    state.finish()
+}
 
 pub struct Interned<T: Internable + ?Sized> {
     arc: Arc<T>,
@@ -31,62 +34,53 @@ pub struct Interned<T: Internable + ?Sized> {
 
 impl<T: Internable> Interned<T> {
     pub fn new(obj: T) -> Self {
-        let (mut shard, hash) = Self::select(&obj);
+        let (mut shard, hash, hasher) = Self::select(&obj);
         // Atomically,
         // - check if `obj` is already in the map
         //   - if so, clone its `Arc` and return it
         //   - if not, box it up, insert it, and return a clone
         // This needs to be atomic (locking the shard) to avoid races with other thread, which could
         // insert the same object between us looking it up and inserting it.
-        match shard.raw_entry_mut().from_key_hashed_nocheck(hash, &obj) {
-            RawEntryMut::Occupied(occ) => Self {
-                arc: occ.key().clone(),
-            },
-            RawEntryMut::Vacant(vac) => Self {
-                arc: vac
-                    .insert_hashed_nocheck(hash, Arc::new(obj), SharedValue::new(()))
-                    .0
-                    .clone(),
-            },
+        if let Some((k, _)) = shard.get(hash, |(k, _)| **k == obj) {
+            return Self { arc: k.clone() };
         }
+        let arc = Arc::new(obj);
+        shard.insert(hash, (arc.clone(), SharedValue::new(())), |(k, _)| {
+            hash_val(hasher, &**k)
+        });
+        Self { arc }
     }
 }
 
 impl Interned<str> {
     pub fn new_str(s: &str) -> Self {
-        let (mut shard, hash) = Self::select(s);
+        let (mut shard, hash, hasher) = Self::select(s);
         // Atomically,
         // - check if `obj` is already in the map
         //   - if so, clone its `Arc` and return it
         //   - if not, box it up, insert it, and return a clone
         // This needs to be atomic (locking the shard) to avoid races with other thread, which could
         // insert the same object between us looking it up and inserting it.
-        match shard.raw_entry_mut().from_key_hashed_nocheck(hash, s) {
-            RawEntryMut::Occupied(occ) => Self {
-                arc: occ.key().clone(),
-            },
-            RawEntryMut::Vacant(vac) => Self {
-                arc: vac
-                    .insert_hashed_nocheck(hash, Arc::from(s), SharedValue::new(()))
-                    .0
-                    .clone(),
-            },
+        if let Some((k, _)) = shard.get(hash, |(k, _)| &**k == s) {
+            return Self { arc: k.clone() };
         }
+        let arc: Arc<str> = Arc::from(s);
+        shard.insert(hash, (arc.clone(), SharedValue::new(())), |(k, _)| {
+            hash_val(hasher, &**k)
+        });
+        Self { arc }
     }
 }
 
 impl<T: Internable + ?Sized> Interned<T> {
     #[inline]
-    fn select(obj: &T) -> (Guard<T>, u64) {
+    fn select(obj: &T) -> (Guard<T>, u64, &'static BuildHasherDefault<FxHasher>) {
         let storage = T::storage().get();
-        let hash = {
-            let mut hasher = std::hash::BuildHasher::build_hasher(storage.hasher());
-            obj.hash(&mut hasher);
-            hasher.finish()
-        };
+        let hasher = storage.hasher();
+        let hash = hash_val(hasher, obj);
         let shard_idx = storage.determine_shard(hash as usize);
         let shard = &storage.shards()[shard_idx];
-        (shard.write(), hash)
+        (shard.write(), hash, hasher)
     }
 }
 
@@ -105,24 +99,19 @@ impl<T: Internable + ?Sized> Drop for Interned<T> {
 impl<T: Internable + ?Sized> Interned<T> {
     #[cold]
     fn drop_slow(&mut self) {
-        let (mut shard, hash) = Self::select(&self.arc);
+        let (mut shard, hash, hasher) = Self::select(&self.arc);
 
         if Arc::count(&self.arc) != 2 {
             // Another thread has interned another copy
             return;
         }
 
-        match shard
-            .raw_entry_mut()
-            .from_key_hashed_nocheck(hash, &self.arc)
-        {
-            RawEntryMut::Occupied(occ) => occ.remove(),
-            RawEntryMut::Vacant(_) => unreachable!(),
-        };
+        let removed = shard.remove_entry(hash, |(k, _)| **k == *self.arc);
+        assert!(removed.is_some());
 
         // Shrink the backing storage if the shard is less than 50% occupied.
         if shard.len() * 2 < shard.capacity() {
-            shard.shrink_to_fit();
+            shard.shrink_to(0, |(k, _)| hash_val(hasher, &**k));
         }
     }
 }
@@ -199,6 +188,12 @@ impl<T: ?Sized> InternStorage<T> {
         Self {
             map: OnceLock::new(),
         }
+    }
+}
+
+impl<T: ?Sized> Default for InternStorage<T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

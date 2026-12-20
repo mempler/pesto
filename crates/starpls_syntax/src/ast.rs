@@ -288,6 +288,10 @@ impl DefStmt {
             .and_then(|type_comment| type_comment.function_type())
     }
 
+    pub fn return_type_annotation(&self) -> Option<Type> {
+        child(self.syntax())
+    }
+
     pub fn doc(&self) -> Option<String> {
         self.suite()
             .and_then(|suite| suite.syntax().children().find_map(LiteralExpr::cast))
@@ -369,6 +373,10 @@ impl AssignStmt {
                 };
                 Some((token, op))
             })
+    }
+
+    pub fn type_annotation(&self) -> Option<Type> {
+        child(self.syntax())
     }
 
     pub fn type_comment(&self) -> Option<TypeComment> {
@@ -817,6 +825,14 @@ pub enum Parameter {
 }
 
 impl Parameter {
+    pub fn type_annotation(&self) -> Option<Type> {
+        match self {
+            Parameter::Simple(param) => param.type_annotation(),
+            Parameter::ArgsList(param) => param.type_annotation(),
+            Parameter::KwargsDict(param) => param.type_annotation(),
+        }
+    }
+
     pub fn type_comment(&self) -> Option<TypeComment> {
         self.syntax()
             .siblings_with_tokens(Direction::Next)
@@ -882,14 +898,32 @@ ast_node! {
     child name -> Name;
 }
 
+impl SimpleParameter {
+    pub fn type_annotation(&self) -> Option<Type> {
+        child(self.syntax())
+    }
+}
+
 ast_node! {
     ArgsListParameter => ARGS_LIST_PARAMETER
     child name -> Name;
 }
 
+impl ArgsListParameter {
+    pub fn type_annotation(&self) -> Option<Type> {
+        child(self.syntax())
+    }
+}
+
 ast_node! {
     KwargsDictParameter => KWARGS_DICT_PARAMETER
     child name -> Name;
+}
+
+impl KwargsDictParameter {
+    pub fn type_annotation(&self) -> Option<Type> {
+        child(self.syntax())
+    }
 }
 
 ast_node! {

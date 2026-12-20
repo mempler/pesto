@@ -111,12 +111,16 @@ impl<'a> LoweringContext<'a> {
                     spec.as_ref().map(|spec| &spec.0[..]).unwrap_or(&[]),
                     &doc,
                 );
+                let ret_type_ref = node
+                    .return_type_annotation()
+                    .map(Self::lower_type)
+                    .or_else(|| spec.map(|spec| spec.1));
                 let stmts = self.lower_suite_opt(node.suite());
                 let func = Function::new(
                     self.db,
                     self.file,
                     name,
-                    spec.map(|spec| spec.1),
+                    ret_type_ref,
                     doc,
                     ptr.syntax_node_ptr(),
                     params,
@@ -165,7 +169,13 @@ impl<'a> LoweringContext<'a> {
                 let lhs = self.lower_expr_opt(stmt.lhs());
                 let rhs = self.lower_expr_opt(stmt.rhs());
                 let op = stmt.assign_op_info().map(|info| info.1);
-                let type_ref = self.lower_type_comment_opt(stmt.type_comment());
+                let type_ref = stmt
+                    .type_annotation()
+                    .map(|ty| {
+                        let range = ty.syntax().text_range();
+                        (Self::lower_type(ty), range)
+                    })
+                    .or_else(|| self.lower_type_comment_opt(stmt.type_comment()));
                 Stmt::Assign {
                     lhs,
                     rhs,
@@ -247,7 +257,11 @@ impl<'a> LoweringContext<'a> {
                     params,
                 );
                 let body = self.lower_expr_opt(node.body());
-                Expr::Lambda { func, body }
+                let expr = self.alloc_expr(Expr::Lambda { func, body }, ptr);
+                for param in func.params(self.db).iter() {
+                    self.module.param_to_lambda_expr.insert(*param, expr);
+                }
+                return expr;
             }
             ast::Expression::List(node) => {
                 let exprs = node
@@ -305,15 +319,45 @@ impl<'a> LoweringContext<'a> {
             ast::Expression::Call(node) => {
                 let callee = self.lower_expr_opt(node.callee());
                 let args = self.lower_args_opt(node.arguments());
-                let impl_fn_name = args.iter().find_map(|arg| match arg {
-                    Argument::Keyword { name, expr } if name.as_str() == "implementation" => {
-                        match &self.module.exprs[*expr] {
-                            Expr::Name { name } => Some(name.clone()),
-                            _ => None,
+                let impl_fn_name = args
+                    .iter()
+                    .find_map(|arg| match arg {
+                        Argument::Keyword { name, expr } if name.as_str() == "implementation" => {
+                            match &self.module.exprs[*expr] {
+                                Expr::Name { name } => Some(name.clone()),
+                                _ => None,
+                            }
                         }
-                    }
-                    _ => None,
-                });
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        if matches!(
+                            &self.module.exprs[callee],
+                            Expr::Name { name }
+                                if matches!(
+                                    name.as_str(),
+                                    "rule"
+                                        | "repository_rule"
+                                        | "aspect"
+                                        | "module_extension"
+                                        | "subrule"
+                                        | "macro"
+                                        | "transition"
+                                )
+                        ) {
+                            match args.first() {
+                                Some(Argument::Simple { expr }) => {
+                                    match &self.module.exprs[*expr] {
+                                        Expr::Name { name } => Some(name.clone()),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    });
                 let expr = self.alloc_expr(Expr::Call { callee, args }, ptr);
                 if let Some(name) = impl_fn_name {
                     self.module.call_expr_with_impl_fn.insert(name, expr);
@@ -349,22 +393,18 @@ impl<'a> LoweringContext<'a> {
     ) -> Box<[ParamId]> {
         let mut params = Vec::new();
 
-        // Support Google-style parameter documentation, e.g.
+        // Support Google/Stardoc-style parameter documentation, e.g.
         //
         // Args:
         //     x: The first argument
-        //     y: The second argument
-        //
-        // This may be extended to support other styles in the future.
+        //     y (string): The second argument,
+        //         spanning multiple lines.
+        let param_docs = doc.as_deref().map(parse_stardoc_args).unwrap_or_default();
         let find_doc = |name: &str| {
-            let prefix = format!("{}:", name);
-            doc.as_ref().and_then(|doc| {
-                doc.lines().find_map(|line| {
-                    let line = line.trim().trim_start_matches('*');
-                    line.strip_prefix(&prefix)
-                        .map(|stripped| stripped.trim().to_string().into_boxed_str())
-                })
-            })
+            param_docs
+                .get(name)
+                .map(|(ty, desc)| (ty.clone(), Some(desc.clone().into_boxed_str())))
+                .unwrap_or((None, None))
         };
 
         let mut saw_star_arg = false;
@@ -379,20 +419,35 @@ impl<'a> LoweringContext<'a> {
             }
         };
 
-        for (i, param) in syntax
-            .iter()
-            .flat_map(|params| params.parameters())
-            .enumerate()
-        {
+        // Tracks the index of the current parameter's type in the function type comment,
+        // if one is present. A bare "*" parameter has no corresponding entry in the type
+        // comment and thus doesn't advance this index.
+        let mut spec_index = 0;
+        for param in syntax.iter().flat_map(|params| params.parameters()) {
             let ptr = AstPtr::new(&param);
-            let type_ref = self
-                .lower_type_comment_opt(param.type_comment())
-                .map(|res| res.0)
-                .or(spec_type_refs.get(i).cloned());
+            let is_bare_star =
+                matches!(&param, ast::Parameter::ArgsList(param) if param.name().is_none());
+            let type_ref = param
+                .type_annotation()
+                .map(Self::lower_type)
+                .or_else(|| {
+                    self.lower_type_comment_opt(param.type_comment())
+                        .map(|res| res.0)
+                })
+                .or_else(|| {
+                    if is_bare_star {
+                        None
+                    } else {
+                        spec_type_refs.get(spec_index).cloned()
+                    }
+                });
+            if !is_bare_star {
+                spec_index += 1;
+            }
             let param = match param {
                 ast::Parameter::Simple(param) => {
                     let name = self.lower_name_opt(param.name());
-                    let doc = find_doc(name.as_str());
+                    let (doc_type_ref, doc) = find_doc(name.as_str());
                     let default = self.lower_expr_maybe(param.default());
 
                     check_duplicate_param(self, &name, param.syntax());
@@ -416,12 +471,13 @@ impl<'a> LoweringContext<'a> {
                         name,
                         default,
                         type_ref,
+                        doc_type_ref,
                         doc,
                     }
                 }
                 ast::Parameter::ArgsList(param) => {
                     let name = self.lower_name_opt(param.name());
-                    let doc = find_doc(name.as_str());
+                    let (doc_type_ref, doc) = find_doc(name.as_str());
 
                     check_duplicate_param(self, &name, param.syntax());
                     if saw_star_arg {
@@ -441,12 +497,13 @@ impl<'a> LoweringContext<'a> {
                     Param::ArgsList {
                         name,
                         type_ref,
+                        doc_type_ref,
                         doc,
                     }
                 }
                 ast::Parameter::KwargsDict(param) => {
                     let name = self.lower_name_opt(param.name());
-                    let doc = find_doc(name.as_str());
+                    let (doc_type_ref, doc) = find_doc(name.as_str());
 
                     check_duplicate_param(self, &name, param.syntax());
                     if saw_star_star_arg {
@@ -460,6 +517,7 @@ impl<'a> LoweringContext<'a> {
                     Param::KwargsDict {
                         name,
                         type_ref,
+                        doc_type_ref,
                         doc,
                     }
                 }
@@ -704,4 +762,274 @@ impl<'a> LoweringContext<'a> {
             },
         );
     }
+}
+
+fn is_stardoc_section_header(line: &str) -> bool {
+    matches!(
+        line.trim(),
+        "Args:"
+            | "Arguments:"
+            | "Attributes:"
+            | "Returns:"
+            | "Raises:"
+            | "Examples:"
+            | "Deprecated:"
+    )
+}
+
+fn parse_stardoc_param_line(trimmed: &str) -> Option<(&str, Option<&str>, &str)> {
+    let cleaned = trimmed.trim_start_matches('*');
+    let (head, desc) = cleaned.split_once(':')?;
+    let head = head.trim();
+    let (name, type_text) = if let Some((n, rest)) = head.split_once('(') {
+        let rest = rest.trim_end();
+        let ty = rest.strip_suffix(')')?;
+        (n.trim(), Some(ty.trim()))
+    } else {
+        (head, None)
+    };
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some((name, type_text, desc.trim()))
+}
+
+fn split_top_level<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let bytes = s.as_bytes();
+    let sep_bytes = sep.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => depth += 1,
+            b']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && bytes[i..].starts_with(sep_bytes) => {
+                parts.push(&s[start..i]);
+                i += sep_bytes.len();
+                start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn map_stardoc_type_alias(name: &str) -> &str {
+    match name {
+        "str" | "string" | "String" => "string",
+        "int" | "Int" | "integer" => "int",
+        "bool" | "Bool" | "boolean" => "bool",
+        "float" | "Float" => "float",
+        "None" | "NoneType" => "None",
+        "list" | "List" => "list",
+        "dict" | "Dict" => "dict",
+        "tuple" | "Tuple" => "tuple",
+        "Iterable" | "iterable" => "Iterable",
+        "Sequence" | "sequence" => "Sequence",
+        "Label" | "label" => "Label",
+        "File" => "File",
+        "Target" => "Target",
+        "depset" | "Depset" => "depset",
+        "struct" | "Struct" => "struct",
+        "Any" | "any" => "Any",
+        other => other,
+    }
+}
+
+fn is_valid_type_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn parse_stardoc_type_ref(raw: &str) -> Option<TypeRef> {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    // Strip trailing ", optional" or "optional" (case-insensitive).
+    let lower = s.to_ascii_lowercase();
+    let stripped_len = if let Some(prefix) = lower.strip_suffix(", optional") {
+        Some(prefix.len())
+    } else {
+        lower.strip_suffix(" optional").map(|prefix| prefix.len())
+    };
+    if let Some(len) = stripped_len {
+        s = s[..len].trim();
+        if s.is_empty() {
+            return None;
+        }
+    }
+
+    // Split top-level `|` unions.
+    let pipe_parts = split_top_level(s, "|");
+    if pipe_parts.len() > 1 {
+        let mut refs = Vec::with_capacity(pipe_parts.len());
+        for part in pipe_parts {
+            refs.push(parse_stardoc_type_ref(part)?);
+        }
+        return Some(TypeRef::Union(refs));
+    }
+
+    // Split top-level ` or ` unions.
+    let or_parts = split_top_level(s, " or ");
+    if or_parts.len() > 1 {
+        let mut refs = Vec::with_capacity(or_parts.len());
+        for part in or_parts {
+            refs.push(parse_stardoc_type_ref(part)?);
+        }
+        return Some(TypeRef::Union(refs));
+    }
+
+    // Handle `list of T` / `List of T` and `dict of K to V` / `Dict of K to V`.
+    if let Some(rest) = s
+        .strip_prefix("list of ")
+        .or_else(|| s.strip_prefix("List of "))
+    {
+        let elem = parse_stardoc_type_ref(rest)?;
+        return Some(TypeRef::Name(
+            Name::new_inline("list"),
+            Some(vec![elem].into_boxed_slice()),
+        ));
+    }
+    if let Some(rest) = s
+        .strip_prefix("dict of ")
+        .or_else(|| s.strip_prefix("Dict of "))
+    {
+        if let Some((k, v)) = rest.split_once(" to ") {
+            let key_ty = parse_stardoc_type_ref(k)?;
+            let val_ty = parse_stardoc_type_ref(v)?;
+            return Some(TypeRef::Name(
+                Name::new_inline("dict"),
+                Some(vec![key_ty, val_ty].into_boxed_slice()),
+            ));
+        }
+    }
+
+    // Handle generic syntax `Name[Arg1, ...]`.
+    if let Some(bracket_idx) = s.find('[') {
+        if !s.ends_with(']') {
+            return None;
+        }
+        let head = s[..bracket_idx].trim();
+        let inner = &s[bracket_idx + 1..s.len() - 1];
+        if !is_valid_type_ident(head) {
+            return None;
+        }
+        let arg_parts = split_top_level(inner, ",");
+        let mut args = Vec::with_capacity(arg_parts.len());
+        for part in arg_parts {
+            let part = part.trim();
+            if part == "..." {
+                args.push(TypeRef::Ellipsis);
+            } else {
+                args.push(parse_stardoc_type_ref(part)?);
+            }
+        }
+        if head == "Optional" && args.len() == 1 {
+            return Some(TypeRef::Union(vec![
+                args.into_iter().next().unwrap(),
+                TypeRef::Name(Name::new_inline("None"), None),
+            ]));
+        }
+        let mapped = map_stardoc_type_alias(head);
+        return Some(TypeRef::Path(
+            smallvec::smallvec![Name::from_str(mapped)],
+            Some(args.into_boxed_slice()),
+        ));
+    }
+
+    if !is_valid_type_ident(s) {
+        return None;
+    }
+
+    let mapped = map_stardoc_type_alias(s);
+    Some(TypeRef::Path(
+        smallvec::smallvec![Name::from_str(mapped)],
+        None,
+    ))
+}
+
+fn parse_stardoc_args(doc: &str) -> rustc_hash::FxHashMap<String, (Option<TypeRef>, String)> {
+    let mut map: rustc_hash::FxHashMap<String, (Option<TypeRef>, String)> =
+        rustc_hash::FxHashMap::default();
+    let mut in_args_section = false;
+    let mut saw_args_header = false;
+    let mut current_param: Option<String> = None;
+    let mut current_indent: usize = 0;
+
+    for raw_line in doc.lines() {
+        let trimmed = raw_line.trim();
+        let indent = raw_line.chars().take_while(|c| c.is_whitespace()).count();
+
+        if trimmed.is_empty() {
+            if let Some(ref name) = current_param {
+                if let Some((_, entry)) = map.get_mut(name) {
+                    if !entry.is_empty() && !entry.ends_with('\n') {
+                        entry.push('\n');
+                    }
+                }
+            }
+            continue;
+        }
+
+        if is_stardoc_section_header(trimmed) {
+            current_param = None;
+            if matches!(trimmed, "Args:" | "Arguments:" | "Attributes:") {
+                in_args_section = true;
+                saw_args_header = true;
+            } else {
+                in_args_section = false;
+            }
+            continue;
+        }
+
+        if in_args_section || !saw_args_header {
+            if let Some((name, type_text, desc)) = parse_stardoc_param_line(trimmed) {
+                let parsed_ty = type_text.and_then(parse_stardoc_type_ref);
+                if !in_args_section {
+                    // Outside explicit Args:, keep simple single-line fallback compatible.
+                    map.entry(name.to_string())
+                        .or_insert_with(|| (parsed_ty, desc.to_string()));
+                    current_param = None;
+                } else {
+                    map.insert(name.to_string(), (parsed_ty, desc.to_string()));
+                    current_param = Some(name.to_string());
+                    current_indent = indent;
+                }
+                continue;
+            }
+        }
+
+        if in_args_section {
+            if let Some(ref name) = current_param {
+                if indent > current_indent {
+                    if let Some((_, entry)) = map.get_mut(name) {
+                        if !entry.is_empty() && !entry.ends_with('\n') && !entry.ends_with(' ') {
+                            entry.push(' ');
+                        }
+                        entry.push_str(trimmed);
+                    }
+                } else {
+                    current_param = None;
+                }
+            }
+        }
+    }
+
+    for (_, v) in map.values_mut() {
+        let trimmed = v.trim().to_string();
+        *v = trimmed;
+    }
+
+    map
 }

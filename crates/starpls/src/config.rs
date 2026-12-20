@@ -31,4 +31,32 @@ impl ServerConfig {
                 .insert_replace_support
         )
     }
+
+    pub(crate) fn has_snippet_support(&self) -> bool {
+        try_or_default!(
+            self.caps
+                .text_document
+                .as_ref()?
+                .completion
+                .as_ref()?
+                .completion_item
+                .as_ref()?
+                .snippet_support
+        )
+    }
+
+    pub(crate) fn has_inlay_hint_refresh_support(&self) -> bool {
+        try_or_default!(
+            self.caps
+                .workspace
+                .as_ref()?
+                .inlay_hint
+                .as_ref()?
+                .refresh_support
+        )
+    }
+
+    pub(crate) fn has_work_done_progress_support(&self) -> bool {
+        try_or_default!(self.caps.window.as_ref()?.work_done_progress)
+    }
 }

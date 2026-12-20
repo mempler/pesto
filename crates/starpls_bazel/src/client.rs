@@ -11,7 +11,7 @@ use serde_json::Deserializer;
 
 const DEFAULT_WORKSPACE_NAMES: &[&str] = &["__main__", "_main"];
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct BazelInfo {
     pub output_base: PathBuf,
     pub release: String,
@@ -34,6 +34,7 @@ pub trait BazelClient: Send + Sync + 'static {
     fn query_all_workspace_targets(&self) -> anyhow::Result<Vec<String>>;
     fn fetch_repo(&self, repo: &str) -> anyhow::Result<()>;
     fn dump_repo_mapping(&self, repo: &str) -> anyhow::Result<HashMap<String, String>>;
+    fn mod_graph(&self) -> anyhow::Result<Vec<u8>>;
 }
 
 pub struct BazelCLI {
@@ -72,16 +73,29 @@ impl BazelClient for BazelCLI {
     }
 
     fn info(&self) -> anyhow::Result<BazelInfo> {
-        let output = self.run_command([
+        let output = match self.run_command([
             "info",
             "execution_root",
             "output_base",
             "release",
             "starlark-semantics",
             "workspace",
-        ])?;
-
-        let output = str::from_utf8(&output)?;
+        ]) {
+            Ok(stdout) => String::from_utf8(stdout)?,
+            Err(err) if err.to_string().contains("at most one key") => {
+                let mut combined = String::from_utf8(self.run_command(["info"])?)?;
+                let semantics =
+                    String::from_utf8(self.run_command(["info", "starlark-semantics"])?)?;
+                if !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str("starlark-semantics: ");
+                combined.push_str(semantics.trim());
+                combined.push('\n');
+                combined
+            }
+            Err(err) => return Err(err),
+        };
         let mut output_base = None;
         let mut release = None;
         let mut starlark_semantics = None;
@@ -188,12 +202,16 @@ impl BazelClient for BazelCLI {
     }
 
     fn dump_repo_mapping(&self, repo: &str) -> anyhow::Result<HashMap<String, String>> {
-        let output = self.run_command(["mod", "--enable_bzlmod", "dump_repo_mapping", repo])?;
+        let output = self.run_command(["mod", "dump_repo_mapping", repo])?;
         let json = String::from_utf8(output)?;
         let mut mappings = Deserializer::from_str(&json).into_iter::<HashMap<String, String>>();
         Ok(mappings
             .next()
             .ok_or_else(|| anyhow!("missing repo mapping for repository: {:?}", repo))??)
+    }
+
+    fn mod_graph(&self) -> anyhow::Result<Vec<u8>> {
+        self.run_command(["mod", "graph", "--output=json"])
     }
 }
 

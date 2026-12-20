@@ -10,6 +10,7 @@ use starpls_syntax::TextSize;
 use crate::def::scope::module_scopes;
 use crate::def::scope::ExecutionScopeId;
 use crate::def::scope::FunctionDef;
+use crate::def::scope::LoadItemDef;
 use crate::def::scope::Scope;
 use crate::def::scope::ScopeDef;
 use crate::def::scope::ScopeHirId;
@@ -39,6 +40,7 @@ pub(crate) struct Resolver<'a> {
 pub(crate) enum Export {
     Variable(VariableDef),
     Function(FunctionDef),
+    LoadItem(LoadItemDef),
 }
 
 impl From<Export> for ScopeDef {
@@ -46,6 +48,7 @@ impl From<Export> for ScopeDef {
         match value {
             Export::Variable(def) => ScopeDef::Variable(def),
             Export::Function(func) => ScopeDef::Function(func),
+            Export::LoadItem(def) => ScopeDef::LoadItem(def),
         }
     }
 }
@@ -73,6 +76,7 @@ impl<'a> Resolver<'a> {
                     Some(match def {
                         ScopeDef::Variable(def) => Export::Variable(def.clone()),
                         ScopeDef::Function(def) => Export::Function(def.clone()),
+                        ScopeDef::LoadItem(def) => Export::LoadItem(def.clone()),
                         _ => return None,
                     })
                 })
@@ -97,7 +101,7 @@ impl<'a> Resolver<'a> {
     pub(crate) fn resolve_name(
         &'a self,
         name: &'a Name,
-    ) -> Option<(ExecutionScopeId, impl Iterator<Item = SymbolDef<'a>> + '_)> {
+    ) -> Option<(ExecutionScopeId, impl Iterator<Item = SymbolDef<'a>> + 'a)> {
         let mut defs = self
             .scopes_with_id()
             .filter_map(move |(scope_id, scope)| {
@@ -169,6 +173,12 @@ impl<'a> Resolver<'a> {
         if api_context == APIContext::Cquery {
             return resolve_in_api_globals(globals.cquery_globals(self.db));
         }
+        if api_context == APIContext::Vendor {
+            return resolve_in_api_globals(globals.vendor_globals(self.db));
+        }
+        if api_context == APIContext::Scl {
+            return None;
+        }
         resolve_in_api_globals(globals.bzl_globals(self.db)).or_else(|| match api_context {
             APIContext::Module => resolve_in_api_globals(globals.bzlmod_globals(self.db)),
             APIContext::Workspace => resolve_in_api_globals(globals.workspace_globals(self.db)),
@@ -235,6 +245,8 @@ impl<'a> Resolver<'a> {
             add_builtins(builtin_globals.cquery_globals(self.db));
         } else if api_context == APIContext::Vendor {
             add_builtins(builtin_globals.vendor_globals(self.db));
+        } else if api_context == APIContext::Scl {
+            // `.scl` files only expose core Starlark intrinsics and loaded symbols.
         } else {
             add_builtins(builtin_globals.bzl_globals(self.db));
             match api_context {

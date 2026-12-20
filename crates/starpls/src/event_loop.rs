@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use crossbeam_channel::select;
 use log::debug;
 use lsp_server::Connection;
@@ -63,6 +65,12 @@ pub(crate) enum Task {
     FetchExternalRepoRequest(FetchExternalRepoRequest),
     /// Events from refreshing targets for the current workspace.
     RefreshAllWorkspaceTargets(RefreshAllWorkspaceTargetsProgress),
+    /// Background-indexed Starlark files from the workspace.
+    WorkspaceFilesIndexed(Vec<(PathBuf, String)>),
+    /// BCR metadata / lockfile / mod-graph refresh completed.
+    BcrMetadataLoaded(Vec<FileId>),
+    /// Background retry of `BazelContext::new` completed.
+    BazelReinitialized(Box<Result<crate::bazel::BazelContext, String>>),
 }
 
 #[derive(Debug)]
@@ -86,7 +94,7 @@ pub fn process_connection(
 }
 
 impl Server {
-    fn run(mut self) -> anyhow::Result<()> {
+    pub(crate) fn run(mut self) -> anyhow::Result<()> {
         while let Some(event) = self.next_event() {
             if let Event::Message(lsp_server::Message::Request(ref req)) = event {
                 if self.connection.handle_shutdown(req)? {
@@ -168,7 +176,7 @@ impl Server {
                 .cloned()
                 .collect::<Vec<_>>();
             let path = document_manager.lookup_by_file_id(file_id);
-            let uri = lsp_types::Url::from_file_path(path).unwrap();
+            let uri = convert::url_from_path_buf(path).unwrap();
 
             drop(document_manager);
 
@@ -211,13 +219,33 @@ impl Server {
         RequestDispatcher::new(req, self)
             .on::<extensions::ShowSyntaxTree>(requests::show_syntax_tree)
             .on::<extensions::ShowHir>(requests::show_hir)
+            .on::<lsp_types::request::CallHierarchyIncomingCalls>(requests::incoming_calls)
+            .on::<lsp_types::request::CallHierarchyOutgoingCalls>(requests::outgoing_calls)
+            .on::<lsp_types::request::CallHierarchyPrepare>(requests::prepare_call_hierarchy)
+            .on::<lsp_types::request::CodeActionRequest>(requests::code_actions)
+            .on::<lsp_types::request::CodeLensRequest>(requests::code_lens)
             .on::<lsp_types::request::Completion>(requests::completion)
+            .on::<lsp_types::request::DocumentHighlightRequest>(requests::document_highlight)
+            .on::<lsp_types::request::DocumentLinkRequest>(requests::document_links)
             .on::<lsp_types::request::DocumentSymbolRequest>(requests::document_symbols)
+            .on::<lsp_types::request::ExecuteCommand>(requests::execute_command)
+            .on::<lsp_types::request::FoldingRangeRequest>(requests::folding_ranges)
+            .on::<lsp_types::request::Formatting>(requests::formatting)
             .on::<lsp_types::request::GotoDefinition>(requests::goto_definition)
             .on::<lsp_types::request::GotoDeclaration>(requests::goto_declaration)
+            .on::<lsp_types::request::GotoTypeDefinition>(requests::goto_type_definition)
             .on::<lsp_types::request::HoverRequest>(requests::hover)
+            .on::<lsp_types::request::InlayHintRequest>(requests::inlay_hints)
+            .on::<lsp_types::request::LinkedEditingRange>(requests::linked_editing_range)
+            .on::<lsp_types::request::PrepareRenameRequest>(requests::prepare_rename)
             .on::<lsp_types::request::References>(requests::find_references)
+            .on::<lsp_types::request::Rename>(requests::rename)
+            .on::<lsp_types::request::SelectionRangeRequest>(requests::selection_ranges)
+            .on::<lsp_types::request::SemanticTokensFullRequest>(requests::semantic_tokens_full)
+            .on::<lsp_types::request::SemanticTokensRangeRequest>(requests::semantic_tokens_range)
             .on::<lsp_types::request::SignatureHelpRequest>(requests::signature_help)
+            .on::<lsp_types::request::WillRenameFiles>(requests::will_rename_files)
+            .on::<lsp_types::request::WorkspaceSymbolRequest>(requests::workspace_symbols)
             .finish();
     }
 
@@ -228,6 +256,7 @@ impl Server {
                 if lsp_types::notification::DidCloseTextDocument as params => notifications::did_close_text_document(self, params),
                 if lsp_types::notification::DidChangeTextDocument as params => notifications::did_change_text_document(self, params),
                 if lsp_types::notification::DidSaveTextDocument as params => notifications::did_save_text_document(self, params),
+                if lsp_types::notification::DidChangeWatchedFiles as params => notifications::did_change_watched_files(self, params),
                 _ => Ok(())
             }
         }
@@ -248,13 +277,16 @@ impl Server {
             Task::Retry(req) => self.handle_request(req),
             Task::FetchExternalRepos(progress) => {
                 let token = "FetchExternalRepos".to_string();
+                let send_progress = self.config.has_work_done_progress_support();
                 let work_done = match progress {
                     FetchExternalReposProgress::Begin(repos) => {
-                        self.send_request::<lsp_types::request::WorkDoneProgressCreate>(
-                            WorkDoneProgressCreateParams {
-                                token: lsp_types::NumberOrString::String(token.clone()),
-                            },
-                        );
+                        if send_progress {
+                            self.send_request::<lsp_types::request::WorkDoneProgressCreate>(
+                                WorkDoneProgressCreateParams {
+                                    token: lsp_types::NumberOrString::String(token.clone()),
+                                },
+                            );
+                        }
 
                         let mut repos = repos.into_iter().collect::<Vec<_>>();
                         repos.sort();
@@ -295,12 +327,14 @@ impl Server {
                     }
                 };
 
-                self.send_notification::<lsp_types::notification::Progress>(
-                    lsp_types::ProgressParams {
-                        token: lsp_types::NumberOrString::String(token),
-                        value: lsp_types::ProgressParamsValue::WorkDone(work_done),
-                    },
-                );
+                if send_progress {
+                    self.send_notification::<lsp_types::notification::Progress>(
+                        lsp_types::ProgressParams {
+                            token: lsp_types::NumberOrString::String(token),
+                            value: lsp_types::ProgressParamsValue::WorkDone(work_done),
+                        },
+                    );
+                }
             }
             Task::FetchExternalRepoRequest(FetchExternalRepoRequest { file_id, repo }) => {
                 if !self.fetched_repos.contains(&repo) {
@@ -310,13 +344,17 @@ impl Server {
             }
             Task::RefreshAllWorkspaceTargets(progress) => {
                 let token = "RefreshAllWorkspaceTargets";
+                let send_progress = self.config.has_work_done_progress_support();
+                let mut should_rerun = false;
                 let work_done = match progress {
                     RefreshAllWorkspaceTargetsProgress::Begin => {
-                        self.send_request::<lsp_types::request::WorkDoneProgressCreate>(
-                            WorkDoneProgressCreateParams {
-                                token: lsp_types::NumberOrString::String(token.to_string()),
-                            },
-                        );
+                        if send_progress {
+                            self.send_request::<lsp_types::request::WorkDoneProgressCreate>(
+                                WorkDoneProgressCreateParams {
+                                    token: lsp_types::NumberOrString::String(token.to_string()),
+                                },
+                            );
+                        }
 
                         lsp_types::WorkDoneProgress::Begin(lsp_types::WorkDoneProgressBegin {
                             title: "Refreshing all workspace targets".to_string(),
@@ -325,8 +363,13 @@ impl Server {
                     }
                     RefreshAllWorkspaceTargetsProgress::End(targets) => {
                         self.is_refreshing_all_workspace_targets = false;
+                        self.last_targets_refresh = Some(std::time::Instant::now());
                         if let Some(targets) = targets {
                             self.analysis.set_all_workspace_targets(targets);
+                        }
+                        if self.targets_refresh_pending {
+                            self.targets_refresh_pending = false;
+                            should_rerun = true;
                         }
 
                         lsp_types::WorkDoneProgress::End(lsp_types::WorkDoneProgressEnd {
@@ -335,18 +378,86 @@ impl Server {
                     }
                 };
 
-                self.send_notification::<lsp_types::notification::Progress>(
-                    lsp_types::ProgressParams {
-                        token: lsp_types::NumberOrString::String(token.to_string()),
-                        value: lsp_types::ProgressParamsValue::WorkDone(work_done),
-                    },
-                );
+                if send_progress {
+                    self.send_notification::<lsp_types::notification::Progress>(
+                        lsp_types::ProgressParams {
+                            token: lsp_types::NumberOrString::String(token.to_string()),
+                            value: lsp_types::ProgressParamsValue::WorkDone(work_done),
+                        },
+                    );
+                }
+
+                if should_rerun {
+                    self.last_targets_refresh = None;
+                    self.refresh_all_workspace_targets();
+                }
+            }
+            Task::WorkspaceFilesIndexed(files) => {
+                let mut document_manager = self.document_manager.write();
+                for (path, contents) in files {
+                    document_manager.load_disk_file(path, contents);
+                }
+            }
+            Task::BcrMetadataLoaded(file_ids) => {
+                self.force_analysis_for_files.extend(file_ids);
+                if self.config.has_inlay_hint_refresh_support() {
+                    self.send_request::<lsp_types::request::InlayHintRefreshRequest>(());
+                }
+            }
+            Task::BazelReinitialized(res) => {
+                self.is_reinitializing_bazel = false;
+                let end_msg = match *res {
+                    Ok(bazel_cx) => {
+                        self.has_bazel_init_err = false;
+                        self.bzlmod_enabled = bazel_cx.bzlmod_enabled;
+                        let workspace = bazel_cx.info.workspace.clone();
+                        let external_output_base = bazel_cx.info.output_base.join("external");
+                        self.loader.update_workspace_info(
+                            workspace.clone(),
+                            bazel_cx.info.workspace_name,
+                            external_output_base.clone(),
+                            bazel_cx.bzlmod_enabled,
+                        );
+                        self.document_manager
+                            .write()
+                            .update_workspace(workspace.clone());
+                        let mut builtins = crate::server::load_bazel_builtins();
+                        if !self.config.args.stub_paths.is_empty() {
+                            let extra =
+                                crate::stubs::load_stub_builtins(&self.config.args.stub_paths);
+                            crate::stubs::merge_builtins(&mut builtins, extra);
+                        }
+                        self.analysis.set_builtin_defs(builtins, bazel_cx.rules);
+                        self.last_targets_refresh = None;
+                        self.refresh_all_workspace_targets();
+                        if !self.config.args.disable_workspace_indexing && workspace.is_dir() {
+                            self.spawn_workspace_indexing(workspace, external_output_base);
+                        }
+                        "Bazel configuration recovered".to_string()
+                    }
+                    Err(err) => {
+                        log::error!("failed to re-initialize Bazel context: {}", err);
+                        "Bazel re-initialization failed".to_string()
+                    }
+                };
+                if self.config.has_work_done_progress_support() {
+                    self.send_notification::<lsp_types::notification::Progress>(
+                        lsp_types::ProgressParams {
+                            token: lsp_types::NumberOrString::String("starpls/reinit".to_string()),
+                            value: lsp_types::ProgressParamsValue::WorkDone(
+                                lsp_types::WorkDoneProgress::End(lsp_types::WorkDoneProgressEnd {
+                                    message: Some(end_msg),
+                                }),
+                            ),
+                        },
+                    );
+                }
             }
         }
     }
 
     fn respond(&mut self, resp: lsp_server::Response) {
-        if self.req_queue.incoming.complete(resp.id.clone()).is_some() {
+        if self.req_queue.incoming.complete(&resp.id).is_some() {
             self.connection.sender.send(resp.into()).unwrap();
         }
     }
@@ -375,10 +486,184 @@ fn collect_diagnostics(
     let diagnostics = snapshot.analysis_snapshot.diagnostics(file_id).ok()?;
 
     // Convert the diagnostics. This includes translating text offsets into `(line, column)` format.
-    Some(
-        diagnostics
-            .into_iter()
-            .flat_map(|diagnostic| convert::lsp_diagnostic_from_native(diagnostic, line_index))
-            .collect::<Vec<_>>(),
-    )
+    let mut out = diagnostics
+        .into_iter()
+        .flat_map(|diagnostic| convert::lsp_diagnostic_from_native(diagnostic, line_index))
+        .collect::<Vec<_>>();
+    out.extend(collect_buildifier_diagnostics(snapshot, file_id));
+    Some(out)
+}
+
+fn collect_buildifier_diagnostics(
+    snapshot: &ServerSnapshot,
+    file_id: FileId,
+) -> Vec<lsp_types::Diagnostic> {
+    use std::io::Write;
+    use std::process::Command;
+    use std::process::Stdio;
+
+    if !snapshot.config.args.enable_buildifier_lint {
+        return Vec::new();
+    }
+    let (path, contents, api_context) = {
+        let dm = snapshot.document_manager.read();
+        let Some(doc) = dm.get(file_id) else {
+            return Vec::new();
+        };
+        let path = dm.lookup_by_file_id(file_id);
+        let api_context = doc.info.as_ref().map(|info| match info {
+            starpls_common::FileInfo::Bazel { api_context, .. } => api_context.clone(),
+        });
+        (path, doc.contents.clone(), api_context)
+    };
+    let file_type = match api_context {
+        Some(starpls_bazel::APIContext::Build) => "build",
+        Some(
+            starpls_bazel::APIContext::Bzl
+            | starpls_bazel::APIContext::Scl
+            | starpls_bazel::APIContext::Prelude,
+        ) => "bzl",
+        Some(starpls_bazel::APIContext::Module) => "module",
+        Some(starpls_bazel::APIContext::Workspace) => "workspace",
+        _ => "default",
+    };
+    let buildifier_bin = snapshot
+        .config
+        .args
+        .buildifier_path
+        .as_deref()
+        .unwrap_or("buildifier");
+    let Ok(mut child) = Command::new(buildifier_bin)
+        .args([
+            "-mode=check",
+            "-lint=warn",
+            "-format=json",
+            "-type",
+            file_type,
+            "-path",
+            &path.to_string_lossy(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(contents.as_bytes());
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return Vec::new();
+    };
+    let Ok(stdout) = String::from_utf8(output.stdout) else {
+        return Vec::new();
+    };
+    parse_buildifier_warnings(&stdout)
+}
+
+fn parse_buildifier_warnings(json: &str) -> Vec<lsp_types::Diagnostic> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let mut diags = Vec::new();
+    let Some(files) = val.get("files").and_then(|v| v.as_array()) else {
+        return diags;
+    };
+    for file in files {
+        let Some(warnings) = file.get("warnings").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for w in warnings {
+            let Some(message) = w.get("message").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let start_line = w
+                .get("start")
+                .and_then(|s| s.get("line"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .saturating_sub(1) as u32;
+            let start_col = w
+                .get("start")
+                .and_then(|s| s.get("column"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .saturating_sub(1) as u32;
+            let end_line = w
+                .get("end")
+                .and_then(|s| s.get("line"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or((start_line + 1) as u64)
+                .saturating_sub(1) as u32;
+            let end_col = w
+                .get("end")
+                .and_then(|s| s.get("column"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or((start_col + 1) as u64)
+                .saturating_sub(1) as u32;
+            let code = w
+                .get("category")
+                .and_then(|v| v.as_str())
+                .map(|s| lsp_types::NumberOrString::String(s.to_string()));
+            diags.push(lsp_types::Diagnostic {
+                range: lsp_types::Range {
+                    start: lsp_types::Position {
+                        line: start_line,
+                        character: start_col,
+                    },
+                    end: lsp_types::Position {
+                        line: end_line,
+                        character: end_col,
+                    },
+                },
+                severity: Some(lsp_types::DiagnosticSeverity::WARNING),
+                code,
+                source: Some("buildifier".to_string()),
+                message: message.to_string(),
+                ..Default::default()
+            });
+        }
+    }
+    diags
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_buildifier_warnings;
+
+    #[test]
+    fn test_parse_buildifier_warnings() {
+        let sample = r#"{
+            "success": false,
+            "files": [
+                {
+                    "filename": "BUILD.bazel",
+                    "formatted": false,
+                    "valid": true,
+                    "warnings": [
+                        {
+                            "start": {"line": 2, "column": 5, "offset": 10},
+                            "end": {"line": 2, "column": 12, "offset": 17},
+                            "category": "unsorted-dict-items",
+                            "message": "Dictionary items are out of their lexicographical order."
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let diags = parse_buildifier_warnings(sample);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].source.as_deref(), Some("buildifier"));
+        assert_eq!(diags[0].range.start.line, 1);
+        assert_eq!(diags[0].range.start.character, 4);
+        assert_eq!(diags[0].range.end.line, 1);
+        assert_eq!(diags[0].range.end.character, 11);
+        assert_eq!(
+            diags[0].code,
+            Some(lsp_types::NumberOrString::String(
+                "unsorted-dict-items".to_string()
+            ))
+        );
+    }
 }

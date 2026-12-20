@@ -1,6 +1,6 @@
-load("@rules_proto//proto:defs.bzl", "proto_library")
-load("@rules_rust//proto/prost:defs.bzl", "rust_prost_library")
+load("@protobuf//bazel:proto_library.bzl", "proto_library")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust_prost//:defs.bzl", "rust_prost_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -26,6 +26,17 @@ rust_prost_library(
     visibility = ["//visibility:public"],
 )
 
+proto_library(
+    name = "starlark_debugging_proto",
+    srcs = ["data/starlark_debugging.proto"],
+)
+
+rust_prost_library(
+    name = "starlark_debugging_proto_rust",
+    proto = ":starlark_debugging_proto",
+    visibility = ["//visibility:public"],
+)
+
 rust_library(
     name = "starpls_bazel",
     srcs = glob(["src/**/*.rs"]),
@@ -40,10 +51,15 @@ rust_library(
         "data/vendor.builtins.json",
         "data/workspace.builtins.json",
     ],
-    rustc_flags = ["--cfg=bazel"],
+    rustc_flags = [
+        "--cfg=bazel",
+        "--check-cfg=cfg(bazel)",
+        "--check-cfg=cfg(test)",
+    ],
     deps = [
         ":build_proto_rust",
         ":builtin_proto_rust",
+        ":starlark_debugging_proto_rust",
         "@crates//:anyhow",
         "@crates//:bytes",
         "@crates//:parking_lot",
@@ -56,5 +72,9 @@ rust_library(
 rust_test(
     name = "starpls_bazel_test",
     crate = ":starpls_bazel",
-    rustc_flags = ["--cfg=bazel"],
+    rustc_flags = [
+        "--cfg=bazel",
+        "--check-cfg=cfg(bazel)",
+        "--check-cfg=cfg(test)",
+    ],
 )

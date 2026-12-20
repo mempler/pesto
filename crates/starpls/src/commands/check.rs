@@ -5,8 +5,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use annotate_snippets::AnnotationKind;
+use annotate_snippets::Group;
 use annotate_snippets::Level;
-use annotate_snippets::Message;
 use annotate_snippets::Renderer;
 use annotate_snippets::Snippet;
 use anyhow::anyhow;
@@ -31,6 +32,7 @@ use crate::document::DefaultFileLoader;
 use crate::document::PathInterner;
 use crate::document::{self};
 use crate::server::load_bazel_builtins;
+use crate::server::BcrModuleRegistry;
 
 #[derive(Args, Default)]
 pub(crate) struct CheckCommand {
@@ -48,6 +50,10 @@ pub(crate) struct CheckCommand {
     #[clap(long = "ext")]
     pub(crate) extensions: Vec<String>,
 
+    /// Additional Starlark/Python stub files or directories providing builtin definitions.
+    #[clap(long = "stub_paths", value_delimiter = ',')]
+    pub(crate) stub_paths: Vec<PathBuf>,
+
     #[command(flatten)]
     pub(crate) inference_options: InferenceOptions,
 }
@@ -57,7 +63,11 @@ impl CheckCommand {
         let bazel_client = Arc::new(BazelCLI::default());
         let bazel_cx = BazelContext::new(&*bazel_client)
             .map_err(|err| anyhow!("failed to initialize Bazel context: {}", err))?;
-        let builtins = load_bazel_builtins();
+        let mut builtins = load_bazel_builtins();
+        if !self.stub_paths.is_empty() {
+            let extra = crate::stubs::load_stub_builtins(&self.stub_paths);
+            crate::stubs::merge_builtins(&mut builtins, extra);
+        }
         let (fetch_repo_sender, _) = crossbeam_channel::unbounded();
         let interner = Arc::new(PathInterner::default());
         let loader = DefaultFileLoader::new(
@@ -73,13 +83,18 @@ impl CheckCommand {
         let mut analysis = Analysis::new(
             Arc::new(loader),
             starpls_ide::InferenceOptions {
-                infer_ctx_attributes: self.inference_options.infer_ctx_attributes,
+                infer_ctx_attributes: !self.inference_options.disable_infer_ctx_attributes,
                 use_code_flow_analysis: self.inference_options.use_code_flow_analysis,
                 ..Default::default()
             },
         );
 
         analysis.set_builtin_defs(builtins, bazel_cx.rules);
+        let bcr_client = Arc::new(starpls_bazel::bzlmod::BcrClient::new(
+            bazel_cx.info.workspace.clone(),
+            false,
+        ));
+        analysis.set_module_registry(Arc::new(BcrModuleRegistry(bcr_client)));
 
         // Strip off the leading "." from each of the specified extensions.
         // This works better when filtering against files with .extension().
@@ -118,23 +133,20 @@ struct Checker {
     ignored_files: HashSet<PathBuf>,
 }
 
-fn diagnostic_to_message<'a>(
-    diagnostic: &'a Diagnostic,
-    metadata: &'a FileMetadata,
-) -> Message<'a> {
+fn diagnostic_to_message<'a>(diagnostic: &'a Diagnostic, metadata: &'a FileMetadata) -> Group<'a> {
     let start: usize = diagnostic.range.range.start().into();
     let end: usize = diagnostic.range.range.end().into();
     let level = match diagnostic.severity {
-        Severity::Info => Level::Info,
-        Severity::Warning => Level::Warning,
-        Severity::Error => Level::Error,
+        Severity::Info => Level::INFO,
+        Severity::Warning => Level::WARNING,
+        Severity::Error => Level::ERROR,
     };
-    level.title(&diagnostic.message).snippet(
+    level.primary_title(&diagnostic.message).element(
         Snippet::source(&metadata.contents)
-            .origin(metadata.path.as_os_str().to_str().unwrap_or(""))
+            .path(metadata.path.as_os_str().to_str().unwrap_or(""))
             .fold(true)
             .line_start(1)
-            .annotation(level.span(start..end)),
+            .annotation(AnnotationKind::Primary.span(start..end)),
     )
 }
 
@@ -259,7 +271,7 @@ impl Checker {
             }
             anstream::print!(
                 "{}\n\n",
-                renderer.render(diagnostic_to_message(&diagnostic, metadata))
+                renderer.render(&[diagnostic_to_message(&diagnostic, metadata)])
             );
         }
         Ok(())
@@ -277,9 +289,10 @@ impl Checker {
         for path in ignored_files {
             anstream::print!(
                 "{}\n\n",
-                Renderer::styled().render(
-                    Level::Warning.title(&format!("non-Starlark file {:?} was ignored", path))
-                )
+                Renderer::styled().render(&[Group::with_title(
+                    Level::WARNING
+                        .primary_title(format!("non-Starlark file {:?} was ignored", path))
+                )])
             );
             num_warnings += 1;
         }
@@ -302,16 +315,19 @@ impl Checker {
             if num_warnings > 0 {
                 anstream::println!(
                     "{}",
-                    Renderer::styled().render(Level::Error.title(&format!(
-                        "failed with {} errors and {} warnings",
-                        num_errors, num_warnings
-                    )))
+                    Renderer::styled().render(&[Group::with_title(Level::ERROR.primary_title(
+                        format!(
+                            "failed with {} errors and {} warnings",
+                            num_errors, num_warnings
+                        )
+                    ))])
                 );
             } else {
                 anstream::println!(
                     "{}",
-                    Renderer::styled()
-                        .render(Level::Error.title(&format!("failed with {} errors", num_errors)))
+                    Renderer::styled().render(&[Group::with_title(
+                        Level::ERROR.primary_title(format!("failed with {} errors", num_errors))
+                    )])
                 );
             }
             std::process::exit(1);
@@ -319,9 +335,9 @@ impl Checker {
         if num_warnings > 0 {
             anstream::println!(
                 "{}",
-                Renderer::styled().render(
-                    Level::Warning.title(&format!("passed with {} warnings", num_warnings))
-                )
+                Renderer::styled().render(&[Group::with_title(
+                    Level::WARNING.primary_title(format!("passed with {} warnings", num_warnings))
+                )])
             );
         }
 

@@ -5,14 +5,14 @@ use std::fmt::{self};
 use crate::def::Param as HirDefParam;
 use crate::module;
 use crate::typeck::builtins::BuiltinFunctionParam;
+use crate::typeck::format_param_default;
 use crate::typeck::intrinsics::IntrinsicFunctionParam;
-use crate::typeck::resolve_type_ref;
-use crate::typeck::with_tcx;
+use crate::typeck::resolve_builtin_type_ref_opt;
+use crate::typeck::try_with_tcx;
 use crate::typeck::Protocol;
 use crate::typeck::RuleKind;
 use crate::typeck::Tuple;
 use crate::typeck::TyKind;
-use crate::typeck::TypeRef;
 use crate::Db;
 use crate::Name;
 use crate::Ty;
@@ -121,6 +121,11 @@ impl DisplayWithDb for TyKind {
                 ty.fmt(db, f)?;
                 return f.write_char(']');
             }
+            TyKind::Depset(ty) => {
+                f.write_str("depset[")?;
+                ty.fmt(db, f)?;
+                return f.write_char(']');
+            }
             TyKind::Tuple(tuple) => {
                 f.write_str("tuple[")?;
                 match tuple {
@@ -143,60 +148,86 @@ impl DisplayWithDb for TyKind {
             }
             TyKind::Range => "range",
             TyKind::Function(def) => {
-                let module = module(db, def.func().file(db));
+                let file = def.func().file(db);
+                let module = module(db, file);
+                let param_ids = def.func().params(db);
+                let (param_tys, ret_ty) = try_with_tcx(db, |tcx| {
+                    let param_tys: Vec<Ty> = param_ids
+                        .iter()
+                        .map(|param| tcx.infer_param(file, *param))
+                        .collect();
+                    let ret_ty = tcx.infer_func_ret_ty(def);
+                    (param_tys, ret_ty)
+                })
+                .unwrap_or_else(|| {
+                    let param_tys = param_ids
+                        .iter()
+                        .map(|param| resolve_builtin_type_ref_opt(db, module[*param].type_ref()))
+                        .collect();
+                    let ret_ty = resolve_builtin_type_ref_opt(db, def.func().ret_type_ref(db));
+                    (param_tys, ret_ty)
+                });
+
                 write!(f, "def {}(", def.func().name(db).as_str())?;
-                for (i, param) in def
-                    .func()
-                    .params(db)
-                    .iter()
-                    .map(|param| &module[*param])
-                    .enumerate()
+                for (i, (param_id, param_ty)) in param_ids.iter().zip(param_tys.iter()).enumerate()
                 {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
 
-                    let format_type_ref = |f, type_ref| {
-                        with_tcx(db, |tcx| resolve_type_ref(tcx, type_ref, def.stmt()).0).fmt(db, f)
-                    };
-
-                    match param {
-                        HirDefParam::Simple { name, type_ref, .. } => {
+                    match &module[*param_id] {
+                        HirDefParam::Simple {
+                            name,
+                            default,
+                            type_ref,
+                            ..
+                        } => {
                             f.write_str(name.as_str())?;
-                            if let Some(type_ref) = type_ref.as_ref() {
+                            if type_ref.is_some() || !param_ty.is_unknown() {
                                 f.write_str(": ")?;
-                                format_type_ref(f, type_ref)?;
+                                param_ty.fmt(db, f)?;
+                            }
+                            if let Some(default_expr) = default {
+                                if let Some(default_str) =
+                                    format_param_default(db, file, *default_expr)
+                                {
+                                    f.write_str(" = ")?;
+                                    f.write_str(&default_str)?;
+                                }
                             }
                         }
                         HirDefParam::ArgsList { name, type_ref, .. } => {
                             f.write_char('*')?;
                             if !name.is_missing() {
                                 f.write_str(name.as_str())?;
-                                f.write_str(": ")?;
-                                match type_ref.as_ref() {
-                                    Some(type_ref) => format_type_ref(f, type_ref),
-                                    None => f.write_str("Unknown"),
-                                }?;
+                                let elem_ty = match param_ty.kind() {
+                                    TyKind::Tuple(Tuple::Variable(ty)) => ty,
+                                    _ => param_ty,
+                                };
+                                if type_ref.is_some() || !elem_ty.is_unknown() {
+                                    f.write_str(": ")?;
+                                    elem_ty.fmt(db, f)?;
+                                }
                             }
                         }
                         HirDefParam::KwargsDict { name, type_ref, .. } => {
                             f.write_str("**")?;
                             if !name.is_missing() {
                                 f.write_str(name.as_str())?;
-                                f.write_str(": ")?;
-                                match type_ref.as_ref() {
-                                    Some(type_ref) => format_type_ref(f, type_ref),
-                                    None => f.write_str("Unknown"),
-                                }?;
+                                let val_ty = match param_ty.kind() {
+                                    TyKind::Dict(_, ty, _) => ty,
+                                    _ => param_ty,
+                                };
+                                if type_ref.is_some() || !val_ty.is_unknown() {
+                                    f.write_str(": ")?;
+                                    val_ty.fmt(db, f)?;
+                                }
                             }
                         }
                     }
                 }
-                return write!(
-                    f,
-                    ") -> {}",
-                    def.func().ret_type_ref(db).unwrap_or(TypeRef::Unknown)
-                );
+                f.write_str(") -> ")?;
+                return ret_ty.fmt(db, f);
             }
             TyKind::IntrinsicFunction(func, subst) => {
                 write!(f, "def {}(", func.name(db).as_str())?;
@@ -280,6 +311,7 @@ impl DisplayWithDb for TyKind {
                 let (name, ty) = match proto {
                     Protocol::Iterable(ty) => ("Iterable", ty),
                     Protocol::Sequence(ty) => ("Sequence", ty),
+                    Protocol::Callable => return f.write_str("callable"),
                 };
                 return write!(f, "{}[{}]", name, ty.display(db).alt());
             }
@@ -307,6 +339,8 @@ impl DisplayWithDb for TyKind {
             TyKind::Tag(_) => "tag",
             TyKind::Target => "Target",
             TyKind::Macro(_) => "macro",
+            TyKind::Aspect(_) => "Aspect",
+            TyKind::Subrule(_) => "Subrule",
         };
 
         f.write_str(text)

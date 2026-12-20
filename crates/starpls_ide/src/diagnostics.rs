@@ -3,6 +3,8 @@ use starpls_common::Diagnostic;
 use starpls_common::FileId;
 use starpls_hir::diagnostics_for_file;
 
+use crate::build_diagnostics::build_diagnostics;
+use crate::module_diagnostics::module_diagnostics;
 use crate::Database;
 
 pub(crate) fn diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnostic> {
@@ -18,5 +20,7 @@ pub(crate) fn diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnostic> {
     diagnostics_for_file(db, file)
         .take(128)
         .chain(diagnostics)
+        .chain(build_diagnostics(db, file_id))
+        .chain(module_diagnostics(db, file_id))
         .collect()
 }

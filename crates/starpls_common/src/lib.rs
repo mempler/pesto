@@ -99,6 +99,13 @@ pub trait Db: salsa::DbWithJar<Jar> {
     ) -> anyhow::Result<Option<ResolvedPath>>;
 
     fn resolve_build_file(&self, file_id: FileId) -> Option<String>;
+
+    /// Returns the workspace-relative Bazel label (e.g. `//pkg:file.bzl`) for the given file,
+    /// or `None` if it is external or outside the workspace.
+    fn resolve_file_label(&self, file_id: FileId) -> Option<String>;
+
+    /// Returns the filesystem directory containing the given file, if known.
+    fn resolve_package_dir(&self, file_id: FileId) -> Option<PathBuf>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -148,6 +155,7 @@ impl Parse {
     }
 }
 
+#[allow(clippy::clone_on_copy)]
 #[salsa::tracked]
 pub fn parse(db: &dyn Db, file: File) -> Parse {
     let parse = parse_module(file.contents(db), &mut |err| {
@@ -173,6 +181,7 @@ struct LineIndexResult {
     pub inner: LineIndex,
 }
 
+#[allow(clippy::clone_on_copy)]
 #[salsa::tracked]
 fn line_index_query(db: &dyn Db, file: File) -> LineIndexResult {
     let line_index = syntax_line_index(file.contents(db));

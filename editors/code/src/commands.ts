@@ -113,10 +113,49 @@ function showSyntaxTree(ctx: Context) {
   };
 }
 
+function runBazelCommand(subcommand: 'build' | 'test') {
+  return (label?: string) => {
+    if (!label) {
+      return;
+    }
+    const config = vscode.workspace.getConfiguration('starpls');
+    const bazelPath = config.get<string>('bazelPath') || 'bazel';
+    const terminal = vscode.window.terminals.find((t) => t.name === 'starpls Bazel')
+      ?? vscode.window.createTerminal('starpls Bazel');
+    terminal.show(true);
+    terminal.sendText(`${bazelPath} ${subcommand} ${label}`);
+  };
+}
+
+function debugBazelTarget() {
+  return async (label?: string) => {
+    const target = label ?? await vscode.window.showInputBox({
+      prompt: 'Enter the Bazel target to debug (e.g. //pkg:target)',
+      placeHolder: '//pkg:target',
+    });
+    if (!target) {
+      return;
+    }
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    await vscode.debug.startDebugging(folder, {
+      type: 'starlark',
+      name: `Debug Starlark: ${target}`,
+      request: 'launch',
+      targets: [target],
+      cwd: folder?.uri.fsPath,
+      nobuild: true,
+      resetAnalysis: true,
+    });
+  };
+}
+
 export default function createCommandFactories(): Record<string, CommandFactory> {
   return {
     'starpls.showHir': showHir,
     'starpls.showSyntaxTree': showSyntaxTree,
     'starpls.showVersion': showVersion,
+    'starpls.bazelBuild': () => runBazelCommand('build'),
+    'starpls.bazelTest': () => runBazelCommand('test'),
+    'starpls.bazelDebug': debugBazelTarget,
   };
 }
