@@ -1,8 +1,16 @@
+load("@crates//:crates.bzl", "all_crate_deps")
 load("@protobuf//bazel:proto_library.bzl", "proto_library")
+load("@rules_rust//cargo:defs.bzl", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 load("@rules_rust_prost//:defs.bzl", "rust_prost_library")
 
 package(default_visibility = ["//visibility:public"])
+
+extract_cargo_lints(
+    name = "lints",
+    manifest = "Cargo.toml",
+    workspace = "//:Cargo.toml",
+)
 
 proto_library(
     name = "builtin_proto",
@@ -42,7 +50,10 @@ rust_prost_library(
 
 rust_library(
     name = "pesto_bazel",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
     compile_data = [
         "data/build.builtins.json",
         "data/bzl.builtins.json",
@@ -54,27 +65,23 @@ rust_library(
         "data/vendor.builtins.json",
         "data/workspace.builtins.json",
     ],
+    lint_config = ":lints",
     rustc_flags = [
         "--cfg=bazel",
         "--check-cfg=cfg(bazel)",
         "--check-cfg=cfg(test)",
     ],
-    deps = [
+    deps = all_crate_deps() + [
         ":build_proto_rust",
         ":builtin_proto_rust",
         ":starlark_debugging_proto_rust",
-        "@crates//:anyhow",
-        "@crates//:bytes",
-        "@crates//:parking_lot",
-        "@crates//:prost",
-        "@crates//:serde",
-        "@crates//:serde_json",
     ],
 )
 
 rust_test(
     name = "pesto_bazel_test",
     crate = ":pesto_bazel",
+    lint_config = ":lints",
     rustc_flags = [
         "--cfg=bazel",
         "--check-cfg=cfg(bazel)",

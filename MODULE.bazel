@@ -7,7 +7,6 @@ bazel_dep(name = "bazel_lib", version = "3.9.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "hermetic_cc_toolchain", version = "4.3.0")
 bazel_dep(name = "protobuf", version = "37.1")
-bazel_dep(name = "rules_proto", version = "7.1.0")
 bazel_dep(name = "rules_rust", version = "0.76.0")
 bazel_dep(name = "rules_rust_prost", version = "0.76.0")
 
@@ -18,7 +17,7 @@ rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(
     edition = "2024",
     extra_target_triples = ["aarch64-unknown-linux-gnu"],
-    versions = ["nightly/2026-11-05"],
+    file = "//:rust-toolchain.toml",
 )
 use_repo(rust, "rust_toolchains")
 
@@ -30,32 +29,18 @@ crate = use_extension(
 )
 crate.from_cargo(
     name = "pesto_crates",
-    cargo_lockfile = "Cargo.lock",
-    manifests = [
-        "//:Cargo.toml",
-        "//crates/pesto:Cargo.toml",
-        "//crates/pesto_bazel:Cargo.toml",
-        "//crates/pesto_common:Cargo.toml",
-        "//crates/pesto_hir:Cargo.toml",
-        "//crates/pesto_ide:Cargo.toml",
-        "//crates/pesto_intern:Cargo.toml",
-        "//crates/pesto_lexer:Cargo.toml",
-        "//crates/pesto_parser:Cargo.toml",
-        "//crates/pesto_syntax:Cargo.toml",
-        "//crates/pesto_test_util:Cargo.toml",
-        "//vendor/runfiles:Cargo.toml",
-        "//xtask:Cargo.toml",
-    ],
+    cargo_lockfile = "//:Cargo.lock",
+    manifests = ["//:Cargo.toml"],
 )
 use_repo(crate, crates = "pesto_crates")
 
+crate.render_config(
+    incompatible_no_root_alias_targets = True,
+)
 crate.annotation(
     crate = "protoc-gen-prost",
     gen_binaries = ["protoc-gen-prost"],
-)
-crate.annotation(
-    crate = "protoc-gen-tonic",
-    gen_binaries = ["protoc-gen-tonic"],
+    repositories = ["pesto_crates"],
 )
 
 register_toolchains("//:prost_toolchain")

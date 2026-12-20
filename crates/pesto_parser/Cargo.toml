@@ -9,7 +9,6 @@ pesto_lexer.workspace = true
 
 [dev-dependencies]
 expect-test.workspace = true
-runfiles = { path = "../../vendor/runfiles" }
 
 [lints]
 workspace = true

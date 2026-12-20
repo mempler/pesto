@@ -11,7 +11,6 @@ members = [
     "crates/pesto_parser",
     "crates/pesto_syntax",
     "crates/pesto_test_util",
-    "vendor/runfiles",
     "xtask",
 ]
 
@@ -48,6 +47,7 @@ trivial_numeric_casts = "warn"
 unit_bindings = "warn"
 unreachable_pub = "warn"
 unsafe_op_in_unsafe_fn = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(bazel)'] }
 unused_lifetimes = "warn"
 unused_macro_rules = "warn"
 unused_qualifications = "warn"

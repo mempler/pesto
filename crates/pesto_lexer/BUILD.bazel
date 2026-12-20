@@ -1,15 +1,24 @@
-load("@crates//:defs.bzl", "all_crate_deps")
+load("@crates//:crates.bzl", "all_crate_deps")
+load("@rules_rust//cargo:defs.bzl", "extract_cargo_lints")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
+extract_cargo_lints(
+    name = "lints",
+    manifest = "Cargo.toml",
+    workspace = "//:Cargo.toml",
+)
+
 rust_library(
     name = "pesto_lexer",
     srcs = glob(["src/**/*.rs"]),
+    lint_config = ":lints",
 )
 
 rust_test(
     name = "pesto_lexer_test",
     crate = ":pesto_lexer",
+    lint_config = ":lints",
     deps = all_crate_deps(normal_dev = True),
 )

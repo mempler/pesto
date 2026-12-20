@@ -6,7 +6,6 @@ use std::path::PathBuf;
 
 use expect_test::ExpectFile;
 use expect_test::expect_file;
-use runfiles::find_runfiles_dir;
 
 use crate::StrStep;
 use crate::StrWithTokens;
@@ -69,15 +68,16 @@ fn collect_test_cases(dir: &'static str) -> Result<Vec<TestCase>, Box<dyn error:
     // Check for a test filter.
     let filter = env::var("TEST_FILTER").ok();
 
-    // let crate_root = find_runfiles_dir()?.join("pesto/crates/pesto_parser");
-    let root = find_runfiles_dir().map_or_else(
-        |_| {
-            PathBuf::from(
-                env::var("CARGO_MANIFEST_DIR")
-                    .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string()),
-            )
-        },
-        |dir| dir.join("_main/crates/pesto_parser"),
+    #[cfg(bazel)]
+    let root = {
+        let r = runfiles::Runfiles::current()?;
+        runfiles::rlocation!(r, "pesto/crates/pesto_parser")
+            .ok_or("failed to locate pesto_parser runfiles directory")?
+    };
+
+    #[cfg(not(bazel))]
+    let root = PathBuf::from(
+        env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string()),
     );
 
     // Determine the test data directory.
