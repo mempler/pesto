@@ -1,13 +1,147 @@
 import * as vscode from 'vscode';
+import { findNearestBazelRoot } from './bazel.js';
+import {
+  DEFAULT_ANALYSIS_DEBOUNCE_INTERVAL,
+  PestoConfig,
+  RestartOnConfigChange,
+  ServerTraceLevel,
+} from './config.js';
 
-export type StarlarkDocument = vscode.TextDocument & { languageId: 'starlark '};
-export type StarlarkTextEditor = vscode.TextEditor & { document: StarlarkDocument };
+export const STARLARK_LANGUAGE_ID = 'starlark';
+
+export const STARLARK_DOCUMENT_SELECTOR: vscode.DocumentFilter[] = [
+  { scheme: 'file', language: STARLARK_LANGUAGE_ID },
+];
+
+export type StarlarkDocument = vscode.TextDocument & {
+  languageId: typeof STARLARK_LANGUAGE_ID;
+};
+
+export type StarlarkTextEditor = vscode.TextEditor & {
+  document: StarlarkDocument;
+};
 
 export function isStarlarkDocument(document: vscode.TextDocument): document is StarlarkDocument {
-  return document.languageId === 'starlark' && document.uri.scheme === 'file';
+  return document.languageId === STARLARK_LANGUAGE_ID && document.uri.scheme === 'file';
 }
 
-export function isStarlarkTextEditor(textEditor: vscode.TextEditor): textEditor is StarlarkTextEditor {
+export function isStarlarkTextEditor(
+  textEditor: vscode.TextEditor,
+): textEditor is StarlarkTextEditor {
   return isStarlarkDocument(textEditor.document);
 }
 
+export function isAgentManaged(): boolean {
+  return Boolean(vscode.workspace.isAgentManaged);
+}
+
+export function readPestoConfig(scope?: vscode.ConfigurationScope): PestoConfig {
+  const cfg = vscode.workspace.getConfiguration('pesto', scope);
+  const restartRaw = cfg.get<string>('restartOnConfigChange', 'prompt');
+  const restartOnConfigChange: RestartOnConfigChange =
+    restartRaw === 'auto' || restartRaw === 'never' ? restartRaw : 'prompt';
+
+  const traceRaw = cfg.get<string>('trace.server', 'off');
+  const traceServer: ServerTraceLevel =
+    traceRaw === 'messages' || traceRaw === 'verbose' ? traceRaw : 'off';
+
+  return {
+    server: {
+      serverPath: cfg.get<string>('serverPath'),
+      bazelPath: cfg.get<string>('bazelPath'),
+      buildifierPath: cfg.get<string>('buildifierPath'),
+      buildifierLintEnable: cfg.get<boolean>('buildifierLint.enable', false),
+      inlayHintsEnable: cfg.get<boolean>('inlayHints.enable', true),
+      semanticTokensEnable: cfg.get<boolean>('semanticTokens.enable', true),
+      codeLensEnable: cfg.get<boolean>('codeLens.enable', true),
+      workspaceIndexingEnable: cfg.get<boolean>('workspaceIndexing.enable', true),
+      bcrNetworkEnable: cfg.get<boolean>('bcrNetwork.enable', true),
+      inferCtxAttributesEnable: cfg.get<boolean>('inferCtxAttributes.enable', true),
+      useCodeFlowAnalysisEnable: cfg.get<boolean>('useCodeFlowAnalysis.enable', false),
+      enableLabelCompletions: cfg.get<boolean>('enableLabelCompletions', false),
+      gotoDefinitionSkipReExports: cfg.get<boolean>('gotoDefinitionSkipReExports', false),
+      analysisDebounceInterval: cfg.get<number>(
+        'analysisDebounceInterval',
+        DEFAULT_ANALYSIS_DEBOUNCE_INTERVAL,
+      ),
+      stubPaths: cfg.get<string[]>('stubPaths', []),
+    },
+    bazel: {
+      startupArgs: cfg.get<string[]>('bazel.startupArgs', []),
+      buildArgs: cfg.get<string[]>('bazel.buildArgs', []),
+      testArgs: cfg.get<string[]>('bazel.testArgs', []),
+      runArgs: cfg.get<string[]>('bazel.runArgs', []),
+    },
+    restartOnConfigChange,
+    traceServer,
+  };
+}
+
+export function getWorkspaceFolderForUri(uri?: vscode.Uri): vscode.WorkspaceFolder | undefined {
+  if (uri) {
+    const folder = vscode.workspace.getWorkspaceFolder(uri);
+    if (folder) {
+      return folder;
+    }
+  }
+  const activeUri = vscode.window.activeTextEditor?.document.uri;
+  if (activeUri) {
+    const folder = vscode.workspace.getWorkspaceFolder(activeUri);
+    if (folder) {
+      return folder;
+    }
+  }
+  return vscode.workspace.workspaceFolders?.[0];
+}
+
+export async function findBazelWorkspaceFolders(): Promise<vscode.WorkspaceFolder[]> {
+  const folders = vscode.workspace.workspaceFolders;
+  if (!folders || folders.length === 0) {
+    return [];
+  }
+  const results: vscode.WorkspaceFolder[] = [];
+  for (const folder of folders) {
+    if (folder.uri.scheme !== 'file') {
+      continue;
+    }
+    const root = await findNearestBazelRoot(folder.uri.fsPath);
+    if (root) {
+      results.push(folder);
+    }
+  }
+  return results;
+}
+
+export async function showNotification(
+  level: 'info' | 'warn' | 'error',
+  message: string,
+  log: vscode.LogOutputChannel,
+  ...actions: string[]
+): Promise<string | undefined> {
+  if (level === 'error') {
+    log.error(message);
+  } else if (level === 'warn') {
+    log.warn(message);
+  } else {
+    log.info(message);
+  }
+
+  if (isAgentManaged()) {
+    return undefined;
+  }
+
+  if (level === 'error') {
+    return vscode.window.showErrorMessage(message, ...actions);
+  }
+  if (level === 'warn') {
+    return vscode.window.showWarningMessage(message, ...actions);
+  }
+  return vscode.window.showInformationMessage(message, ...actions);
+}
+
+export function errorMessage(err: unknown): string {
+  if (err instanceof Error) {
+    return err.message;
+  }
+  return String(err);
+}

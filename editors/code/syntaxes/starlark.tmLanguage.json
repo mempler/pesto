@@ -3,9 +3,13 @@
   "scopeName": "source.starlark",
   "fileTypes": [
       "BUILD",
+      "MODULE.bazel",
+      "REPO.bazel",
+      "VENDOR.bazel",
       "WORKSPACE",
       "bazel",
       "bzl",
+      "cquery",
       "scl"
   ],
   "patterns": [
@@ -799,6 +803,9 @@
                   "include": "#builtin-function"
               },
               {
+                  "include": "#bazel-builtin-function"
+              },
+              {
                   "name": "entity.name.function.starlark",
                   "match": "\\b([[:alpha:]_]\\w*)\\b"
               }
@@ -867,6 +874,14 @@
               {
                   "name": "support.function.starlark",
                   "match": "(?<!\\.)\\b(all|any|bool|dict|dir|enumerate|getattr|hasattr|hash|int|len|list|load|max|min|print|range|repr|reversed|sorted|str|tuple|type|zip)\\b"
+              }
+          ]
+      },
+      "bazel-builtin-function": {
+          "patterns": [
+              {
+                  "name": "support.function.bazel.starlark",
+                  "match": "(?<!\\.)\\b(module|bazel_dep|include|use_extension|use_repo|use_repo_rule|inject_repo|override_repo|register_toolchains|register_execution_platforms|single_version_override|multiple_version_override|archive_override|git_override|local_path_override|repo|ignore_directories|ignore|pin|rule|macro|subrule|aspect|provider|repository_rule|module_extension|tag_class|attr|struct|depset|select|glob|package|package_group|exports_files|visibility|fail|Label|transition|exec_group)\\b"
               }
           ]
       },

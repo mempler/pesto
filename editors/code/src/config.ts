@@ -1,0 +1,201 @@
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+export type RestartOnConfigChange = 'prompt' | 'auto' | 'never';
+export type ServerTraceLevel = 'off' | 'messages' | 'verbose';
+
+export interface PestoServerConfig {
+  serverPath?: string;
+  bazelPath?: string;
+  buildifierPath?: string;
+  buildifierLintEnable: boolean;
+  inlayHintsEnable: boolean;
+  semanticTokensEnable: boolean;
+  codeLensEnable: boolean;
+  workspaceIndexingEnable: boolean;
+  bcrNetworkEnable: boolean;
+  inferCtxAttributesEnable: boolean;
+  useCodeFlowAnalysisEnable: boolean;
+  enableLabelCompletions: boolean;
+  gotoDefinitionSkipReExports: boolean;
+  analysisDebounceInterval: number;
+  stubPaths: string[];
+}
+
+export interface BazelRunConfig {
+  startupArgs: string[];
+  buildArgs: string[];
+  testArgs: string[];
+  runArgs: string[];
+}
+
+export interface PestoConfig {
+  server: PestoServerConfig;
+  bazel: BazelRunConfig;
+  restartOnConfigChange: RestartOnConfigChange;
+  traceServer: ServerTraceLevel;
+}
+
+export const DEFAULT_ANALYSIS_DEBOUNCE_INTERVAL = 250;
+
+export const SERVER_RESTART_SETTINGS: readonly string[] = [
+  'pesto.serverPath',
+  'pesto.bazelPath',
+  'pesto.buildifierPath',
+  'pesto.buildifierLint.enable',
+  'pesto.inlayHints.enable',
+  'pesto.semanticTokens.enable',
+  'pesto.codeLens.enable',
+  'pesto.workspaceIndexing.enable',
+  'pesto.bcrNetwork.enable',
+  'pesto.inferCtxAttributes.enable',
+  'pesto.useCodeFlowAnalysis.enable',
+  'pesto.enableLabelCompletions',
+  'pesto.gotoDefinitionSkipReExports',
+  'pesto.analysisDebounceInterval',
+  'pesto.stubPaths',
+];
+
+export function expandPathVariables(
+  rawPath: string,
+  workspaceFolder?: string,
+  homeDir: string = os.homedir(),
+): string {
+  let result = rawPath.trim();
+  if (!result) {
+    return '';
+  }
+
+  if (result === '~') {
+    result = homeDir;
+  } else if (result.startsWith('~/') || result.startsWith('~\\')) {
+    result = path.join(homeDir, result.slice(2));
+  }
+
+  if (workspaceFolder) {
+    result = result.replaceAll('${workspaceFolder}', workspaceFolder);
+  }
+
+  return result;
+}
+
+export function normalizeDebounceInterval(value: number): number {
+  if (!Number.isFinite(value) || value < 0) {
+    return DEFAULT_ANALYSIS_DEBOUNCE_INTERVAL;
+  }
+  return Math.round(value);
+}
+
+export function buildServerArgs(
+  config: PestoServerConfig,
+  workspaceFolder?: string,
+  homeDir: string = os.homedir(),
+): string[] {
+  const args: string[] = ['server'];
+
+  const bazelPath = config.bazelPath
+    ? expandPathVariables(config.bazelPath, workspaceFolder, homeDir)
+    : '';
+  if (bazelPath) {
+    args.push('--bazel_path', bazelPath);
+  }
+
+  const buildifierPath = config.buildifierPath
+    ? expandPathVariables(config.buildifierPath, workspaceFolder, homeDir)
+    : '';
+  if (buildifierPath) {
+    args.push('--buildifier_path', buildifierPath);
+  }
+
+  if (config.buildifierLintEnable) {
+    args.push('--enable_buildifier_lint');
+  }
+  if (!config.inlayHintsEnable) {
+    args.push('--disable_inlay_hints');
+  }
+  if (!config.semanticTokensEnable) {
+    args.push('--disable_semantic_tokens');
+  }
+  if (!config.codeLensEnable) {
+    args.push('--disable_code_lens');
+  }
+  if (!config.workspaceIndexingEnable) {
+    args.push('--disable_workspace_indexing');
+  }
+  if (!config.bcrNetworkEnable) {
+    args.push('--disable_bcr_network');
+  }
+  if (!config.inferCtxAttributesEnable) {
+    args.push('--disable_infer_ctx_attributes');
+  }
+  if (config.useCodeFlowAnalysisEnable) {
+    args.push('--experimental_use_code_flow_analysis');
+  }
+  if (config.enableLabelCompletions) {
+    args.push('--experimental_enable_label_completions');
+  }
+  if (config.gotoDefinitionSkipReExports) {
+    args.push('--experimental_goto_definition_skip_re_exports');
+  }
+
+  const debounce = normalizeDebounceInterval(config.analysisDebounceInterval);
+  if (debounce !== DEFAULT_ANALYSIS_DEBOUNCE_INTERVAL) {
+    args.push('--analysis_debounce_interval', String(debounce));
+  }
+
+  const expandedStubs = config.stubPaths
+    .map((entry) => expandPathVariables(entry, workspaceFolder, homeDir))
+    .filter((entry) => entry.length > 0);
+  if (expandedStubs.length > 0) {
+    args.push('--stub_paths', expandedStubs.join(','));
+  }
+
+  return args;
+}
+
+export function buildDapArgs(
+  bazelPath?: string,
+  workspaceFolder?: string,
+  homeDir: string = os.homedir(),
+): string[] {
+  const args: string[] = ['dap'];
+  const expandedBazelPath = bazelPath
+    ? expandPathVariables(bazelPath, workspaceFolder, homeDir)
+    : '';
+  if (expandedBazelPath) {
+    args.push('--bazel_path', expandedBazelPath);
+  }
+  return args;
+}
+
+export function buildCheckArgs(
+  config: PestoServerConfig,
+  paths: string[],
+  workspaceFolder?: string,
+  homeDir: string = os.homedir(),
+): string[] {
+  const args: string[] = ['check'];
+
+  if (!config.inferCtxAttributesEnable) {
+    args.push('--disable_infer_ctx_attributes');
+  }
+  if (config.useCodeFlowAnalysisEnable) {
+    args.push('--experimental_use_code_flow_analysis');
+  }
+
+  const expandedStubs = config.stubPaths
+    .map((entry) => expandPathVariables(entry, workspaceFolder, homeDir))
+    .filter((entry) => entry.length > 0);
+  if (expandedStubs.length > 0) {
+    args.push('--stub_paths', expandedStubs.join(','));
+  }
+
+  for (const targetPath of paths) {
+    const expanded = expandPathVariables(targetPath, workspaceFolder, homeDir);
+    if (expanded) {
+      args.push(expanded);
+    }
+  }
+
+  return args;
+}

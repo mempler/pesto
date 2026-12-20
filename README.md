@@ -1,208 +1,192 @@
 # Pesto
-**Pesto** is a language server (LSP) for Bazel's [Starlark](https://github.com/bazelbuild/starlark) (`BUILD`, `MODULE.bazel`, and `.bzl` files), offering type inference, autocomplete, go-to-definition, and diagnostics for Bazel workspaces. Forked from [`starpls`](https://github.com/withered-magic/starpls), Pesto is dedicated exclusively to Bazel.
+
+Pesto is a Language Server (LSP), Debug Adapter (DAP), and CLI typechecker for Bazel Starlark. It is forked from [`starpls`](https://github.com/withered-magic/starpls) and scoped exclusively to Bazel.
+
+## Supported Files
+
+| Pattern | Bazel context |
+| --- | --- |
+| `BUILD`, `BUILD.bazel`, `BUILD.*`, `*.BUILD`, `*.BUILD.bazel` | `BUILD` |
+| `*.bzl` | `.bzl` extensions and rules |
+| `*.scl` | Starlark configuration files |
+| `MODULE.bazel`, `*.MODULE.bazel` | Bzlmod module definition |
+| `REPO.bazel` | Repository metadata |
+| `VENDOR.bazel` | Vendor configuration |
+| `*.cquery`, `*.query.bzl` | `cquery` Starlark output formatters |
+| `tools/build_rules/prelude_bazel` | Prelude file |
+| `WORKSPACE`, `WORKSPACE.bazel`, `WORKSPACE.bzlmod` | Legacy workspace files |
+
+## Capabilities
+
+- **Analysis & Diagnostics**: Error-resilient incremental parsing, type inference with rule `ctx` attribute inference (enabled by default), PEP 484 type comments, optional code-flow analysis, validation of `struct`s, providers, rules, and call arguments, plus optional `buildifier` lint diagnostics.
+- **Navigation & Refactoring**: Go to definition, declaration, and type definition; find references; rename with `prepareRename`; call hierarchy; document and workspace symbols; document links; linked editing ranges; `willRenameFiles` updates to `load()` labels; quick fixes and organize imports.
+- **Editor Assistance**: Completions (variables, builtins, attributes, provider/struct fields, optional workspace labels, snippets), hover documentation, signature help, semantic tokens, inlay hints, folding and selection ranges, document highlights, `BUILD` CodeLens (`Build`/`Test`/reference counts), and `buildifier` formatting.
+- **Bzlmod & Bazel 8/9**: Bazel Central Registry (BCR) metadata prefetching, module/version completions, hover docs, and diagnostics for `MODULE.bazel` / `*.MODULE.bazel`, `MODULE.bazel.lock` watching, automatic external repository fetching, and repo-mapping cache invalidation on save/change.
+- **Starlark Debugger (DAP)**: `pesto dap` adapts the Debug Adapter Protocol over stdio or TCP to Bazel's `--experimental_skylark_debug` server.
 
 ## Installation
 
-### VSCode
+### Prebuilt Binary
 
-Make sure you have at least the [0.10.0](https://github.com/bazelbuild/vscode-bazel/releases/tag/0.10.0) version of the [vscode-bazel](https://github.com/bazelbuild/vscode-bazel) extension installed, as it adds support for launching a language server.
-
-You can grab a release from the [releases page](https://github.com/mempler/pesto/releases). Make sure to download the appropriate version for your OS and architecture! After downloading the binary, make sure to adjust its permissions to make it executable, e.g.
+Download the archive for your OS and architecture from [GitHub Releases](https://github.com/mempler/pesto/releases), make it executable, and place it on `PATH`:
 
 ```sh
-chmod +x pesto-darwin-arm64
+chmod +x pesto
 ```
 
-Additionally, on Mac OS, you may see an error similar to
+On macOS, if Gatekeeper blocks the unsigned binary, clear the quarantine attribute or allow it via Finder (`Right-click > Open`):
 
-```
-“pesto-darwin-arm64” can’t be opened because Apple cannot check it for malicious software.
-```
-
-To fix this, click `Show in Finder`, then right-click on the `pesto-darwin-arm64` executable, click `Open`, and select `Open` in the warning that comes up. This will cause the `com.apple.quarantine` xattr to be removed from the executable and will stop the warning from appearing further.
-
-Either way, at this point you can put the executable somewhere on your `$PATH`.
-
-Once done, add the following to your VSCode configuration and reload VSCode for it to take effect:
-
-```json
-{
-  "bazel.lsp.command": "pesto"
-}
+```sh
+xattr -d com.apple.quarantine pesto
 ```
 
-Experimental features are enabled through flags on the `pesto server` subcommand. For example:
+### Build from Source
+
+```sh
+bazelisk build -c opt //crates/pesto
+```
+
+To build and copy the binary to `editors/code/bin/pesto`:
+
+```sh
+bazelisk run -c opt //editors/code:copy_pesto
+```
+
+## Editor Setup
+
+### VS Code
+
+Use the first-party extension in [`editors/code/`](editors/code/README.md) (targets VS Code `>= 1.151.1`). It manages the `pesto` binary, exposes all server settings, adds a **Bazel Targets** Explorer view, registers Bazel tasks and problem matchers, and configures the Starlark DAP debugger.
+
+Alternatively, launch `pesto` through [`vscode-bazel`](https://github.com/bazelbuild/vscode-bazel) (`>= 0.10.0`):
 
 ```jsonc
 {
-    "bazel.lsp.command": "pesto",
-    // Note the first argument is "server", which is required because the flags exist only
-    // on the "pesto server" subcommand (and not the top-level "pesto" command).
-    "bazel.lsp.args": ["server", "--experimental_infer_ctx_attributes"]
+  "bazel.lsp.command": "pesto",
+  // The "server" subcommand is required when passing server flags.
+  "bazel.lsp.args": ["server", "--experimental_use_code_flow_analysis"]
 }
 ```
 
-Note: If you don't put `pesto` directly on the `$PATH`, then for `bazel.lsp.command` you'll have to specify the absolute path to the `pesto` executable instead. Additionally, if your VSCode setup also has any tasks that run Bazel commands on open, those might temporarily block the server from starting up because of the Bazel lock; the server will still spin up once it is able to acquire the lock.
+If another editor task runs Bazel on startup, server initialization may wait for the Bazel lock to clear.
 
-Alternatively, you can build `pesto` with Bazel:
+### Neovim
 
-```
-bazel run -c opt //editors/code:copy_pesto
-```
+With Neovim's native LSP configuration (`nvim-lspconfig`):
 
-This builds the executable and copies it to `<repository_root>/editors/code/bin/pesto`. From there, you can add it to the `$PATH` or copy it to a different directory, remembering to update the extension settings as detailed above.
-
-### Zed
-
-Install the [zed-starlark](https://github.com/zaucy/zed-starlark) extension.
-
-### Neovim via nvim-lspconfig
-Make sure you've installed and configured [nvim-lspconfig](https://github.com/neovim/nvim-lspconfig) in a way that works for you, then add `pesto` to your `init.lua`:
 ```lua
 vim.lsp.config("pesto", {
   cmd = { "pesto", "server" },
   filetypes = { "bzl" },
-  root_markers = { "MODULE.bazel", "WORKSPACE", "WORKSPACE.bazel" },
+  root_markers = { "MODULE.bazel", "REPO.bazel", "WORKSPACE.bazel", "WORKSPACE" },
 })
 vim.lsp.enable("pesto")
 ```
 
-## Tips and Tricks
+### Zed
 
-Make sure to use [PEP 484 type comments](https://peps.python.org/pep-0484/#type-comments) to document your function signatures. This helps a ton with autocomplete for situations like `rule` implementation functions. For example, if you add a type comment as in the following...
+Install the [`zed-starlark`](https://github.com/zaucy/zed-starlark) extension and configure it to launch `pesto server`.
+
+## CLI Reference
+
+Subcommands:
+
+- `pesto` / `pesto server [FLAGS]` — start the LSP server over stdio.
+- `pesto dap [--bazel_path <PATH>] [--port <PORT>]` — start the Starlark DAP adapter over stdio (or listen on `127.0.0.1:<PORT>`).
+- `pesto check [FLAGS] <PATHS>...` — run static analysis and print diagnostics.
+- `pesto version` — print the version string and exit.
+
+### `pesto server` Flags
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--bazel_path <PATH>` | `bazel` | Path to the Bazel binary. |
+| `--buildifier_path <PATH>` | `buildifier` | Path to `buildifier` for formatting and linting. |
+| `--enable_buildifier_lint` | `false` | Emit `buildifier` lint diagnostics. |
+| `--disable_inlay_hints` | `false` | Disable inlay hints. |
+| `--disable_semantic_tokens` | `false` | Disable semantic token highlighting. |
+| `--disable_code_lens` | `false` | Disable `BUILD` target CodeLens. |
+| `--disable_workspace_indexing` | `false` | Disable background indexing of workspace Starlark files. |
+| `--disable_bcr_network` | `false` | Disable network requests to the Bazel Central Registry. |
+| `--disable_infer_ctx_attributes` | `false` | Disable inference of rule `ctx.attr` fields (enabled by default). |
+| `--experimental_use_code_flow_analysis` | `false` | Enable code-flow analysis during type checking. |
+| `--experimental_enable_label_completions` | `false` | Enable workspace target label completions (queries all targets). |
+| `--experimental_goto_definition_skip_re_exports` | `false` | Skip re-exported `load()` statements on Go to Definition. |
+| `--analysis_debounce_interval <MS>` | `250` | Wait time after an edit before re-running diagnostics. |
+| `--stub_paths <PATHS>` | none | Comma-separated Starlark/Python stub files or directories providing extra builtins. |
+
+### `pesto check` Example
+
+```sh
+pesto check --experimental_use_code_flow_analysis .
+```
+
+### PEP 484 Type Comments
+
+Pesto reads [PEP 484 type comments](https://peps.python.org/pep-0484/#type-comments) for variables, parameters, and return values:
 
 ```python
 def _impl(ctx):
     # type: (ctx) -> Unknown
-    ctx.
-    #  ^ and this period was just typed...
+    ctx.actions.write(...)
 ```
 
-then you'll get autocomplete suggestions for the attributes on `ctx`, like `ctx.actions`, `ctx.attr`, and so on!
-
-## Experimental features
-
-Pesto has a number of experimental features that can be enabled via command-line arguments:
-
-### `--experimental_infer_ctx_attributes`
-
-Infer attributes on a rule implementation function's `ctx` parameter.
-
-```python
-def _foo_impl(ctx):
-    ctx.attr.bar # type: int
-
-foo = rule(
-    implementation = _foo_impl,
-    attrs = {
-        "bar": attr.int(),
-    },
-)
-```
-
-### `--experimental_use_code_flow_analysis`
-
-Use code flow analysis to determine additional information about types.
-
-```python
-if cond:
-    x = 1
-else:
-    x = "abc"
-
-x # type: int | string
-```
-
-### `--experimental_enable_label_completions`
-
-Enables completions for labels within Bazel files. For example, given the following `BUILD.bazel` file at the repository root:
-
-```python
-my_rule(
-    name = "foo"
-)
-
-my_rule(
-    name = "bar",
-    srcs = ["//:"],
-              # ^ ... If the cursor is here, "foo" will be suggested.
-)
-```
-
-## Roadmap
-
-- Parsing
-    - [x] Error resilient Starlark parser
-    - [x] Syntax error reporting
-- Semantic highlighting
-    - [x] Unbound variables
-    - [x] Type mismatches
-    - [x] Function call argument validation
-- Auto-completion
-    - [x] Variables/function parameters
-    - [x] Builtin type fields
-    - [x] Rule attributes
-    - [x] Custom provider fields
-    - [x] Custom struct fields
-- Hover
-    - [x] Variable types
-    - [x] Function signatures
-    - [x] Function/method docs
-- Go to definition
-    - [x] Variables (including `load`ed symbols)
-    - [x] Function definitions
-    - [x] Struct fields
-    - [x] Provider fields
-    - [x] Labels and targets
-    - [ ] Rule attributes
-- Document symbols
-    - [x] Variables, functions
-    - [x] Bazel targets
-- Type inference
-    - [x] Basic type inference
-    - [ ] Dataflow analysis
-    - [x] PEP-484 type comments
-        - [x] Variables
-        - [x] Parameters (only basic types currently supported)
-        - [x] Other constructs where type comments are supported
-- Third-party integrations
-    - [x] Bazel builtins (partial, Bazel builtins are supported but still need to handle a number of edge cases)
-    - Special handling for various Bazel constructs
-        - [x] `struct`s (autocomplete fields)
-        - [x] providers (autocomplete and validate fields)
-        - [x] rules defined with `rule` and `repository_rule` (autocomplete and validate attributes)
-- Projects
-    - [x] Type inference across multiple files
-    - [x] `load` support
-        - [x] Bazel workspace
-    - [x] Bazel external repositories
-    - [ ] Nested local repositories
+For rule implementations defined with `rule(implementation = _impl, attrs = { ... })`, `ctx.attr` attributes are inferred automatically unless `--disable_infer_ctx_attributes` is set.
 
 ## Development
 
-`pesto` currently requires a nightly build of Rust, due to usage of `trait_upcasting` as specified by [RFC3324](https://rust-lang.github.io/rfcs/3324-dyn-upcasting.html).
-
 ### Prerequisites
 
-- `pnpm`, for managing Node dependencies
-- `protoc`, for compiling `builtin.proto`
+- Bazelisk (Bazel version pinned in `.bazelversion`: `9.4.0`)
+- Rust nightly toolchain (pinned in `rust-toolchain.toml`, managed automatically by Bazel or `rustup`)
+- `pnpm` (for `editors/code`)
 
-Steps to get up and running:
-1. Run `pnpm install` in `editors/code`.
-2. Open VSCode, `Run and Debug > Run Extension (Debug Build)`.
-3. In the extension development host, open a `.bzl` or `BUILD.bazel` file and enjoy syntax highlighting and error messages!
+### Common Commands
 
-## Known Issues
+```sh
+# Build and test everything with Bazel
+bazelisk build //...
+bazelisk test //...
 
-- Type guards are not supported.
-- Type checker shows some false positives, especially when the definitions from the builtins proto are incorrect.
-    - Because of these two issues, some type checking diagnostics are currently set to display as warnings.
-- Type checking + goto definition for symbols loaded from external dependencies will only work if those dependencies have already been fetched. If you see `Could not resolve module` warnings in `load` statements, make sure to run `bazel fetch //...` to make sure the external output base is up-to-date.
-- When `--enable-bzlmod` is set, type checking/goto definition may be slow for a given file the first time it is loaded. This is because resolution of repo mappings, done with `bazel mod dump_repo_mappings`, is done lazily.
-    - Additionally, when new dependencies are added, the language server needs to be restarted to refresh the mappings. This is due to the fact that repo mappings are cached, which is necessary to avoid slow type checking.
+# VS Code extension checks (typecheck, lint, unit tests)
+pnpm --dir editors/code install
+pnpm --dir editors/code run test
+
+# Bundle extension output
+pnpm --dir editors/code run compile
+```
+
+For interactive extension debugging in VS Code, run `Run and Debug > Run Extension (Debug Build)`.
+
+### Repository Layout
+
+| Path | Purpose |
+| --- | --- |
+| `crates/pesto` | LSP server, DAP adapter, and CLI binary |
+| `crates/pesto_ide` | IDE features (completions, hover, diagnostics, navigation, bzlmod, CodeLens) |
+| `crates/pesto_hir` | Name resolution, type inference, and code-flow analysis |
+| `crates/pesto_bazel` | Bazel CLI integration, label parsing, builtins, BCR client, Starlark debug client |
+| `crates/pesto_syntax` | Typed AST and CST utilities |
+| `crates/pesto_parser` | Error-resilient Starlark parser |
+| `crates/pesto_lexer` | Starlark lexer |
+| `crates/pesto_common` | Shared types, Salsa database traits, diagnostics |
+| `crates/pesto_intern` | String interning |
+| `editors/code` | VS Code extension |
+
+## Known Limitations
+
+- Type guards are not implemented.
+- Type checking can emit false positives where Bazel's generated builtin definitions are incomplete or inaccurate; some checks are downgraded to warnings for this reason.
+- Type checking and Go to Definition for external repositories require those repositories to be fetched in the Bazel output base (`bazel fetch //...`).
+- Nested local repositories are not yet supported.
+- First-time analysis of a file under Bzlmod can be slower while `bazel mod dump_repo_mappings` populates the repo-mapping cache.
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
 
 ## Acknowledgements
 
-- `pesto` is forked from [`starpls`](https://github.com/withered-magic/starpls).
-- The original `starpls` codebase is heavily based on [rust-analyzer](https://github.com/rust-lang/rust-analyzer/tree/master); one might consider it a vastly simplified version of rust-analyzer that works on Starlark files! As such, major thanks to the rust-analyzer team, especially [Aleksey Kladov](https://matklad.github.io/), whose [Explaining rust-analyzer](https://www.youtube.com/playlist?list=PLhb66M_x9UmrqXhQuIpWC5VgTdrGxMx3y) series on YouTube proved invaluable as a learning resource!
-- `pesto`'s mechanism for carrying out type inference is heavily derived from that of [Pyright](https://github.com/microsoft/pyright).
+- Forked from [`starpls`](https://github.com/withered-magic/starpls).
+- Architecture follows patterns from [`rust-analyzer`](https://github.com/rust-lang/rust-analyzer).
+- Type inference design draws from [`Pyright`](https://github.com/microsoft/pyright).

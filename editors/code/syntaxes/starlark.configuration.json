@@ -1,32 +1,61 @@
 {
   "comments": {
-      "lineComment": "#"
+    "lineComment": "#"
   },
   "brackets": [
-      ["{", "}"],
-      ["[", "]"],
-      ["(", ")"]
+    ["{", "}"],
+    ["[", "]"],
+    ["(", ")"]
   ],
   "autoClosingPairs": [
-      ["{", "}"],
-      ["[", "]"],
-      ["(", ")"],
-      {
-          "open": "\"",
-          "close": "\"",
-          "notIn": ["string", "comment"]
-      },
-      {
-          "open": "'",
-          "close": "'",
-          "notIn": ["string", "comment"]
-      }
+    { "open": "{", "close": "}" },
+    { "open": "[", "close": "]" },
+    { "open": "(", "close": ")" },
+    { "open": "\"", "close": "\"", "notIn": ["string", "comment"] },
+    { "open": "'", "close": "'", "notIn": ["string", "comment"] },
+    { "open": "\"\"\"", "close": "\"\"\"", "notIn": ["string", "comment"] },
+    { "open": "'''", "close": "'''", "notIn": ["string", "comment"] }
   ],
   "surroundingPairs": [
-      ["{", "}"],
-      ["[", "]"],
-      ["(", ")"],
-      ["\"", "\""],
-      ["'", "'"]
+    ["{", "}"],
+    ["[", "]"],
+    ["(", ")"],
+    ["\"", "\""],
+    ["'", "'"]
+  ],
+  "autoCloseBefore": ";:.,=}])>` \n\t",
+  "folding": {
+    "offSide": true,
+    "markers": {
+      "start": "^\\s*#\\s*region\\b",
+      "end": "^\\s*#\\s*endregion\\b"
+    }
+  },
+  "wordPattern": "(-?\\d*\\.\\d\\w*)|([^\\`\\~\\!\\@\\#\\%\\^\\&\\*\\(\\)\\-\\=\\+\\[\\{\\]\\}\\\\\\|\\;\\:\\'\\\"\\,\\.\\<\\>\\/\\?\\s]+)",
+  "indentationRules": {
+    "increaseIndentPattern": "^\\s*(?:def|for|if|elif|else)\\b.*:\\s*(?:#.*)?$|^.*(?:\\(|\\[|\\{)\\s*(?:#.*)?$",
+    "decreaseIndentPattern": "^\\s*(?:\\)|\\]|\\})[,;]?\\s*(?:#.*)?$"
+  },
+  "onEnterRules": [
+    {
+      "beforeText": "^\\s*#\\s?.*$",
+      "action": {
+        "indent": "none",
+        "appendText": "# "
+      }
+    },
+    {
+      "beforeText": "^\\s*(?:def|for|if|elif|else)\\b.*:\\s*(?:#.*)?$",
+      "action": {
+        "indent": "indent"
+      }
+    },
+    {
+      "beforeText": "^\\s*\\).*$",
+      "afterText": "^\\s*$",
+      "action": {
+        "indent": "none"
+      }
+    }
   ]
 }

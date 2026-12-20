@@ -1,26 +1,18 @@
-load("@aspect_rules_swc//swc:defs.bzl", "swc")
+load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_run_binary", "js_test")
 load("@aspect_rules_ts//ts:defs.bzl", "ts_project")
-load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
 load("@bazel_lib//lib:write_source_files.bzl", "write_source_file", "write_source_files")
-load("@bazel_skylib//lib:partial.bzl", "partial")
 load("@npm//:defs.bzl", "npm_link_all_packages")
 
 npm_link_all_packages(name = "node_modules")
 
 ts_project(
-    name = "swc",
+    name = "typecheck",
     srcs = glob(["src/**/*.ts"]),
-    declaration = True,
+    no_emit = True,
     out_dir = "dist",
     root_dir = "src",
     source_map = True,
-    transpiler = partial.make(
-        swc,
-        out_dir = "dist",
-        root_dir = "src",
-        source_maps = "true",
-        swcrc = ":.swcrc",
-    ),
+    tsconfig = ":tsconfig.json",
     deps = [
         ":node_modules/@types/node",
         ":node_modules/@types/vscode",
@@ -28,17 +20,36 @@ ts_project(
     ],
 )
 
-copy_to_directory(
-    name = "swc_copy",
-    srcs = [":swc"],
-    root_paths = ["editors/code/dist"],
+js_binary(
+    name = "esbuild_runner",
+    data = [
+        ":node_modules/esbuild",
+        ":node_modules/vscode-languageclient",
+    ] + glob(["src/**/*.ts"]),
+    entry_point = "esbuild.mjs",
+)
+
+js_run_binary(
+    name = "bundle",
+    srcs = [
+        "package.json",
+        ":node_modules/esbuild",
+        ":node_modules/vscode-languageclient",
+    ] + glob(["src/**/*.ts"]),
+    args = [
+        "--production",
+        "--outfile=dist/main.js",
+    ],
+    chdir = package_name(),
+    outs = ["dist/main.js"],
+    tool = ":esbuild_runner",
 )
 
 write_source_files(
     name = "code",
     diff_test = False,
     files = {
-        "dist": ":swc_copy",
+        "dist/main.js": ":bundle",
     },
 )
 
@@ -48,4 +59,32 @@ write_source_file(
     executable = True,
     in_file = "//crates/pesto",
     out_file = "bin/pesto",
+)
+
+ts_project(
+    name = "test_build",
+    srcs = [
+        "src/bazel.ts",
+        "src/binary.ts",
+        "src/config.ts",
+    ] + glob(["test/**/*.ts"]),
+    declaration = False,
+    extends = ":tsconfig.json",
+    out_dir = "dist-test",
+    root_dir = ".",
+    source_map = True,
+    transpiler = "tsc",
+    tsconfig = ":tsconfig.test.json",
+    deps = [
+        ":node_modules/@types/node",
+    ],
+)
+
+js_test(
+    name = "unit_test",
+    data = [
+        "package.json",
+        ":test_build",
+    ],
+    entry_point = "run_tests.mjs",
 )

@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "dist-test",
+    "noEmit": false,
+    "declaration": false
+  },
+  "include": [
+    "src/config.ts",
+    "src/bazel.ts",
+    "src/binary.ts",
+    "test/**/*.ts"
+  ]
+}

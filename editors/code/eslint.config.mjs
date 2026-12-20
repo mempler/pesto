@@ -3,9 +3,14 @@ import tsParser from '@typescript-eslint/parser';
 
 export default [
   {
-    files: ['src/**/*.ts'],
+    ignores: ['dist/**', 'dist-test/**', 'node_modules/**', 'bin/**'],
+  },
+  {
+    files: ['src/**/*.ts', 'test/**/*.ts'],
     languageOptions: {
       parser: tsParser,
+      ecmaVersion: 2024,
+      sourceType: 'module',
     },
     plugins: {
       '@typescript-eslint': tsPlugin,
@@ -13,11 +18,21 @@ export default [
     rules: {
       ...tsPlugin.configs.recommended.rules,
       semi: ['error', 'always'],
-      '@typescript-eslint/no-unused-vars': 'off',
-      '@typescript-eslint/no-explicit-any': 'off',
+      quotes: ['error', 'single', { avoidEscape: true }],
+      eqeqeq: ['error', 'always'],
+      curly: ['error', 'all'],
+      'no-console': 'error',
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        {
+          argsIgnorePattern: '^_',
+          varsIgnorePattern: '^_',
+          caughtErrorsIgnorePattern: '^_',
+        },
+      ],
+      '@typescript-eslint/no-explicit-any': 'error',
+      '@typescript-eslint/no-non-null-assertion': 'warn',
       '@typescript-eslint/explicit-module-boundary-types': 'off',
-      '@typescript-eslint/no-non-null-assertion': 'off',
-      quotes: ['error', 'single'],
     },
   },
 ];

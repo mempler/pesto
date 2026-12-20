@@ -1,0 +1,134 @@
+# Pesto — Bazel Starlark
+
+VS Code extension for Bazel Starlark backed by the `pesto` language server (`pesto server`) and Starlark debugger (`pesto dap`).
+
+## Requirements
+
+- Visual Studio Code `1.151.1` or newer.
+- A `pesto` executable resolved in the following order:
+  1. `__PESTO_SERVER_DEBUG` environment variable (development override).
+  2. `pesto.serverPath` setting (trusted workspaces only).
+  3. Bundled binary at `<extension>/bin/pesto` (`pesto.exe` on Windows).
+  4. `pesto` on `PATH`.
+- Optional: `buildifier` for document formatting and lint diagnostics (`pesto.buildifierLint.enable`).
+
+## Supported Files
+
+- **Starlark (`starlark`)**: `*.bzl`, `*.scl`, `*.cquery`, `*.query.bzl`, `BUILD`, `BUILD.bazel`, `BUILD.*`, `*.BUILD`, `*.BUILD.bazel`, `MODULE.bazel`, `*.MODULE.bazel`, `REPO.bazel`, `VENDOR.bazel`, `WORKSPACE`, `WORKSPACE.bazel`, `WORKSPACE.bzlmod`, `prelude_bazel`.
+- **JSON (`json`)**: `MODULE.bazel.lock`.
+
+Default editor indentation for `[starlark]` is set to 4 spaces.
+
+## Features
+
+- **LSP Support**: Completions, hover documentation, go to definition/declaration/type definition, find references, rename (`prepareRename`), document and workspace symbols, call hierarchy, semantic tokens, inlay hints, folding and selection ranges, document links, linked editing, code actions, organize imports, `willRenameFiles` updates to `load()` labels, `BUILD` CodeLens, and `buildifier` formatting/linting.
+- **Bazel 8/9 & Bzlmod**: File watchers for Starlark files and `MODULE.bazel.lock`, Bzlmod/Bazel directive highlighting, BCR metadata prefetching and diagnostics, `bazel mod tidy`, and `bazel fetch`.
+- **Bazel Targets View**: Explorer tree view listing packages and targets across single- and multi-root Bazel workspaces with Build, Test, Run, Debug, and Copy Label actions.
+- **Tasks & Problem Matchers**: `bazel` task provider (`build`, `test`, `run`, `mod tidy`, `fetch`), `pesto check` task, `$bazel-starlark` (`ERROR`/`WARNING`), and `$bazel-starlark-traceback` matchers.
+- **Starlark Debugger (DAP)**: Launch or attach to Bazel's `--experimental_skylark_debug` server via `type: "starlark"`.
+- **Status & Logging**: `LanguageStatusItem` reporting server version, binary source, and workspace mode (`Bzlmod` / `WORKSPACE`), backed by a native `LogOutputChannel`.
+- **Inspection & Navigation**: Virtual documents for HIR (`pesto-hir`) and syntax trees (`pesto-syntax-tree`), plus `Go to Bazel Rules Referencing File`.
+- **Workspace Trust & Agent Mode**: `untrustedWorkspaces: "limited"` keeps syntax highlighting active while disabling process execution and restricting executable/stub path settings. Toast notifications are routed to logs when `workspace.isAgentManaged` is true.
+
+## Settings
+
+| Setting | Type | Default | Scope | Description |
+| --- | --- | --- | --- | --- |
+| `pesto.serverPath` | `string` | — | `machine-overridable` | Custom path to `pesto` (supports `${workspaceFolder}`, `~`). Restricted in untrusted workspaces. |
+| `pesto.bazelPath` | `string` | — | `machine-overridable` | Custom path to Bazel (supports `${workspaceFolder}`, `~`). Restricted in untrusted workspaces. |
+| `pesto.buildifierPath` | `string` | — | `machine-overridable` | Custom path to `buildifier` (supports `${workspaceFolder}`, `~`). Restricted in untrusted workspaces. |
+| `pesto.buildifierLint.enable` | `boolean` | `false` | `resource` | Enable `buildifier` lint diagnostics. |
+| `pesto.inlayHints.enable` | `boolean` | `true` | `resource` | Enable inlay hints for parameters, inferred types, and BCR metadata. |
+| `pesto.semanticTokens.enable` | `boolean` | `true` | `resource` | Enable semantic token highlighting. |
+| `pesto.codeLens.enable` | `boolean` | `true` | `resource` | Enable Build/Test/reference Code Lenses in `BUILD` files. |
+| `pesto.workspaceIndexing.enable` | `boolean` | `true` | `resource` | Enable background indexing of workspace Starlark files. |
+| `pesto.bcrNetwork.enable` | `boolean` | `true` | `resource` | Allow network requests to the Bazel Central Registry for `MODULE.bazel` features. |
+| `pesto.inferCtxAttributes.enable` | `boolean` | `true` | `resource` | Infer `ctx.attr` fields on rule implementation functions. |
+| `pesto.useCodeFlowAnalysis.enable` | `boolean` | `false` | `resource` | Enable experimental code-flow analysis during type checking. |
+| `pesto.enableLabelCompletions` | `boolean` | `false` | `resource` | Enable experimental workspace target label completions. |
+| `pesto.gotoDefinitionSkipReExports` | `boolean` | `false` | `resource` | Skip re-exported `load()` statements during Go to Definition. |
+| `pesto.analysisDebounceInterval` | `number` | `250` | `resource` | Delay in milliseconds after an edit before re-running diagnostics (`>= 0`). |
+| `pesto.stubPaths` | `string[]` | `[]` | `resource` | Extra Starlark/Python stub files or directories providing builtins. Restricted in untrusted workspaces. |
+| `pesto.bazel.startupArgs` | `string[]` | `[]` | `resource` | Startup flags passed before the Bazel subcommand in tasks. |
+| `pesto.bazel.buildArgs` | `string[]` | `[]` | `resource` | Extra flags passed to `bazel build` tasks. |
+| `pesto.bazel.testArgs` | `string[]` | `[]` | `resource` | Extra flags passed to `bazel test` tasks. |
+| `pesto.bazel.runArgs` | `string[]` | `[]` | `resource` | Extra flags passed to `bazel run` tasks. |
+| `pesto.restartOnConfigChange` | `"prompt" \| "auto" \| "never"` | `"prompt"` | `window` | Behavior when server startup settings change. |
+| `pesto.trace.server` | `"off" \| "messages" \| "verbose"` | `"off"` | `window` | LSP message tracing level. |
+
+## Commands
+
+| Command | Title |
+| --- | --- |
+| `pesto.restartServer` | Pesto: Restart Language Server |
+| `pesto.showOutputChannel` | Pesto: Show Language Server Output |
+| `pesto.showVersion` | Pesto: Show Language Server Version |
+| `pesto.showHir` | Pesto: Show HIR |
+| `pesto.showSyntaxTree` | Pesto: Show Syntax Tree |
+| `pesto.openBazelRules` | Pesto: Go to Bazel Rules Referencing File |
+| `pesto.bazelBuild` | Pesto: Build Bazel Target |
+| `pesto.bazelTest` | Pesto: Test Bazel Target |
+| `pesto.bazelRun` | Pesto: Run Bazel Target |
+| `pesto.bazelDebug` | Pesto: Debug Bazel Target (Starlark) |
+| `pesto.bazelModTidy` | Pesto: Tidy Bazel Module (`bazel mod tidy`) |
+| `pesto.bazelFetch` | Pesto: Fetch External Repositories (`bazel fetch`) |
+| `pesto.copyLabel` | Pesto: Copy Bazel Label |
+| `pesto.refreshTargets` | Pesto: Refresh Bazel Targets |
+| `pesto.runCheck` | Pesto: Run Pesto Check |
+
+## Debugging & Tasks
+
+### `launch.json` (Starlark DAP)
+
+```json
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "starlark",
+      "request": "launch",
+      "name": "Debug Bazel Starlark",
+      "targets": ["//pkg:target"],
+      "cwd": "${workspaceFolder}",
+      "nobuild": true,
+      "resetAnalysis": true
+    }
+  ]
+}
+```
+
+### `tasks.json` (Bazel Task)
+
+```json
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "type": "bazel",
+      "command": "build",
+      "targets": ["//..."],
+      "group": "build"
+    }
+  ]
+}
+```
+
+## Development
+
+```sh
+pnpm install
+pnpm run compile   # bundle dist/main.js with esbuild
+pnpm run test      # typecheck, eslint, and Node unit tests
+pnpm run package   # build .vsix via vsce (--no-dependencies)
+```
+
+With Bazel:
+
+```sh
+bazelisk build //editors/code/...
+bazelisk test //editors/code/...
+```
+
+## License
+
+Dual-licensed under MIT or Apache-2.0.

@@ -1,29 +1,35 @@
 {
   "compilerOptions": {
-    "module": "commonjs",
-    "target": "es2021",
-    "outDir": "dist",
+    "module": "Node16",
+    "moduleResolution": "Node16",
+    "target": "ES2024",
     "lib": [
-      "es2021"
+      "ES2024"
     ],
-    "sourceMap": true,
+    "outDir": "dist",
     "rootDir": "src",
+    "sourceMap": true,
     "strict": true,
-    "useUnknownInCatchVariables": false,
+    "useUnknownInCatchVariables": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noImplicitReturns": true,
     "noFallthroughCasesInSwitch": true,
+    "noUncheckedIndexedAccess": true,
+    "skipLibCheck": true,
     "newLine": "LF",
-    "declaration": true,
+    "noEmit": true,
+    "declaration": false,
     "types": [
       "node"
     ]
   },
   "exclude": [
-    "node_modules"
+    "node_modules",
+    "dist",
+    "dist-test"
   ],
   "include": [
-    "src"
+    "src/**/*.ts"
   ]
 }
