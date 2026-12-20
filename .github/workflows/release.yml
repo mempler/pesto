@@ -24,14 +24,28 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+      - name: Cache Bazel repository cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/bazel/repo
+          key: bazel-repo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'Cargo.lock', 'editors/code/pnpm-lock.yaml') }}
+          restore-keys: |
+            bazel-repo-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache Bazel disk cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/bazel/disk
+          key: bazel-disk-release-${{ matrix.target.name }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            bazel-disk-release-${{ matrix.target.name }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'Cargo.lock') }}-
+            bazel-disk-release-${{ matrix.target.name }}-
       - name: Prepare for build
         run: |
-          bazel/setup-ci.sh
-          mkdir -p editors/code/dist
-        env:
-          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
+          mkdir -p "$HOME/.cache/bazel/disk" "$HOME/.cache/bazel/repo" editors/code/dist
+          echo "build:ci --disk_cache=$HOME/.cache/bazel/disk" >>.bazelrc
+          echo "build:ci --repository_cache=$HOME/.cache/bazel/repo" >>.bazelrc
       - name: Build
-        run: bazel build -c opt ${{ matrix.target.name == 'linux-aarch64' && '--platforms @zig_sdk//platform:linux_arm64' || '' }} //crates/pesto
+        run: bazel build --config=ci -c opt ${{ matrix.target.name == 'linux-aarch64' && '--platforms @zig_sdk//platform:linux_arm64' || '' }} //crates/pesto
       - uses: actions/upload-artifact@v4
         with:
           name: pesto-${{ matrix.target.name }}
@@ -42,18 +56,31 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Cache Bazel repository cache
+        uses: actions/cache@v4
+        with:
+          path: C:/b-cache/repo
+          key: bazel-repo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'Cargo.lock', 'editors/code/pnpm-lock.yaml') }}
+          restore-keys: |
+            bazel-repo-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache Bazel disk cache
+        uses: actions/cache@v4
+        with:
+          path: C:/b-cache/disk
+          key: bazel-disk-release-windows-amd64-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            bazel-disk-release-windows-amd64-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'Cargo.lock') }}-
+            bazel-disk-release-windows-amd64-
       - name: Prepare for build
         run: |
-          echo 'import %workspace%/bazel/remote-cache.bazelrc' >>.bazelrc
-          echo "build --remote_header=x-buildbuddy-api-key=$BUILDBUDDY_API_KEY" >>.bazelrc
+          mkdir -p C:/b-cache/disk C:/b-cache/repo editors/code/dist
+          echo "build:ci --disk_cache=C:/b-cache/disk" >>.bazelrc
+          echo "build:ci --repository_cache=C:/b-cache/repo" >>.bazelrc
           echo "startup --output_user_root=C:/b" >>.bazelrc
           echo "startup --windows_enable_symlinks" >>.bazelrc
-          mkdir -p editors/code/dist
         shell: bash
-        env:
-          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
       - name: Build
-        run: bazel build -c opt //crates/pesto
+        run: bazel build --config=ci -c opt //crates/pesto
       - uses: actions/upload-artifact@v4
         with:
           name: pesto-windows-amd64
