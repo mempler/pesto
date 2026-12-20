@@ -1,0 +1,27 @@
+[package]
+name = "pesto_hir"
+version = "0.1.0"
+edition = "2021"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+crossbeam = "0.8.5"
+dashmap = "6.2.1"
+id-arena = "2.3.0"
+salsa = { git = "https://github.com/withered-magic/salsa", package = "salsa-2022", rev = "91fdda90b344ef74e9bf35c3a5bb0fbae22ed6fb" }
+pesto_bazel = { path = "../pesto_bazel" }
+pesto_common = { path = "../pesto_common" }
+pesto_intern = { path = "../pesto_intern" }
+pesto_syntax = { path = "../pesto_syntax" }
+pesto_test_util = { path = "../pesto_test_util" }
+rustc-hash = "2.1.5"
+parking_lot = "0.13.0"
+smol_str = "0.3.7"
+smallvec = "1.16.7"
+either = "1.19.0"
+anyhow = "1.0.105"
+
+[dev-dependencies]
+expect-test = "1.5.1"
+itertools = "0.16.0"

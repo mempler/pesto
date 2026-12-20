@@ -1,13 +1,13 @@
 {
-  "name": "starpls",
+  "name": "pesto",
   "version": "0.1.0",
-  "description": "An LSP implementation for Starlark",
-  "publisher": "withered-magic",
+  "description": "A language server (LSP) for Bazel Starlark, forked from starpls.",
+  "publisher": "mempler",
   "main": "./dist/main",
   "scripts": {
     "build": "pnpm run build-lsp && pnpm run build-ext",
     "build-ext": "bazelisk run //editors/code",
-    "build-lsp": "bazelisk run //editors/code:copy_starpls",
+    "build-lsp": "bazelisk run //editors/code:copy_pesto",
     "test": "bazelisk test //editors/code/...",
     "watch": "ibazel run //editors/code"
   },
@@ -19,51 +19,51 @@
   },
   "contributes": {
     "configuration": {
-      "title": "starpls",
+      "title": "pesto",
       "properties": {
-        "starpls.serverPath": {
+        "pesto.serverPath": {
           "type": "string",
-          "description": "Custom path to the starpls executable."
+          "description": "Custom path to the pesto executable."
         },
-        "starpls.bazelPath": {
+        "pesto.bazelPath": {
           "type": "string",
           "description": "Custom path to the Bazel executable."
         },
-        "starpls.buildifierPath": {
+        "pesto.buildifierPath": {
           "type": "string",
           "description": "Custom path to the buildifier executable used for document formatting."
         },
-        "starpls.buildifierLint.enable": {
+        "pesto.buildifierLint.enable": {
           "type": "boolean",
           "default": false,
           "description": "Enable buildifier lint diagnostics (requires buildifier)."
         },
-        "starpls.enableLabelCompletions": {
+        "pesto.enableLabelCompletions": {
           "type": "boolean",
           "default": false,
           "description": "Enable experimental completions for Bazel labels in the current workspace."
         },
-        "starpls.gotoDefinitionSkipReExports": {
+        "pesto.gotoDefinitionSkipReExports": {
           "type": "boolean",
           "default": false,
           "description": "Skip re-exported load statements during Go to Definition."
         },
-        "starpls.inlayHints.enable": {
+        "pesto.inlayHints.enable": {
           "type": "boolean",
           "default": true,
           "description": "Enable inlay hints for parameter names and inferred parameter types."
         },
-        "starpls.semanticTokens.enable": {
+        "pesto.semanticTokens.enable": {
           "type": "boolean",
           "default": true,
           "description": "Enable semantic token highlighting."
         },
-        "starpls.codeLens.enable": {
+        "pesto.codeLens.enable": {
           "type": "boolean",
           "default": true,
           "description": "Enable Build/Test Code Lenses for targets in BUILD files."
         },
-        "starpls.workspaceIndexing.enable": {
+        "pesto.workspaceIndexing.enable": {
           "type": "boolean",
           "default": true,
           "description": "Enable background indexing of workspace Starlark files for cross-file features."
@@ -72,34 +72,34 @@
     },
     "commands": [
       {
-        "command": "starpls.showHir",
+        "command": "pesto.showHir",
         "title": "Show HIR",
-        "category": "starpls"
+        "category": "pesto"
       },
       {
-        "command": "starpls.showSyntaxTree",
+        "command": "pesto.showSyntaxTree",
         "title": "Show Syntax Tree",
-        "category": "starpls"
+        "category": "pesto"
       },
       {
-        "command": "starpls.showVersion",
+        "command": "pesto.showVersion",
         "title": "Show Language Server Version",
-        "category": "starpls"
+        "category": "pesto"
       },
       {
-        "command": "starpls.bazelBuild",
+        "command": "pesto.bazelBuild",
         "title": "Build Bazel Target",
-        "category": "starpls"
+        "category": "pesto"
       },
       {
-        "command": "starpls.bazelTest",
+        "command": "pesto.bazelTest",
         "title": "Test Bazel Target",
-        "category": "starpls"
+        "category": "pesto"
       },
       {
-        "command": "starpls.bazelDebug",
+        "command": "pesto.bazelDebug",
         "title": "Debug Bazel Target (Starlark)",
-        "category": "starpls"
+        "category": "pesto"
       }
     ],
     "breakpoints": [
@@ -110,7 +110,7 @@
     "debuggers": [
       {
         "type": "starlark",
-        "label": "Bazel Starlark (starpls)",
+        "label": "Bazel Starlark (pesto)",
         "languages": [
           "starlark"
         ],
@@ -221,7 +221,7 @@
         "configurationSnippets": [
           {
             "label": "Bazel Starlark: Launch",
-            "description": "Launch Bazel with --experimental_skylark_debug and attach starpls DAP.",
+            "description": "Launch Bazel with --experimental_skylark_debug and attach pesto DAP.",
             "body": {
               "type": "starlark",
               "request": "launch",

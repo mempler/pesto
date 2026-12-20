@@ -1,0 +1,122 @@
+use anyhow::anyhow;
+use log::debug;
+use log::info;
+use pesto_bazel::client::BazelClient;
+use pesto_bazel::client::BazelInfo;
+use pesto_bazel::Builtins;
+
+use crate::server::load_bazel_build_language;
+
+/// Contains information about the current Bazel configuration as fetched from
+/// various `bazel info` commands.
+#[derive(Debug, Default)]
+pub(crate) struct BazelContext {
+    pub(crate) info: BazelInfo,
+    pub(crate) rules: Builtins,
+    pub(crate) bzlmod_enabled: bool,
+}
+
+fn parse_bazel_major_version(release: &str) -> Option<u32> {
+    let version = release.strip_prefix("release ")?;
+    let major = version.split(['.', '-', ' ']).next()?;
+    major.parse().ok()
+}
+
+fn is_bzlmod_enabled(release: &str, starlark_semantics: &str) -> bool {
+    let major_version = parse_bazel_major_version(release);
+
+    // Bazel 9+ removed WORKSPACE support, so Bzlmod is always enabled.
+    if major_version.is_some_and(|major| major >= 9) {
+        info!("Bazel 9 or later detected; bzlmod is always enabled");
+        return true;
+    }
+
+    // Bzlmod is enabled by default for Bazel 7+ and development builds.
+    let bzlmod_enabled_by_default =
+        release.starts_with("development") || major_version.is_some_and(|major| major >= 7);
+
+    if bzlmod_enabled_by_default {
+        info!("Bazel 7 or later detected");
+    }
+
+    // Check starlark-semantics to determine whether bzlmod has been explicitly
+    // enabled/disabled, e.g. in a .bazelrc file.
+    if starlark_semantics.contains("enable_bzlmod=true") {
+        info!("found enable_bzlmod=true in starlark semantics");
+        true
+    } else if starlark_semantics.contains("enable_bzlmod=false") {
+        info!("found enable_bzlmod=false in starlark semantics");
+        false
+    } else {
+        bzlmod_enabled_by_default
+    }
+}
+
+impl BazelContext {
+    pub(crate) fn new(client: &dyn BazelClient) -> anyhow::Result<BazelContext> {
+        let info = client
+            .info()
+            .map_err(|err| anyhow!("failed to run `bazel info`: {}", err))?;
+
+        info!("workspace root: {:?}", info.workspace);
+        info!("workspace name: {:?}", info.workspace_name);
+        info!("starlark-semantics: {:?}", info.starlark_semantics);
+
+        // Check if bzlmod is enabled for the current workspace.
+        let bzlmod_enabled = is_bzlmod_enabled(&info.release, &info.starlark_semantics);
+        info!("bzlmod_enabled = {}", bzlmod_enabled);
+
+        // If bzlmod is enabled, we also need to check if the `bazel mod dump_repo_mapping` command is supported.
+        if bzlmod_enabled {
+            debug!("checking for `bazel mod dump_repo_mapping` capability");
+            client
+                .dump_repo_mapping("")
+                .map_err(|err| anyhow!("failed to run `bazel mod dump_repo_mapping`: {}", err))?;
+        }
+
+        debug!("fetching builtin rules via `bazel info build-language`");
+        let rules = load_bazel_build_language(client)
+            .map_err(|err| anyhow!("failed to run `bazel info build-language`: {}", err))?;
+
+        Ok(BazelContext {
+            info,
+            rules,
+            bzlmod_enabled,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_bazel_major_version() {
+        assert_eq!(parse_bazel_major_version("release 6.5.0"), Some(6));
+        assert_eq!(parse_bazel_major_version("release 7.4.1"), Some(7));
+        assert_eq!(parse_bazel_major_version("release 8.2.1"), Some(8));
+        assert_eq!(parse_bazel_major_version("release 9.4.0"), Some(9));
+        assert_eq!(parse_bazel_major_version("release 10.0.0-pre.1"), Some(10));
+        assert_eq!(parse_bazel_major_version("development (@12345)"), None);
+        assert_eq!(parse_bazel_major_version("unknown"), None);
+    }
+
+    #[test]
+    fn test_is_bzlmod_enabled() {
+        assert!(!is_bzlmod_enabled("release 6.5.0", ""));
+        assert!(is_bzlmod_enabled("release 6.5.0", "enable_bzlmod=true"));
+        assert!(is_bzlmod_enabled("release 7.4.1", ""));
+        assert!(!is_bzlmod_enabled("release 7.4.1", "enable_bzlmod=false"));
+        assert!(is_bzlmod_enabled("release 8.2.1", ""));
+        assert!(!is_bzlmod_enabled("release 8.2.1", "enable_bzlmod=false"));
+        assert!(is_bzlmod_enabled("release 9.4.0", ""));
+        assert!(is_bzlmod_enabled("release 9.4.0", "enable_bzlmod=false"));
+        assert!(is_bzlmod_enabled("release 10.0.0", ""));
+        assert!(is_bzlmod_enabled("release 10.0.0", "enable_bzlmod=false"));
+        assert!(is_bzlmod_enabled("development (@abc)", ""));
+        assert!(!is_bzlmod_enabled(
+            "development (@abc)",
+            "enable_bzlmod=false"
+        ));
+    }
+}

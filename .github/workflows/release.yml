@@ -31,11 +31,11 @@ jobs:
         env:
           BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
       - name: Build
-        run: bazel build -c opt ${{ matrix.target.name == 'linux-aarch64' && '--platforms @zig_sdk//platform:linux_arm64' || '' }} //crates/starpls
+        run: bazel build -c opt ${{ matrix.target.name == 'linux-aarch64' && '--platforms @zig_sdk//platform:linux_arm64' || '' }} //crates/pesto
       - uses: actions/upload-artifact@v4
         with:
-          name: starpls-${{ matrix.target.name }}
-          path: bazel-bin/crates/starpls/starpls
+          name: pesto-${{ matrix.target.name }}
+          path: bazel-bin/crates/pesto/pesto
 
   build-windows:
     name: Build (Windows)
@@ -53,11 +53,11 @@ jobs:
         env:
           BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
       - name: Build
-        run: bazel build -c opt //crates/starpls
+        run: bazel build -c opt //crates/pesto
       - uses: actions/upload-artifact@v4
         with:
-          name: starpls-windows-amd64
-          path: bazel-bin/crates/starpls/starpls.exe
+          name: pesto-windows-amd64
+          path: bazel-bin/crates/pesto/pesto.exe
 
   release:
     name: Release
@@ -70,25 +70,25 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-          pattern: starpls-*
+          pattern: pesto-*
       - name: Prepare release artifacts
         run: |
           mkdir -p release
-          mv artifacts/starpls-linux-aarch64/starpls release/starpls-linux-aarch64
-          mv artifacts/starpls-linux-amd64/starpls release/starpls-linux-amd64
-          mv artifacts/starpls-darwin-amd64/starpls release/starpls-darwin-amd64
-          mv artifacts/starpls-darwin-arm64/starpls release/starpls-darwin-arm64
-          mv artifacts/starpls-windows-amd64/starpls.exe release/starpls-windows-amd64.exe
-          chmod +x release/starpls-*
+          mv artifacts/pesto-linux-aarch64/pesto release/pesto-linux-aarch64
+          mv artifacts/pesto-linux-amd64/pesto release/pesto-linux-amd64
+          mv artifacts/pesto-darwin-amd64/pesto release/pesto-darwin-amd64
+          mv artifacts/pesto-darwin-arm64/pesto release/pesto-darwin-arm64
+          mv artifacts/pesto-windows-amd64/pesto.exe release/pesto-windows-amd64.exe
+          chmod +x release/pesto-*
 
           # Also create archives for usage by installation methods like Homebrew.
           # Eventually, we'll remove the non-zipped binaries above.
           cd release
-          cp starpls-linux-aarch64 starpls && tar -czvf starpls-linux-aarch64.tar.gz starpls && rm starpls
-          cp starpls-linux-amd64 starpls && tar -czvf starpls-linux-amd64.tar.gz starpls && rm starpls
-          cp starpls-darwin-amd64 starpls && tar -czvf starpls-darwin-amd64.tar.gz starpls && rm starpls
-          cp starpls-darwin-arm64 starpls && tar -czvf starpls-darwin-arm64.tar.gz starpls && rm starpls
-          cp starpls-windows-amd64.exe starpls.exe && zip starpls-windows-amd64.zip starpls.exe && rm starpls.exe
+          cp pesto-linux-aarch64 pesto && tar -czvf pesto-linux-aarch64.tar.gz pesto && rm pesto
+          cp pesto-linux-amd64 pesto && tar -czvf pesto-linux-amd64.tar.gz pesto && rm pesto
+          cp pesto-darwin-amd64 pesto && tar -czvf pesto-darwin-amd64.tar.gz pesto && rm pesto
+          cp pesto-darwin-arm64 pesto && tar -czvf pesto-darwin-arm64.tar.gz pesto && rm pesto
+          cp pesto-windows-amd64.exe pesto.exe && zip pesto-windows-amd64.zip pesto.exe && rm pesto.exe
       - name: Show release artifacts
         run: find release
       - name: Create release

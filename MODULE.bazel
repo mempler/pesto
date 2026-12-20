@@ -1,4 +1,4 @@
-module(name = "starpls")
+module(name = "pesto")
 
 bazel_dep(name = "aspect_rules_js", version = "3.6.1")
 bazel_dep(name = "aspect_rules_swc", version = "2.7.6")
@@ -29,25 +29,26 @@ crate = use_extension(
     "crate",
 )
 crate.from_cargo(
-    name = "starpls_crates",
+    name = "pesto_crates",
     cargo_lockfile = "Cargo.lock",
     manifests = [
         "//:Cargo.toml",
-        "//crates/starpls:Cargo.toml",
-        "//crates/starpls_bazel:Cargo.toml",
-        "//crates/starpls_common:Cargo.toml",
-        "//crates/starpls_hir:Cargo.toml",
-        "//crates/starpls_ide:Cargo.toml",
-        "//crates/starpls_intern:Cargo.toml",
-        "//crates/starpls_lexer:Cargo.toml",
-        "//crates/starpls_parser:Cargo.toml",
-        "//crates/starpls_syntax:Cargo.toml",
-        "//crates/starpls_test_util:Cargo.toml",
+        "//crates/pesto:Cargo.toml",
+        "//crates/pesto_bazel:Cargo.toml",
+        "//crates/pesto_common:Cargo.toml",
+        "//crates/pesto_hir:Cargo.toml",
+        "//crates/pesto_ide:Cargo.toml",
+        "//crates/pesto_intern:Cargo.toml",
+        "//crates/pesto_lexer:Cargo.toml",
+        "//crates/pesto_parser:Cargo.toml",
+        "//crates/pesto_syntax:Cargo.toml",
+        "//crates/pesto_test_util:Cargo.toml",
         "//vendor/runfiles:Cargo.toml",
         "//xtask:Cargo.toml",
     ],
 )
-use_repo(crate, crates = "starpls_crates")
+use_repo(crate, crates = "pesto_crates")
+
 crate.annotation(
     crate = "protoc-gen-prost",
     gen_binaries = ["protoc-gen-prost"],

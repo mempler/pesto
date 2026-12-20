@@ -9,12 +9,12 @@ export type CommandFactory = (ctx: Context) => (...args: any[]) => unknown;
 
 function showVersion() {
   return () => {
-    vscode.window.showInformationMessage('starpls, v0.1.0');
+    vscode.window.showInformationMessage('pesto, v0.1.0');
   };
 }
 
 function showHir(ctx: Context) {
-  const hirScheme = 'starpls-hir';
+  const hirScheme = 'pesto-hir';
   const hirUri = vscode.Uri.parse(`${hirScheme}://hir/hir`);
 
   const hirProvider = new class implements vscode.TextDocumentContentProvider {
@@ -30,7 +30,7 @@ function showHir(ctx: Context) {
       if (!ctx.activeStarlarkTextEditor) {
         return;
       }
-      return ctx.client.sendRequest('starpls/showHir', {
+      return ctx.client.sendRequest('pesto/showHir', {
         textDocument: {
           uri: ctx.activeStarlarkTextEditor.document.uri.toString(),
         },
@@ -63,7 +63,7 @@ function showHir(ctx: Context) {
 
 function showSyntaxTree(ctx: Context) {
   // Define and register a content provider for the syntax tree viewer.
-  const syntaxTreeScheme = 'starpls-syntax-tree';
+  const syntaxTreeScheme = 'pesto-syntax-tree';
   const syntaxTreeUri = vscode.Uri.parse(`${syntaxTreeScheme}://syntaxtree/tree.rast`);
 
   const syntaxTreeProvider = new class implements vscode.TextDocumentContentProvider {
@@ -79,7 +79,7 @@ function showSyntaxTree(ctx: Context) {
       if (!ctx.activeStarlarkTextEditor) {
         return;
       }
-      return ctx.client.sendRequest('starpls/showSyntaxTree', {
+      return ctx.client.sendRequest('pesto/showSyntaxTree', {
         textDocument: {
           uri: ctx.activeStarlarkTextEditor.document.uri.toString(),
         },
@@ -118,10 +118,10 @@ function runBazelCommand(subcommand: 'build' | 'test') {
     if (!label) {
       return;
     }
-    const config = vscode.workspace.getConfiguration('starpls');
+    const config = vscode.workspace.getConfiguration('pesto');
     const bazelPath = config.get<string>('bazelPath') || 'bazel';
-    const terminal = vscode.window.terminals.find((t) => t.name === 'starpls Bazel')
-      ?? vscode.window.createTerminal('starpls Bazel');
+    const terminal = vscode.window.terminals.find((t) => t.name === 'pesto Bazel')
+      ?? vscode.window.createTerminal('pesto Bazel');
     terminal.show(true);
     terminal.sendText(`${bazelPath} ${subcommand} ${label}`);
   };
@@ -151,11 +151,11 @@ function debugBazelTarget() {
 
 export default function createCommandFactories(): Record<string, CommandFactory> {
   return {
-    'starpls.showHir': showHir,
-    'starpls.showSyntaxTree': showSyntaxTree,
-    'starpls.showVersion': showVersion,
-    'starpls.bazelBuild': () => runBazelCommand('build'),
-    'starpls.bazelTest': () => runBazelCommand('test'),
-    'starpls.bazelDebug': debugBazelTarget,
+    'pesto.showHir': showHir,
+    'pesto.showSyntaxTree': showSyntaxTree,
+    'pesto.showVersion': showVersion,
+    'pesto.bazelBuild': () => runBazelCommand('build'),
+    'pesto.bazelTest': () => runBazelCommand('test'),
+    'pesto.bazelDebug': debugBazelTarget,
   };
 }

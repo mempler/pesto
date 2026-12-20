@@ -1118,6 +1118,148 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "pesto"
+version = "0.1.22"
+dependencies = [
+ "annotate-snippets",
+ "anstream",
+ "anyhow",
+ "clap",
+ "crossbeam-channel",
+ "dashmap 6.2.1",
+ "env_logger",
+ "indexmap",
+ "line-index",
+ "log",
+ "lsp-server",
+ "lsp-types",
+ "parking_lot 0.13.0",
+ "pesto_bazel",
+ "pesto_common",
+ "pesto_ide",
+ "pesto_syntax",
+ "rayon",
+ "rustc-hash 2.1.5",
+ "serde",
+ "serde_json",
+ "url",
+ "walkdir",
+]
+
+[[package]]
+name = "pesto_bazel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "parking_lot 0.13.0",
+ "prost",
+ "prost-build",
+ "prost-types",
+ "protoc-gen-prost",
+ "protoc-gen-tonic",
+ "serde",
+ "serde_json",
+ "tonic",
+]
+
+[[package]]
+name = "pesto_common"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "pesto_bazel",
+ "pesto_syntax",
+ "salsa-2022",
+]
+
+[[package]]
+name = "pesto_hir"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crossbeam",
+ "dashmap 6.2.1",
+ "either",
+ "expect-test",
+ "id-arena",
+ "itertools 0.16.0",
+ "parking_lot 0.13.0",
+ "pesto_bazel",
+ "pesto_common",
+ "pesto_intern",
+ "pesto_syntax",
+ "pesto_test_util",
+ "rustc-hash 2.1.5",
+ "salsa-2022",
+ "smallvec",
+ "smol_str",
+]
+
+[[package]]
+name = "pesto_ide"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dashmap 6.2.1",
+ "expect-test",
+ "memchr",
+ "pesto_bazel",
+ "pesto_common",
+ "pesto_hir",
+ "pesto_syntax",
+ "pesto_test_util",
+ "rustc-hash 2.1.5",
+ "salsa-2022",
+ "unindent",
+]
+
+[[package]]
+name = "pesto_intern"
+version = "0.1.0"
+dependencies = [
+ "dashmap 6.2.1",
+ "hashbrown 0.14.5",
+ "rustc-hash 2.1.5",
+ "triomphe",
+]
+
+[[package]]
+name = "pesto_lexer"
+version = "0.1.0"
+dependencies = [
+ "expect-test",
+]
+
+[[package]]
+name = "pesto_parser"
+version = "0.1.0"
+dependencies = [
+ "drop_bomb",
+ "expect-test",
+ "pesto_lexer",
+ "runfiles",
+]
+
+[[package]]
+name = "pesto_syntax"
+version = "0.1.0"
+dependencies = [
+ "line-index",
+ "pesto_lexer",
+ "pesto_parser",
+ "rowan",
+]
+
+[[package]]
+name = "pesto_test_util"
+version = "0.1.0"
+dependencies = [
+ "pesto_bazel",
+ "pesto_syntax",
+]
+
+[[package]]
 name = "petgraph"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1562,148 +1704,6 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
-
-[[package]]
-name = "starpls"
-version = "0.1.22"
-dependencies = [
- "annotate-snippets",
- "anstream",
- "anyhow",
- "clap",
- "crossbeam-channel",
- "dashmap 6.2.1",
- "env_logger",
- "indexmap",
- "line-index",
- "log",
- "lsp-server",
- "lsp-types",
- "parking_lot 0.13.0",
- "rayon",
- "rustc-hash 2.1.5",
- "serde",
- "serde_json",
- "starpls_bazel",
- "starpls_common",
- "starpls_ide",
- "starpls_syntax",
- "url",
- "walkdir",
-]
-
-[[package]]
-name = "starpls_bazel"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "parking_lot 0.13.0",
- "prost",
- "prost-build",
- "prost-types",
- "protoc-gen-prost",
- "protoc-gen-tonic",
- "serde",
- "serde_json",
- "tonic",
-]
-
-[[package]]
-name = "starpls_common"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "salsa-2022",
- "starpls_bazel",
- "starpls_syntax",
-]
-
-[[package]]
-name = "starpls_hir"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "crossbeam",
- "dashmap 6.2.1",
- "either",
- "expect-test",
- "id-arena",
- "itertools 0.16.0",
- "parking_lot 0.13.0",
- "rustc-hash 2.1.5",
- "salsa-2022",
- "smallvec",
- "smol_str",
- "starpls_bazel",
- "starpls_common",
- "starpls_intern",
- "starpls_syntax",
- "starpls_test_util",
-]
-
-[[package]]
-name = "starpls_ide"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dashmap 6.2.1",
- "expect-test",
- "memchr",
- "rustc-hash 2.1.5",
- "salsa-2022",
- "starpls_bazel",
- "starpls_common",
- "starpls_hir",
- "starpls_syntax",
- "starpls_test_util",
- "unindent",
-]
-
-[[package]]
-name = "starpls_intern"
-version = "0.1.0"
-dependencies = [
- "dashmap 6.2.1",
- "hashbrown 0.14.5",
- "rustc-hash 2.1.5",
- "triomphe",
-]
-
-[[package]]
-name = "starpls_lexer"
-version = "0.1.0"
-dependencies = [
- "expect-test",
-]
-
-[[package]]
-name = "starpls_parser"
-version = "0.1.0"
-dependencies = [
- "drop_bomb",
- "expect-test",
- "runfiles",
- "starpls_lexer",
-]
-
-[[package]]
-name = "starpls_syntax"
-version = "0.1.0"
-dependencies = [
- "line-index",
- "rowan",
- "starpls_lexer",
- "starpls_parser",
-]
-
-[[package]]
-name = "starpls_test_util"
-version = "0.1.0"
-dependencies = [
- "starpls_bazel",
- "starpls_syntax",
-]
 
 [[package]]
 name = "strsim"

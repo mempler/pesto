@@ -1,5 +1,5 @@
-# Starpls
-`starpls` is a language server for [Starlark](https://github.com/bazelbuild/starlark), the configuration language used by Bazel and Buck2.
+# Pesto
+**Pesto** is a language server (LSP) for Bazel's [Starlark](https://github.com/bazelbuild/starlark) (`BUILD`, `MODULE.bazel`, and `.bzl` files), offering type inference, autocomplete, go-to-definition, and diagnostics for Bazel workspaces. Forked from [`starpls`](https://github.com/withered-magic/starpls), Pesto is dedicated exclusively to Bazel.
 
 ## Installation
 
@@ -7,25 +7,19 @@
 
 Make sure you have at least the [0.10.0](https://github.com/bazelbuild/vscode-bazel/releases/tag/0.10.0) version of the [vscode-bazel](https://github.com/bazelbuild/vscode-bazel) extension installed, as it adds support for launching a language server.
 
-If you're on a Mac with Apple Silicon, then you can install `starpls` with Homebrew and skip ahead to the section about configuring VSCode:
+You can grab a release from the [releases page](https://github.com/mempler/pesto/releases). Make sure to download the appropriate version for your OS and architecture! After downloading the binary, make sure to adjust its permissions to make it executable, e.g.
 
 ```sh
-brew install withered-magic/brew/starpls
-```
-
-Otherwise, you can grab a release from the [releases page](https://github.com/withered-magic/starpls/releases). Make sure to download the appropriate version for your OS and architecture! After downloading the binary, make sure to adjust its permissions to make it executable, e.g.
-
-```sh
-chmod +x starpls-darwin-arm64
+chmod +x pesto-darwin-arm64
 ```
 
 Additionally, on Mac OS, you may see an error similar to
 
 ```
-“starpls-darwin-arm64” can’t be opened because Apple cannot check it for malicious software.
+“pesto-darwin-arm64” can’t be opened because Apple cannot check it for malicious software.
 ```
 
-To fix this, click `Show in Finder`, then right-click on the `starpls-darwin-arm64` executable, click `Open`, and select `Open` in the warning that comes up. This will cause the `com.apple.quarantine` xattr to be removed from the executable and will stop the warning from appearing further.
+To fix this, click `Show in Finder`, then right-click on the `pesto-darwin-arm64` executable, click `Open`, and select `Open` in the warning that comes up. This will cause the `com.apple.quarantine` xattr to be removed from the executable and will stop the warning from appearing further.
 
 Either way, at this point you can put the executable somewhere on your `$PATH`.
 
@@ -33,30 +27,30 @@ Once done, add the following to your VSCode configuration and reload VSCode for 
 
 ```json
 {
-  "bazel.lsp.command": "starpls"
+  "bazel.lsp.command": "pesto"
 }
 ```
 
-Experimental features are enabled through flags on the `starpls server` subcommand. For example:
+Experimental features are enabled through flags on the `pesto server` subcommand. For example:
 
 ```jsonc
 {
-    "bazel.lsp.command": "starpls",
+    "bazel.lsp.command": "pesto",
     // Note the first argument is "server", which is required because the flags exist only
-    // on the "starpls server" subcommand (and not the top-level "starpls" command).
+    // on the "pesto server" subcommand (and not the top-level "pesto" command).
     "bazel.lsp.args": ["server", "--experimental_infer_ctx_attributes"]
 }
 ```
 
-Note: If you don't put `starpls` directly on the `$PATH`, then for `bazel.lsp.command` you'll have to specify the absolute path to the `starpls` executable instead. Additionally, if your VSCode setup also has any tasks that run Bazel commands on open, those might temporarily block the server from starting up because of the Bazel lock; the server will still spin up once it is able to acquire the lock.
+Note: If you don't put `pesto` directly on the `$PATH`, then for `bazel.lsp.command` you'll have to specify the absolute path to the `pesto` executable instead. Additionally, if your VSCode setup also has any tasks that run Bazel commands on open, those might temporarily block the server from starting up because of the Bazel lock; the server will still spin up once it is able to acquire the lock.
 
-Alternatively, you can build `starpls` with Bazel:
+Alternatively, you can build `pesto` with Bazel:
 
 ```
-bazel run -c opt //editors/code:copy_starpls
+bazel run -c opt //editors/code:copy_pesto
 ```
 
-This builds the executable and copies it to `<repository_root>/editors/code/bin/starpls`. From there, you can add it to the `$PATH` or copy it to a different directory, remembering to update the extension settings as detailed above.
+This builds the executable and copies it to `<repository_root>/editors/code/bin/pesto`. From there, you can add it to the `$PATH` or copy it to a different directory, remembering to update the extension settings as detailed above.
 
 ### Zed
 
@@ -87,7 +81,7 @@ then you'll get autocomplete suggestions for the attributes on `ctx`, like `ctx.
 
 ## Experimental features
 
-Starpls has a number of experimental features that can be enabled via command-line arguments:
+Pesto has a number of experimental features that can be enabled via command-line arguments:
 
 ### `--experimental_infer_ctx_attributes`
 
@@ -186,7 +180,7 @@ my_rule(
 
 ## Development
 
-`starpls` currently requires a nightly build of Rust, due to usage of `trait_upcasting` as specified by [RFC3324](https://rust-lang.github.io/rfcs/3324-dyn-upcasting.html).
+`pesto` currently requires a nightly build of Rust, due to usage of `trait_upcasting` as specified by [RFC3324](https://rust-lang.github.io/rfcs/3324-dyn-upcasting.html).
 
 ### Prerequisites
 
@@ -209,5 +203,6 @@ Steps to get up and running:
 
 ## Acknowledgements
 
-- `starpls` is heavily based on the [rust-analyzer](https://github.com/rust-lang/rust-analyzer/tree/master) codebase; one might consider it a vastly simplified version of rust-analyzer that works on Starlark files! As such, major thanks to the rust-analyzer team, especially [Aleksey Kladov](https://matklad.github.io/), whose [Explaining rust-analyzer](https://www.youtube.com/playlist?list=PLhb66M_x9UmrqXhQuIpWC5VgTdrGxMx3y) series on YouTube proved invaluable as a learning resource!
-- `starpls`'s mechanism for carrying out type inference is heavily derived from that of [Pyright](https://github.com/microsoft/pyright).
+- `pesto` is forked from [`starpls`](https://github.com/withered-magic/starpls).
+- The original `starpls` codebase is heavily based on [rust-analyzer](https://github.com/rust-lang/rust-analyzer/tree/master); one might consider it a vastly simplified version of rust-analyzer that works on Starlark files! As such, major thanks to the rust-analyzer team, especially [Aleksey Kladov](https://matklad.github.io/), whose [Explaining rust-analyzer](https://www.youtube.com/playlist?list=PLhb66M_x9UmrqXhQuIpWC5VgTdrGxMx3y) series on YouTube proved invaluable as a learning resource!
+- `pesto`'s mechanism for carrying out type inference is heavily derived from that of [Pyright](https://github.com/microsoft/pyright).

@@ -1,0 +1,28 @@
+load("@crates//:defs.bzl", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+rust_library(
+    name = "pesto_hir",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = {
+        "@crates//:salsa": "salsa",
+    },
+    deps = all_crate_deps() + [
+        "//crates/pesto_bazel",
+        "//crates/pesto_common",
+        "//crates/pesto_intern",
+        "//crates/pesto_syntax",
+        "//crates/pesto_test_util",
+    ],
+)
+
+rust_test(
+    name = "pesto_hir_test",
+    aliases = {
+        "@crates//:salsa": "salsa",
+    },
+    crate = ":pesto_hir",
+    deps = all_crate_deps(normal_dev = True),
+)

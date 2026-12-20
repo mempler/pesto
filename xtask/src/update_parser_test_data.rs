@@ -112,7 +112,7 @@ fn add_tests_from_comment_blocks(
 pub(crate) fn run(filters: &[String]) -> anyhow::Result<()> {
     let update_patterns: HashSet<String> = filters.iter().cloned().collect::<HashSet<_>>();
     let mut tests: HashMap<String, Test> = HashMap::new();
-    let source_dir = project_root().join("crates/starpls_parser/src/grammar");
+    let source_dir = project_root().join("crates/pesto_parser/src/grammar");
 
     // Collect tests from all `*.rs` files in the `src` directory.
     for entry in fs::read_dir(source_dir)? {
@@ -131,7 +131,7 @@ pub(crate) fn run(filters: &[String]) -> anyhow::Result<()> {
     }
 
     // Create the `test_data/ok` and `test_data/err` directories.
-    let test_data_dir = project_root().join("crates/starpls_parser/test_data");
+    let test_data_dir = project_root().join("crates/pesto_parser/test_data");
     let ok_dir = &test_data_dir.join("ok");
     let err_dir = &test_data_dir.join("err");
     fs::create_dir_all(ok_dir)?;

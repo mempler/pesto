@@ -47,7 +47,7 @@ export class Context {
     const disposable = vscode.debug.registerDebugAdapterDescriptorFactory('starlark', {
       createDebugAdapterDescriptor: async () => {
         const serverPath = await this.ensureServerInstalled();
-        const config = vscode.workspace.getConfiguration('starpls');
+        const config = vscode.workspace.getConfiguration('pesto');
         const bazelPath = config.get<string>('bazelPath');
         const args = ['dap'];
         if (bazelPath) {
@@ -73,7 +73,7 @@ export class Context {
     const serverPath = await this.ensureServerInstalled();
 
     // Build CLI arguments from VS Code configuration.
-    const config = vscode.workspace.getConfiguration('starpls');
+    const config = vscode.workspace.getConfiguration('pesto');
     const args: string[] = ['server'];
     const bazelPath = config.get<string>('bazelPath');
     if (bazelPath) {
@@ -118,18 +118,18 @@ export class Context {
     };
 
     return this._client = new LanguageClient(
-      'starpls',
-      'Starlark Language Server',
+      'pesto',
+      'Pesto (Bazel Starlark Language Server)',
       serverOptions,
       clientOptions,
     );
   }
 
   private async ensureServerInstalled(): Promise<string> {
-    const config = vscode.workspace.getConfiguration('starpls');
+    const config = vscode.workspace.getConfiguration('pesto');
     const configuredPath = config.get<string>('serverPath');
-    const defaultServerPath = path.join(this.extensionContext.extensionPath, '/bin/starpls');
-    const serverPath = process.env.__STARPLS_SERVER_DEBUG
+    const defaultServerPath = path.join(this.extensionContext.extensionPath, '/bin/pesto');
+    const serverPath = process.env.__PESTO_SERVER_DEBUG
       || configuredPath
       || defaultServerPath;
     console.log('context: using server executable at %s', serverPath);

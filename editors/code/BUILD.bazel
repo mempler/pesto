@@ -43,9 +43,9 @@ write_source_files(
 )
 
 write_source_file(
-    name = "copy_starpls",
+    name = "copy_pesto",
     diff_test = False,
     executable = True,
-    in_file = "//crates/starpls",
-    out_file = "bin/starpls",
+    in_file = "//crates/pesto",
+    out_file = "bin/pesto",
 )
