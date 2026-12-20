@@ -7,7 +7,10 @@ use pesto_syntax::TextRange;
 use pesto_syntax::TextSize;
 use rustc_hash::FxHashMap;
 
-use crate::def::scope::module_scopes;
+use crate::Db;
+use crate::Name;
+use crate::def::ExprId;
+use crate::def::ModuleSourceMap;
 use crate::def::scope::ExecutionScopeId;
 use crate::def::scope::FunctionDef;
 use crate::def::scope::LoadItemDef;
@@ -17,14 +20,11 @@ use crate::def::scope::ScopeHirId;
 use crate::def::scope::ScopeId;
 use crate::def::scope::Scopes;
 use crate::def::scope::VariableDef;
-use crate::def::ExprId;
-use crate::def::ModuleSourceMap;
+use crate::def::scope::module_scopes;
 use crate::source_map;
-use crate::typeck::builtins::builtin_globals;
 use crate::typeck::builtins::APIGlobals;
+use crate::typeck::builtins::builtin_globals;
 use crate::typeck::intrinsics::intrinsic_functions;
-use crate::Db;
-use crate::Name;
 
 /// Resolves things like variables, function definition, etc. For now this is implemented as a simple list
 /// of "module" scopes that hold variable declarations, but will need to be updated later to support other
@@ -46,9 +46,9 @@ pub(crate) enum Export {
 impl From<Export> for ScopeDef {
     fn from(value: Export) -> Self {
         match value {
-            Export::Variable(def) => ScopeDef::Variable(def),
-            Export::Function(func) => ScopeDef::Function(func),
-            Export::LoadItem(def) => ScopeDef::LoadItem(def),
+            Export::Variable(def) => Self::Variable(def),
+            Export::Function(func) => Self::Function(func),
+            Export::LoadItem(def) => Self::LoadItem(def),
         }
     }
 }
@@ -125,18 +125,17 @@ impl<'a> Resolver<'a> {
     }
 
     pub(crate) fn resolve_name_in_prelude_or_builtins(&self, name: &Name) -> Option<ScopeDef> {
-        let mut def = None;
-
         // Check prelude if this is a BUILD file.
-        if self.file.api_context(self.db) == APIContext::Build {
-            def = self
-                .db
+        let def = if self.file.api_context(self.db) == APIContext::Build {
+            self.db
                 .get_bazel_prelude_file()
                 .and_then(|prelude_file_id| {
                     let prelude_file = self.db.get_file(prelude_file_id)?;
                     Self::new_for_module(self.db, prelude_file).resolve_name_from_prelude(name)
                 })
-        }
+        } else {
+            None
+        };
 
         // Otherwise, check the builtins scope.
         def.or_else(|| {
@@ -193,42 +192,40 @@ impl<'a> Resolver<'a> {
         let mut names = self.module_names();
 
         // Add names from Starlark intrinsics.
-        for (key, func) in intrinsic_functions(self.db).functions(self.db).iter() {
+        for (key, func) in intrinsic_functions(self.db).functions(self.db) {
             names.insert(key.clone(), ScopeDef::IntrinsicFunction(*func));
         }
 
         let api_context = self.file.api_context(self.db);
 
         // If this is a BUILD file, add names from the prelude.
-        if api_context == APIContext::Build && !self.file.is_external(self.db) {
-            if let Some(prelude_file) = self
+        if api_context == APIContext::Build
+            && !self.file.is_external(self.db)
+            && let Some(prelude_file) = self
                 .db
                 .get_bazel_prelude_file()
                 .and_then(|prelude_file_id| self.db.get_file(prelude_file_id))
-            {
-                let prelude_resolver = Resolver::new_for_module(self.db, prelude_file);
-                names.extend(
-                    prelude_resolver
-                        .module_defs(false)
-                        .into_iter()
-                        .filter(|(_, def)| {
-                            matches!(
-                                def,
-                                ScopeDef::Variable(_)
-                                    | ScopeDef::Function(_)
-                                    | ScopeDef::LoadItem(_)
-                            )
-                        }),
-                );
-            }
+        {
+            let prelude_resolver = Resolver::new_for_module(self.db, prelude_file);
+            names.extend(
+                prelude_resolver
+                    .module_defs(false)
+                    .into_iter()
+                    .filter(|(_, def)| {
+                        matches!(
+                            def,
+                            ScopeDef::Variable(_) | ScopeDef::Function(_) | ScopeDef::LoadItem(_)
+                        )
+                    }),
+            );
         }
 
         // Add names from builtins, taking the current Bazel API context into account.
         let mut add_builtins = |api_globals: &APIGlobals| {
-            for (name, func) in api_globals.functions.iter() {
+            for (name, func) in &api_globals.functions {
                 names.insert(Name::from_str(name), ScopeDef::BuiltinFunction(*func));
             }
-            for (name, type_ref) in api_globals.variables.iter() {
+            for (name, type_ref) in &api_globals.variables {
                 names.insert(
                     Name::from_str(name),
                     ScopeDef::BuiltinVariable(type_ref.clone()),
@@ -263,14 +260,14 @@ impl<'a> Resolver<'a> {
     pub(crate) fn module_defs(&self, filter_unexported: bool) -> FxHashMap<Name, ScopeDef> {
         let mut names = FxHashMap::default();
         for scope in self.scopes() {
-            for (name, def) in scope.defs.iter() {
+            for (name, def) in &scope.defs {
                 if (filter_unexported && name.as_str().starts_with('_')) || name.is_missing() {
                     continue;
                 }
-                if let Entry::Vacant(entry) = names.entry(name.clone()) {
-                    if let Some(def) = def.first().cloned() {
-                        entry.insert(def);
-                    }
+                if let Entry::Vacant(entry) = names.entry(name.clone())
+                    && let Some(def) = def.first().cloned()
+                {
+                    entry.insert(def);
                 }
             }
         }

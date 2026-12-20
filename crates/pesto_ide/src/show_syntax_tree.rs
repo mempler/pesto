@@ -1,6 +1,6 @@
-use pesto_common::parse;
 use pesto_common::Db as _;
 use pesto_common::FileId;
+use pesto_common::parse;
 
 use crate::Database;
 

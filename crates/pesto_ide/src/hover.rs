@@ -9,18 +9,18 @@ use pesto_hir::Param;
 use pesto_hir::ScopeDef;
 use pesto_hir::Semantics;
 use pesto_hir::Type;
+use pesto_syntax::SyntaxKind::*;
+use pesto_syntax::T;
+use pesto_syntax::TextRange;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstToken;
 use pesto_syntax::ast::{self};
-use pesto_syntax::SyntaxKind::*;
-use pesto_syntax::TextRange;
-use pesto_syntax::T;
 
+use crate::Database;
+use crate::FilePosition;
 use crate::build_targets;
 use crate::bzlmod;
 use crate::util::pick_best_token;
-use crate::Database;
-use crate::FilePosition;
 
 mod docs;
 pub(crate) mod format;
@@ -128,15 +128,13 @@ pub(crate) fn hover(db: &Database, FilePosition { file_id, pos }: FilePosition) 
                 writeln!(text, "**Tags**: {}", tags.join(", ")).ok()?;
             }
         }
-        if name_text == "glob" {
-            if let Some(call) = expr.syntax().parent().and_then(ast::CallExpr::cast) {
-                if let Some(pkg_dir) = db.resolve_package_dir(file_id) {
-                    if let Some(preview) = format_glob_preview(&pkg_dir, &call) {
-                        append_body_separator(&mut text);
-                        text.push_str(preview.trim_start());
-                    }
-                }
-            }
+        if name_text == "glob"
+            && let Some(call) = expr.syntax().parent().and_then(ast::CallExpr::cast)
+            && let Some(pkg_dir) = db.resolve_package_dir(file_id)
+            && let Some(preview) = format_glob_preview(&pkg_dir, &call)
+        {
+            append_body_separator(&mut text);
+            text.push_str(preview.trim_start());
         }
         return Some(make_hover(text, tok_range));
     } else if let Some(name) = ast::Name::cast(parent.clone()) {
@@ -190,8 +188,7 @@ pub(crate) fn hover(db: &Database, FilePosition { file_id, pos }: FilePosition) 
             let param_name = param
                 .name(db)
                 .as_ref()
-                .map(|name| name.as_str().to_string())
-                .unwrap_or_default();
+                .map_or_default(|name| name.as_str().to_string());
             return Some(make_hover(
                 format_param_hover(db, &param_name, &param, &ty),
                 tok_range,
@@ -280,53 +277,51 @@ pub(crate) fn hover(db: &Database, FilePosition { file_id, pos }: FilePosition) 
             writeln!(text, "**Exports**: {}{}", shown.join(", "), suffix).ok()?;
         }
         return Some(make_hover(text, tok_range));
-    } else if let Some(lit) = ast::LiteralExpr::cast(parent) {
-        if let ast::LiteralKind::String(str_tok) = lit.kind() {
-            if bzlmod::is_module_file(db, file_id) {
-                if let Some(hover) =
-                    hover_module_bazel(db, file_id, &parse.syntax(db), &lit, str_tok.clone())
-                {
-                    return Some(hover);
-                }
-            }
-            let value = str_tok.value()?;
-            let current_pkg = db.resolve_build_file(file_id).unwrap_or_default();
-            let (pkg, target_name) = build_targets::parse_workspace_label(&value, &current_pkg)?;
-            let (target, visibility) =
-                build_targets::find_target_in_workspace(db, &pkg, &target_name)?;
-            let mut text = format!(
-                "```python\n(target) //{}:{}\n{}(name = \"{}\")\n```\n",
-                pkg, target.name, target.rule_kind, target.name
-            );
-            let mut has_meta = false;
-            if !visibility.is_empty() {
-                append_body_separator(&mut text);
-                has_meta = true;
-                let vis_str = visibility
-                    .iter()
-                    .map(|v| format!("`{}`", v))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                writeln!(text, "- **Visibility**: {}", vis_str).ok()?;
-            }
-            let mut stats = Vec::new();
-            if let Some(srcs) = target.srcs_count {
-                stats.push(format!("Sources: {}", srcs));
-            }
-            if let Some(deps) = target.deps_count {
-                stats.push(format!("Dependencies: {}", deps));
-            }
-            if !stats.is_empty() {
-                if !has_meta {
-                    append_body_separator(&mut text);
-                }
-                writeln!(text, "- {}", stats.join(" · ")).ok()?;
-            }
-            if let Some(doc) = target.leading_doc {
-                append_doc_section(&mut text, &doc);
-            }
-            return Some(make_hover(text, str_tok.syntax().text_range()));
+    } else if let Some(lit) = ast::LiteralExpr::cast(parent)
+        && let ast::LiteralKind::String(str_tok) = lit.kind()
+    {
+        if bzlmod::is_module_file(db, file_id)
+            && let Some(hover) =
+                hover_module_bazel(db, file_id, &parse.syntax(db), &lit, str_tok.clone())
+        {
+            return Some(hover);
         }
+        let value = str_tok.value()?;
+        let current_pkg = db.resolve_build_file(file_id).unwrap_or_default();
+        let (pkg, target_name) = build_targets::parse_workspace_label(&value, &current_pkg)?;
+        let (target, visibility) = build_targets::find_target_in_workspace(db, &pkg, &target_name)?;
+        let mut text = format!(
+            "```python\n(target) //{}:{}\n{}(name = \"{}\")\n```\n",
+            pkg, target.name, target.rule_kind, target.name
+        );
+        let mut has_meta = false;
+        if !visibility.is_empty() {
+            append_body_separator(&mut text);
+            has_meta = true;
+            let vis_str = visibility
+                .iter()
+                .map(|v| format!("`{v}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(text, "- **Visibility**: {vis_str}").ok()?;
+        }
+        let mut stats = Vec::new();
+        if let Some(srcs) = target.srcs_count {
+            stats.push(format!("Sources: {srcs}"));
+        }
+        if let Some(deps) = target.deps_count {
+            stats.push(format!("Dependencies: {deps}"));
+        }
+        if !stats.is_empty() {
+            if !has_meta {
+                append_body_separator(&mut text);
+            }
+            writeln!(text, "- {}", stats.join(" · ")).ok()?;
+        }
+        if let Some(doc) = target.leading_doc {
+            append_doc_section(&mut text, &doc);
+        }
+        return Some(make_hover(text, str_tok.syntax().text_range()));
     }
 
     None
@@ -437,8 +432,8 @@ fn hover_module_bazel(
                 bzl_file,
                 ext_name,
                 is_kw_value,
-                already_imported: _,
                 text,
+                ..
             } => {
                 let val = text.value()?.to_string();
                 let mut out = String::new();
@@ -497,7 +492,7 @@ fn hover_module_bazel(
             line.push_str(" (upgraded by MVS)");
         }
         if !res.required_by.is_empty() {
-            let parents: Vec<&str> = res.required_by.iter().take(3).map(|s| s.as_str()).collect();
+            let parents: Vec<&str> = res.required_by.iter().take(3).map(String::as_str).collect();
             let suffix = if res.required_by.len() > 3 {
                 format!(", +{} more", res.required_by.len() - 3)
             } else {
@@ -509,13 +504,13 @@ fn hover_module_bazel(
     }
 
     if let Some(meta) = &meta {
-        if let Some(ver) = declared_version.as_deref().filter(|v| !v.is_empty()) {
-            if let Some(reason) = meta.yank_reason(ver) {
-                if reason.is_empty() {
-                    writeln!(text, "- ⚠️ **Yanked** version `{ver}`").ok()?;
-                } else {
-                    writeln!(text, "- ⚠️ **Yanked** version `{ver}`: {reason}").ok()?;
-                }
+        if let Some(ver) = declared_version.as_deref().filter(|v| !v.is_empty())
+            && let Some(reason) = meta.yank_reason(ver)
+        {
+            if reason.is_empty() {
+                writeln!(text, "- ⚠️ **Yanked** version `{ver}`").ok()?;
+            } else {
+                writeln!(text, "- ⚠️ **Yanked** version `{ver}`: {reason}").ok()?;
             }
         }
         if let Some(latest) = meta.latest_non_yanked_version() {
@@ -541,7 +536,7 @@ fn hover_module_bazel(
         )
         .ok()?;
         if !meta.versions.is_empty() {
-            let recent: Vec<&str> = meta.versions.iter().take(5).map(|s| s.as_str()).collect();
+            let recent: Vec<&str> = meta.versions.iter().take(5).map(String::as_str).collect();
             writeln!(text, "- **Recent versions**: `{}`", recent.join("`, `")).ok()?;
         }
     }
@@ -626,12 +621,13 @@ fn format_param_hover(db: &Database, name: &str, param: &Param, ty: &Type) -> St
     }
     text.push_str("\n```\n");
 
-    let mut has_meta = false;
-    if param.is_rule_or_tag_attr() && param.is_mandatory(db) {
+    let has_meta = if param.is_rule_or_tag_attr() && param.is_mandatory(db) {
         append_body_separator(&mut text);
         text.push_str("*Required*\n\n");
-        has_meta = true;
-    }
+        true
+    } else {
+        false
+    };
     if let Some(doc) = param.doc(db).filter(|d| !d.is_empty()) {
         if has_meta {
             let formatted = format::format_doc_markdown(&doc);
@@ -852,10 +848,10 @@ fn format_glob_preview(pkg_dir: &Path, call: &ast::CallExpr) -> Option<String> {
             ast::Argument::Simple(s) => {
                 if pos_idx == 0 {
                     includes = s.expr().and_then(|e| string_list_arg(&e));
-                } else if pos_idx == 1 {
-                    if let Some(ex) = s.expr().and_then(|e| string_list_arg(&e)) {
-                        excludes = ex;
-                    }
+                } else if pos_idx == 1
+                    && let Some(ex) = s.expr().and_then(|e| string_list_arg(&e))
+                {
+                    excludes = ex;
                 }
                 pos_idx += 1;
             }
@@ -870,10 +866,10 @@ fn format_glob_preview(pkg_dir: &Path, call: &ast::CallExpr) -> Option<String> {
                         }
                     }
                     "exclude_directories" => {
-                        if let ast::Expression::Literal(lit) = expr {
-                            if let ast::LiteralKind::Int(n) = lit.kind() {
-                                exclude_directories = n.value().unwrap_or(1) != 0;
-                            }
+                        if let ast::Expression::Literal(lit) = expr
+                            && let ast::LiteralKind::Int(n) = lit.kind()
+                        {
+                            exclude_directories = n.value().unwrap_or(1) != 0;
                         }
                     }
                     _ => {}
@@ -886,12 +882,12 @@ fn format_glob_preview(pkg_dir: &Path, call: &ast::CallExpr) -> Option<String> {
     let includes = includes?;
     let (count, samples) =
         evaluate_glob_preview(pkg_dir, &includes, &excludes, exclude_directories)?;
-    let mut out = format!("\n**Matched files ({}):**\n", count);
+    let mut out = format!("\n**Matched files ({count}):**\n");
     if samples.is_empty() {
         out.push_str("_(none)_\n");
     } else {
         for sample in &samples {
-            writeln!(out, "- `{}`", sample).ok()?;
+            writeln!(out, "- `{sample}`").ok()?;
         }
         if count > samples.len() {
             writeln!(out, "- _...and {} more_", count - samples.len()).ok()?;
@@ -952,13 +948,13 @@ pub(crate) fn evaluate_glob_preview(
     excludes: &[String],
     exclude_directories: bool,
 ) -> Option<(usize, Vec<String>)> {
+    const MAX_ENTRIES: usize = 5_000;
     if !pkg_dir.is_dir() {
         return None;
     }
     let mut stack = vec![pkg_dir.to_path_buf()];
     let mut visited = 0usize;
     let mut matches = Vec::new();
-    const MAX_ENTRIES: usize = 5_000;
 
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -1010,8 +1006,8 @@ pub(crate) fn evaluate_glob_preview(
 
 #[cfg(test)]
 mod tests {
-    use expect_test::expect;
     use expect_test::Expect;
+    use expect_test::expect;
 
     use crate::Analysis;
     use crate::FilePosition;
@@ -1074,10 +1070,12 @@ rust_binary(
             .unwrap();
         let hover = analysis.snapshot().hover(pos).unwrap().unwrap();
         assert!(hover.contents.value.contains("(target) //lib:core"));
-        assert!(hover
-            .contents
-            .value
-            .contains("rust_library(name = \"core\")"));
+        assert!(
+            hover
+                .contents
+                .value
+                .contains("rust_library(name = \"core\")")
+        );
         assert!(hover.contents.value.contains("//visibility:public"));
         assert!(hover.contents.value.contains("Sources: 2"));
         assert!(hover.contents.value.contains("Dependencies: 1"));
@@ -1093,8 +1091,7 @@ rust_binary(
         assert!(super::glob_matches("src/?.rs", "src/a.rs"));
 
         let base = std::env::var_os("TEST_TMPDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
         let dir = base.join(format!("pesto_glob_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
@@ -1444,7 +1441,7 @@ foo(
         let (file_id, pos) = fixture.cursor_pos.unwrap();
         let hover = analysis
             .snapshot()
-            .hover(crate::FilePosition { file_id, pos })
+            .hover(FilePosition { file_id, pos })
             .unwrap()
             .expect("expected hover");
         assert!(hover.contents.value.contains("rules_rust @ 0.74.0"));
@@ -1487,7 +1484,7 @@ use_repo(rust, "rust_toolchains")
         let (file_id, pos) = fixture.cursor_pos.unwrap();
         let hover = analysis
             .snapshot()
-            .hover(crate::FilePosition { file_id, pos })
+            .hover(FilePosition { file_id, pos })
             .unwrap()
             .expect("expected use_extension hover");
         assert!(hover.contents.value.contains("rust_toolchains"));
@@ -1509,17 +1506,19 @@ use_repo(rust, "rust_$0toolchains")
         let (file_id2, pos2) = fixture2.cursor_pos.unwrap();
         let hover2 = analysis
             .snapshot()
-            .hover(crate::FilePosition {
+            .hover(FilePosition {
                 file_id: file_id2,
                 pos: pos2,
             })
             .unwrap()
             .expect("expected use_repo hover");
         assert!(hover2.contents.value.contains("(repo) @rust_toolchains"));
-        assert!(hover2
-            .contents
-            .value
-            .contains("@rules_rust//rust:extensions.bzl % rust"));
+        assert!(
+            hover2
+                .contents
+                .value
+                .contains("@rules_rust//rust:extensions.bzl % rust")
+        );
     }
 
     #[test]

@@ -3,8 +3,8 @@ use std::io::Write;
 use std::io::{self};
 
 use serde::Deserialize;
-use serde_json::json;
 use serde_json::Value;
+use serde_json::json;
 
 const MAX_DAP_CONTENT_LENGTH: usize = 64 * 1024 * 1024;
 
@@ -32,22 +32,22 @@ pub(crate) fn read_dap_message(reader: &mut impl BufRead) -> io::Result<Option<V
             break;
         }
         saw_any_header = true;
-        if let Some((name, value)) = trimmed.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                let len = value.trim().parse::<usize>().map_err(|err| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("invalid Content-Length header: {err}"),
-                    )
-                })?;
-                if len > MAX_DAP_CONTENT_LENGTH {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("DAP message too large: {len} bytes"),
-                    ));
-                }
-                content_length = Some(len);
+        if let Some((name, value)) = trimmed.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            let len = value.trim().parse::<usize>().map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid Content-Length header: {err}"),
+                )
+            })?;
+            if len > MAX_DAP_CONTENT_LENGTH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("DAP message too large: {len} bytes"),
+                ));
             }
+            content_length = Some(len);
         }
     }
 

@@ -6,10 +6,10 @@ pub use rowan::TextSize;
 pub use rowan::TokenAtOffset;
 
 pub use crate::ast::Module;
-pub use crate::parser::line_index;
-pub use crate::parser::parse_module;
 pub use crate::parser::ParseTree;
 pub use crate::parser::SyntaxError;
+pub use crate::parser::line_index;
+pub use crate::parser::parse_module;
 
 pub mod ast;
 mod parser;

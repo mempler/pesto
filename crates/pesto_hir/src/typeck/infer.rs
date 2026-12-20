@@ -1,14 +1,15 @@
 use std::sync::Arc;
 
 use either::Either;
-use pesto_common::line_index;
-use pesto_common::parse;
 use pesto_common::Diagnostic;
 use pesto_common::DiagnosticTag;
 use pesto_common::File;
 use pesto_common::FileRange;
 use pesto_common::InFile;
 use pesto_common::Severity;
+use pesto_common::line_index;
+use pesto_common::parse;
+use pesto_syntax::TextRange;
 use pesto_syntax::ast::ArithAssignOp;
 use pesto_syntax::ast::ArithOp;
 use pesto_syntax::ast::AssignOp;
@@ -19,25 +20,11 @@ use pesto_syntax::ast::BitwiseOp;
 use pesto_syntax::ast::LogicOp;
 use pesto_syntax::ast::UnaryOp;
 use pesto_syntax::ast::{self};
-use pesto_syntax::TextRange;
 use rustc_hash::FxHashSet;
-use smallvec::smallvec;
 use smallvec::SmallVec;
+use smallvec::smallvec;
 
-use crate::def::codeflow::code_flow_graph;
-use crate::def::codeflow::CodeFlowGraph;
-use crate::def::codeflow::FlowNode;
-use crate::def::codeflow::FlowNodeId;
-use crate::def::resolver::Export;
-use crate::def::resolver::Resolver;
-use crate::def::scope::module_scopes;
-use crate::def::scope::ExecutionScopeId;
-use crate::def::scope::FunctionDef;
-use crate::def::scope::LoadItemDef;
-use crate::def::scope::ParameterDef;
-use crate::def::scope::ScopeDef;
-use crate::def::scope::ScopeHirId;
-use crate::def::scope::VariableDef;
+use crate::Name;
 use crate::def::Argument;
 use crate::def::Expr;
 use crate::def::ExprId;
@@ -50,22 +37,23 @@ use crate::def::Param;
 use crate::def::ParamId;
 use crate::def::Stmt;
 use crate::def::StmtId;
+use crate::def::codeflow::CodeFlowGraph;
+use crate::def::codeflow::FlowNode;
+use crate::def::codeflow::FlowNodeId;
+use crate::def::codeflow::code_flow_graph;
+use crate::def::resolver::Export;
+use crate::def::resolver::Resolver;
+use crate::def::scope::ExecutionScopeId;
+use crate::def::scope::FunctionDef;
+use crate::def::scope::LoadItemDef;
+use crate::def::scope::ParameterDef;
+use crate::def::scope::ScopeDef;
+use crate::def::scope::ScopeHirId;
+use crate::def::scope::VariableDef;
+use crate::def::scope::module_scopes;
 use crate::display::DisplayWithDb;
 use crate::module;
 use crate::source_map;
-use crate::typeck::assign_tys;
-use crate::typeck::builtins::builtin_types;
-use crate::typeck::builtins::collect_iterable_elem_tys;
-use crate::typeck::builtins::common_attributes_query;
-use crate::typeck::call::Slot;
-use crate::typeck::call::SlotProvider;
-use crate::typeck::call::Slots;
-use crate::typeck::intrinsics::IntrinsicFunctionParam;
-use crate::typeck::intrinsics::IntrinsicTypes;
-use crate::typeck::resolve_builtin_type_ref;
-use crate::typeck::resolve_builtin_type_ref_opt;
-use crate::typeck::resolve_type_ref;
-use crate::typeck::resolve_type_ref_opt;
 use crate::typeck::CodeFlowCacheKey;
 use crate::typeck::DictLiteral;
 use crate::typeck::FileExprId;
@@ -84,17 +72,29 @@ use crate::typeck::TyData;
 use crate::typeck::TyKind;
 use crate::typeck::TypeRef;
 use crate::typeck::TypecheckCancelled;
-use crate::Name;
+use crate::typeck::assign_tys;
+use crate::typeck::builtins::builtin_types;
+use crate::typeck::builtins::collect_iterable_elem_tys;
+use crate::typeck::builtins::common_attributes_query;
+use crate::typeck::call::Slot;
+use crate::typeck::call::SlotProvider;
+use crate::typeck::call::Slots;
+use crate::typeck::intrinsics::IntrinsicFunctionParam;
+use crate::typeck::intrinsics::IntrinsicTypes;
+use crate::typeck::resolve_builtin_type_ref;
+use crate::typeck::resolve_builtin_type_ref_opt;
+use crate::typeck::resolve_type_ref;
+use crate::typeck::resolve_type_ref_opt;
 
 impl TyContext<'_> {
     fn infer_all_exprs(&mut self, file: File) {
-        for (expr, _) in module(self.db, file).exprs.iter() {
+        for (expr, _) in &module(self.db, file).exprs {
             self.infer_expr(file, expr);
         }
     }
 
     fn infer_all_params(&mut self, file: File) {
-        for (param, _) in module(self.db, file).params.iter() {
+        for (param, _) in &module(self.db, file).params {
             self.infer_param(file, param);
         }
     }
@@ -105,7 +105,7 @@ impl TyContext<'_> {
         }
 
         if !self.shared_state.options.use_code_flow_analysis {
-            for stmt in stmts.iter() {
+            for stmt in stmts {
                 self.walk_stmt(file, *stmt);
             }
             return;
@@ -121,7 +121,7 @@ impl TyContext<'_> {
             }
         };
 
-        for stmt in stmts[1..].iter() {
+        for stmt in &stmts[1..] {
             self.walk_stmt(file, *stmt);
 
             if let Either::Left(prev_flow_node) = prev_flow_node_or_unreachable {
@@ -335,10 +335,13 @@ impl TyContext<'_> {
                 continue;
             }
 
-            if let Some(false) = self.cx.definition_is_used.get(&InFile {
-                file,
-                value: Either::Left(expr),
-            }) {
+            if matches!(
+                self.cx.definition_is_used.get(&InFile {
+                    file,
+                    value: Either::Left(expr),
+                }),
+                Some(false)
+            ) {
                 self.add_expr_diagnostic_warning(
                     file,
                     expr,
@@ -368,7 +371,7 @@ impl TyContext<'_> {
                 value: Either::Right(stmt),
             }) {
                 fn maybe_add_diagnostic(
-                    tcx: &mut TyContext,
+                    tcx: &mut TyContext<'_>,
                     file: File,
                     stmt: StmtId,
                     name: &Name,
@@ -470,14 +473,14 @@ impl TyContext<'_> {
                         file,
                         expr,
                         format!("\"{}\" is possibly unbound", name.as_str()),
-                    )
+                    );
                 }
                 ty
             }
             Expr::List { exprs } => {
                 // Determine the full type of the list. If all of the specified elements are of the same type T, then
                 // we assign the list the type `list[T]`. Otherwise, we assign it the type `list[Unknown]`.
-                TyKind::List(self.get_common_type(file, exprs.iter().cloned(), self.unknown_ty()))
+                TyKind::List(self.get_common_type(file, exprs.iter().copied(), self.unknown_ty()))
                     .intern()
             }
             Expr::ListComp { expr, .. } => TyKind::List(self.infer_expr(file, *expr)).intern(),
@@ -545,14 +548,20 @@ impl TyContext<'_> {
             Expr::Unary {
                 op,
                 expr: unary_expr,
-            } => op
-                .as_ref()
-                .map(|op| self.infer_unary_expr(file, expr, *unary_expr, *op))
-                .unwrap_or_else(|| self.unknown_ty()),
-            Expr::Binary { lhs, rhs, op } => op
-                .as_ref()
-                .map(|op| self.infer_binary_expr(file, expr, *lhs, *rhs, op.clone()))
-                .unwrap_or_else(|| self.unknown_ty()),
+            } => {
+                if let Some(op) = op {
+                    self.infer_unary_expr(file, expr, *unary_expr, *op)
+                } else {
+                    self.unknown_ty()
+                }
+            }
+            Expr::Binary { lhs, rhs, op } => {
+                if let Some(op) = op {
+                    self.infer_binary_expr(file, expr, *lhs, *rhs, op.clone())
+                } else {
+                    self.unknown_ty()
+                }
+            }
             Expr::Dot {
                 expr: dot_expr,
                 field,
@@ -572,18 +581,16 @@ impl TyContext<'_> {
                         receiver_ty
                             .fields(db)
                             .and_then(|mut fields| {
-                                fields.find_map(|(f, ty)| {
-                                    if &f.name(db) == field {
-                                        Some(ty.clone())
-                                    } else {
-                                        None
-                                    }
-                                })
+                                fields.find_map(
+                                    |(f, ty)| {
+                                        if &f.name(db) == field { Some(ty) } else { None }
+                                    },
+                                )
                             })
                             .unwrap_or_else(|| {
                                 match receiver_ty.kind() {
                                     TyKind::Struct(Some(Struct::FieldSignature { ty })) => {
-                                        return ty.clone()
+                                        return ty.clone();
                                     }
                                     TyKind::Struct(Some(Struct::RuleAttributes {
                                         rule_kind,
@@ -614,7 +621,7 @@ impl TyContext<'_> {
                                             .unwrap_or_else(|| self.unknown_ty());
                                     }
                                     TyKind::Struct(_) | TyKind::ProviderInstance(_) => {
-                                        return self.unknown_ty()
+                                        return self.unknown_ty();
                                     }
                                     _ => {}
                                 }
@@ -896,36 +903,33 @@ impl TyContext<'_> {
                                         self.add_expr_diagnostic_error(file, expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), param_ty.display(self.db).alt()));
                                     }
                                     if let IntrinsicFunctionParam::Keyword {
-                                        name,
-                                        deprecated,
-                                        ..
+                                        name, deprecated, ..
                                     } = param
+                                        && *deprecated
                                     {
-                                        if *deprecated {
-                                            let source_map = source_map(self.db, file);
-                                            let arg_name_node = source_map
-                                                .expr_map_back
-                                                .get(&expr)
-                                                .and_then(|arg_value_ptr| {
-                                                    arg_value_ptr.syntax_node_ptr().try_to_node(
-                                                        &parse(self.db, file).syntax(self.db),
-                                                    )
-                                                })
-                                                .and_then(|arg_value_node| arg_value_node.parent())
-                                                .and_then(ast::KeywordArgument::cast)
-                                                .and_then(|keyword_arg| keyword_arg.name());
-                                            if let Some(arg_name_node) = arg_name_node {
-                                                self.add_diagnostic_for_range(
-                                                    file,
-                                                    Severity::Info,
-                                                    arg_name_node.syntax().text_range(),
-                                                    Some(vec![DiagnosticTag::Deprecated]),
-                                                    format!(
-                                                        "Argument \"{}\" is deprecated",
-                                                        name.as_str()
-                                                    ),
-                                                );
-                                            }
+                                        let source_map = source_map(self.db, file);
+                                        let arg_name_node = source_map
+                                            .expr_map_back
+                                            .get(&expr)
+                                            .and_then(|arg_value_ptr| {
+                                                arg_value_ptr.syntax_node_ptr().try_to_node(
+                                                    &parse(self.db, file).syntax(self.db),
+                                                )
+                                            })
+                                            .and_then(|arg_value_node| arg_value_node.parent())
+                                            .and_then(ast::KeywordArgument::cast)
+                                            .and_then(|keyword_arg| keyword_arg.name());
+                                        if let Some(arg_name_node) = arg_name_node {
+                                            self.add_diagnostic_for_range(
+                                                file,
+                                                Severity::Info,
+                                                arg_name_node.syntax().text_range(),
+                                                Some(vec![DiagnosticTag::Deprecated]),
+                                                format!(
+                                                    "Argument \"{}\" is deprecated",
+                                                    name.as_str()
+                                                ),
+                                            );
                                         }
                                     }
                                 }
@@ -934,7 +938,7 @@ impl TyContext<'_> {
 
                             match slot {
                                 Slot::Positional { provider } | Slot::Keyword { provider, .. } => {
-                                    validate_provider(provider)
+                                    validate_provider(provider);
                                 }
                                 Slot::ArgsList { providers, .. }
                                 | Slot::KwargsDict { providers } => {
@@ -965,7 +969,7 @@ impl TyContext<'_> {
                                     if param.is_mandatory() {
                                         let name = param.name();
                                         if !name.is_missing() {
-                                            missing_params.push(name.clone());
+                                            missing_params.push(name);
                                         }
                                     }
                                 }
@@ -980,7 +984,7 @@ impl TyContext<'_> {
 
                             match slot {
                                 Slot::Positional { provider } | Slot::Keyword { provider, .. } => {
-                                    validate_provider(provider)
+                                    validate_provider(provider);
                                 }
                                 Slot::ArgsList { providers, .. }
                                 | Slot::KwargsDict { providers } => {
@@ -1107,7 +1111,7 @@ impl TyContext<'_> {
                         slots.assign_args(args, None);
 
                         // Check for any disallowed attributes.
-                        for arg in args.iter() {
+                        for arg in args {
                             match arg {
                                 Argument::Keyword { name, expr }
                                     if makro.disallowed_attrs().any(|n| n == name) =>
@@ -1177,11 +1181,13 @@ impl TyContext<'_> {
                             .iter()
                             .map(|t| match t.kind() {
                                 TyKind::Function(def) => self.infer_func_ret_ty(def),
-                                TyKind::Subrule(subrule) => subrule
-                                    .implementation
-                                    .as_ref()
-                                    .map(|f| self.infer_func_ret_ty(f))
-                                    .unwrap_or_else(|| self.unknown_ty()),
+                                TyKind::Subrule(subrule) => {
+                                    if let Some(f) = &subrule.implementation {
+                                        self.infer_func_ret_ty(f)
+                                    } else {
+                                        self.unknown_ty()
+                                    }
+                                }
                                 _ => t.ret_ty(db).unwrap_or_else(|| self.unknown_ty()),
                             })
                             .collect();
@@ -1248,7 +1254,7 @@ impl TyContext<'_> {
                             file,
                             expr,
                             "`start`, `stop`, and `step` operands must be integers or `None`",
-                        )
+                        );
                     }
                 };
 
@@ -1283,7 +1289,7 @@ impl TyContext<'_> {
                 body: InFile { file, value: *body },
             })
             .intern(),
-            _ => self.unknown_ty(),
+            Expr::Missing => self.unknown_ty(),
         };
         self.set_expr_type(file, expr, ty)
     }
@@ -1312,7 +1318,7 @@ impl TyContext<'_> {
             (_, TyKind::Unknown | TyKind::Any) => self.unknown_ty(),
             (op, TyKind::Union(tys)) => {
                 let mut mapped_tys = Vec::with_capacity(tys.len());
-                for ty in tys.iter() {
+                for ty in tys {
                     mapped_tys.push(self.check_unary_expr(ty, op)?);
                 }
                 Ty::union(mapped_tys.into_iter())
@@ -1381,9 +1387,8 @@ impl TyContext<'_> {
                     Some(TyKind::Int(Some(x1 + x2)).intern())
                 }
                 (TyKind::Int(_), TyKind::Int(_), _) => Some(self.int_ty()),
-                (TyKind::Float, TyKind::Int(_), _)
-                | (TyKind::Int(_), TyKind::Float, _)
-                | (TyKind::Float, TyKind::Float, _) => Some(self.float_ty()),
+                (TyKind::Float, TyKind::Int(_) | TyKind::Float, _)
+                | (TyKind::Int(_), TyKind::Float, _) => Some(self.float_ty()),
                 _ => None,
             },
             BinaryOp::Bitwise(op) => match (lhs_kind, rhs_kind, op) {
@@ -1410,7 +1415,7 @@ impl TyContext<'_> {
                     Some(Ty::dict(
                         key_ty,
                         value_ty,
-                        merge_dict_literals(lhs_lit, rhs_lit),
+                        merge_dict_literals(lhs_lit.as_ref(), rhs_lit.as_ref()),
                     ))
                 }
                 _ => None,
@@ -1455,7 +1460,7 @@ impl TyContext<'_> {
             match (lhs_kind, rhs_kind) {
                 (TyKind::Dict(k, v, Some(lit)), TyKind::Unknown | TyKind::Any)
                 | (TyKind::Unknown | TyKind::Any, TyKind::Dict(k, v, Some(lit))) => {
-                    return Ty::dict(k.clone(), v.clone(), Some(lit.clone()));
+                    return Ty::dict(k.clone(), v.clone(), Some(Arc::clone(lit)));
                 }
                 _ => {}
             }
@@ -1466,13 +1471,15 @@ impl TyContext<'_> {
             BinaryOp::Arith(_) | BinaryOp::Bitwise(_) | BinaryOp::MemberOp(_)
         ) && (matches!(lhs_kind, TyKind::Union(_)) || matches!(rhs_kind, TyKind::Union(_)))
         {
-            let lhs_variants: SmallVec<[Ty; 2]> = match lhs_kind {
-                TyKind::Union(tys) => tys.clone(),
-                _ => smallvec![lhs_effective.clone()],
+            let lhs_variants: SmallVec<[Ty; 2]> = if let TyKind::Union(tys) = lhs_kind {
+                tys.clone()
+            } else {
+                smallvec![lhs_effective.clone()]
             };
-            let rhs_variants: SmallVec<[Ty; 2]> = match rhs_kind {
-                TyKind::Union(tys) => tys.clone(),
-                _ => smallvec![rhs_effective.clone()],
+            let rhs_variants: SmallVec<[Ty; 2]> = if let TyKind::Union(tys) = rhs_kind {
+                tys.clone()
+            } else {
+                smallvec![rhs_effective.clone()]
             };
             let has_dynamic = lhs_variants
                 .iter()
@@ -1533,7 +1540,7 @@ impl TyContext<'_> {
 
         match (lhs_kind, rhs_kind) {
             (TyKind::Any | TyKind::Unknown, _) | (_, TyKind::Any | TyKind::Unknown) => {
-                return self.unknown_ty()
+                return self.unknown_ty();
             }
             _ => {}
         }
@@ -1587,9 +1594,8 @@ impl TyContext<'_> {
                     TyKind::Int(Some(x1 + x2)).intern()
                 }
                 (TyKind::Int(_), TyKind::Int(_), _) => self.int_ty(),
-                (TyKind::Float, TyKind::Int(_), _)
-                | (TyKind::Int(_), TyKind::Float, _)
-                | (TyKind::Float, TyKind::Float, _) => self.float_ty(),
+                (TyKind::Float, TyKind::Int(_) | TyKind::Float, _)
+                | (TyKind::Int(_), TyKind::Float, _) => self.float_ty(),
                 _ => unknown(),
             },
             BinaryOp::Bitwise(op) => match (lhs_kind, rhs_kind, op) {
@@ -1613,7 +1619,11 @@ impl TyContext<'_> {
                     } else {
                         Ty::union([lhs_value_ty.clone(), rhs_value_ty.clone()].into_iter())
                     };
-                    Ty::dict(key_ty, value_ty, merge_dict_literals(lhs_lit, rhs_lit))
+                    Ty::dict(
+                        key_ty,
+                        value_ty,
+                        merge_dict_literals(lhs_lit.as_ref(), rhs_lit.as_ref()),
+                    )
                 }
                 _ => unknown(),
             },
@@ -1721,9 +1731,8 @@ impl TyContext<'_> {
         // a for comp clause in a list/dict comprehension (`[x + 1 for x in [1, 2, 3]]`).
         let db = self.db;
         let source_map = source_map(db, file);
-        let source_ptr = match source_map.expr_map_back.get(&source) {
-            Some(ptr) => ptr,
-            _ => return,
+        let Some(source_ptr) = source_map.expr_map_back.get(&source) else {
+            return;
         };
         let parent = source_ptr
             .to_node(&parse(db, file).syntax(db))
@@ -1750,7 +1759,7 @@ impl TyContext<'_> {
                             Some(expected_ty)
                         } else {
                             // Add TypeRef resolution errors.
-                            for error in errors.iter() {
+                            for error in &errors {
                                 self.add_diagnostic_for_range(
                                     file,
                                     Severity::Error,
@@ -1798,7 +1807,7 @@ impl TyContext<'_> {
             None => return,
         };
 
-        let raw_source_ty = source_ty.clone();
+        let raw_source_ty = source_ty;
         let source_ty = raw_source_ty.unwrap_optional().unwrap_or(raw_source_ty);
         let sub_ty = match source_ty.kind() {
             TyKind::List(ty)
@@ -1818,7 +1827,7 @@ impl TyContext<'_> {
                     None,
                     format!("Type \"{}\" is not iterable", source_ty.display(db).alt()),
                 );
-                for expr in targets.iter() {
+                for expr in &targets {
                     self.assign_expr_unknown_rec(file, *expr, execution_scope);
                 }
                 return;
@@ -1851,10 +1860,9 @@ impl TyContext<'_> {
                 let mut known_ty = None;
                 for def in defs {
                     if def.scope > expr_scope {
-                        if def_execution_scope != ExecutionScopeId::Module
-                            || name.as_str().starts_with('_')
-                        {
-                            if let (
+                        if (def_execution_scope != ExecutionScopeId::Module
+                            || name.as_str().starts_with('_'))
+                            && let (
                                 ScopeHirId::Expr(usage_expr),
                                 ScopeDef::Variable(VariableDef {
                                     file: def_file,
@@ -1862,47 +1870,40 @@ impl TyContext<'_> {
                                     ..
                                 }),
                             ) = (hir_id, def.def)
-                            {
-                                if *def_file == file
-                                    && usage_expr != *def_expr
-                                    && shares_enclosing_for_loop(
-                                        self.db, file, usage_expr, *def_expr,
-                                    )
-                                {
-                                    self.cx.definition_is_used.insert(
-                                        InFile {
-                                            file: *def_file,
-                                            value: Either::Left(*def_expr),
-                                        },
-                                        true,
-                                    );
-                                }
-                            }
+                            && *def_file == file
+                            && usage_expr != *def_expr
+                            && shares_enclosing_for_loop(self.db, file, usage_expr, *def_expr)
+                        {
+                            self.cx.definition_is_used.insert(
+                                InFile {
+                                    file: *def_file,
+                                    value: Either::Left(*def_expr),
+                                },
+                                true,
+                            );
                         }
                         continue;
                     }
                     let ty = match def.def {
                         ScopeDef::Variable(VariableDef { file, expr, source }) => {
-                            if def_execution_scope != ExecutionScopeId::Module
-                                || name.as_str().starts_with('_')
+                            if (def_execution_scope != ExecutionScopeId::Module
+                                || name.as_str().starts_with('_'))
+                                && let ScopeHirId::Expr(usage_expr) = hir_id
                             {
-                                if let ScopeHirId::Expr(usage_expr) = hir_id {
-                                    let key = InFile {
-                                        file: *file,
-                                        value: Either::Left(*expr),
-                                    };
-                                    if usage_expr != *expr {
-                                        self.cx.definition_is_used.insert(key, true);
-                                    }
+                                let key = InFile {
+                                    file: *file,
+                                    value: Either::Left(*expr),
+                                };
+                                if usage_expr != *expr {
+                                    self.cx.definition_is_used.insert(key, true);
                                 }
                             }
 
                             if self.shared_state.options.use_code_flow_analysis {
                                 var_defs.push((file, *expr, *source));
                                 continue;
-                            } else {
-                                self.infer_assign(*file, *expr, *source, None, def_execution_scope)
                             }
+                            self.infer_assign(*file, *expr, *source, None, def_execution_scope)
                         }
                         ScopeDef::Function(def) => {
                             if let Some(stmt) = def.stmt() {
@@ -1961,18 +1962,18 @@ impl TyContext<'_> {
                     }
                     // Handle symbols declared/loaded in the prelude file.
                     ScopeDef::Variable(def) => self.infer_expr(def.file, def.expr),
-                    ScopeDef::Function(def) => TyKind::Function(def.clone()).intern(),
+                    ScopeDef::Function(def) => TyKind::Function(def).intern(),
                     ScopeDef::LoadItem(def) => self.infer_load_item(def.file, def.load_item),
-                    _ => return None,
+                    ScopeDef::Parameter(_) => return None,
                 });
             }
         };
 
         // TODO(withered-magic): We should eventually apply narrowing to the effective type here.
-        let start_ty = if def_execution_scope != curr_execution_scope {
-            effective_ty.clone()
-        } else {
+        let start_ty = if def_execution_scope == curr_execution_scope {
             self.unbound_ty()
+        } else {
+            effective_ty.clone()
         };
 
         // See if we can narrow the effective type further through code-flow analysis. If not, then
@@ -1994,9 +1995,8 @@ impl TyContext<'_> {
         // If an expression is missing its corresponding node in the code flow graph, that
         // means the expression is unreachable. We use the `Never` type to represent this case.
         let cfg = code_flow_graph(self.db, file).cfg(self.db);
-        let start_node = match cfg.hir_to_flow_node.get(&usage.into()) {
-            Some(start_node) => start_node,
-            None => return Some(TyKind::Never.intern()),
+        let Some(start_node) = cfg.hir_to_flow_node.get(&usage.into()) else {
+            return Some(TyKind::Never.intern());
         };
         self.infer_ref_from_flow_node(cfg, file, execution_scope, name, start_ty, *start_node)
     }
@@ -2112,6 +2112,7 @@ impl TyContext<'_> {
         }
     }
 
+    #[allow(clippy::option_option)]
     fn read_cached_ref_type_at_flow_node(
         &self,
         file: File,
@@ -2182,7 +2183,7 @@ impl TyContext<'_> {
                                 source_ty.display(self.db).alt(),
                                 expected_ty.display(self.db).alt()
                             ),
-                        )
+                        );
                     }
                     self.set_expr_type(file, expr, expected_ty);
                 } else {
@@ -2212,7 +2213,7 @@ impl TyContext<'_> {
                 self.assign_exprs_source_ty(file, root, exprs, source_ty, execution_scope);
             }
             Expr::Paren { expr } => {
-                self.assign_expr_source_ty(file, root, *expr, source_ty, None, execution_scope)
+                self.assign_expr_source_ty(file, root, *expr, source_ty, None, execution_scope);
             }
             _ => {}
         }
@@ -2276,7 +2277,7 @@ impl TyContext<'_> {
                         source_ty.display(self.db).alt()
                     ),
                 );
-                for expr in exprs.iter() {
+                for expr in exprs {
                     self.assign_expr_unknown_rec(file, *expr, execution_scope);
                 }
             }
@@ -2340,13 +2341,14 @@ impl TyContext<'_> {
         let mod_info = module(self.db, file);
         let stmts: &[StmtId] = match execution_scope {
             ExecutionScopeId::Module => &mod_info.top_level,
-            ExecutionScopeId::Def(def_stmt) => match &mod_info[def_stmt] {
-                Stmt::Def { stmts, .. } => stmts,
-                _ => {
+            ExecutionScopeId::Def(def_stmt) => {
+                if let Stmt::Def { stmts, .. } = &mod_info[def_stmt] {
+                    stmts
+                } else {
                     self.cx.active_container_refinements.remove(&key);
                     return source_ty;
                 }
-            },
+            }
             ExecutionScopeId::Comp(_) | ExecutionScopeId::Lambda(_) => {
                 self.cx.active_container_refinements.remove(&key);
                 return source_ty;
@@ -2465,7 +2467,7 @@ impl TyContext<'_> {
                                         dict_vals.push(dv.widen());
                                     }
                                 }
-                                for arg in args.iter() {
+                                for arg in args {
                                     if let Argument::Keyword { expr: val_arg, .. } = arg {
                                         dict_keys.push(Ty::string());
                                         dict_vals.push(self.infer_expr(file, *val_arg).widen());
@@ -2484,13 +2486,12 @@ impl TyContext<'_> {
                             let rhs_ty = self.infer_expr(file, *rhs);
                             collect_iterable_elem_tys(&rhs_ty, list_elems);
                         }
-                    } else if matches!(op, Some(AssignOp::Normal)) {
-                        if let Expr::Index { lhs: recv, index } = &mod_info[*lhs] {
-                            if is_name_expr(mod_info, *recv, name) {
-                                dict_keys.push(self.infer_expr(file, *index).widen());
-                                dict_vals.push(self.infer_expr(file, *rhs).widen());
-                            }
-                        }
+                    } else if matches!(op, Some(AssignOp::Normal))
+                        && let Expr::Index { lhs: recv, index } = &mod_info[*lhs]
+                        && is_name_expr(mod_info, *recv, name)
+                    {
+                        dict_keys.push(self.infer_expr(file, *index).widen());
+                        dict_vals.push(self.infer_expr(file, *rhs).widen());
                     }
                 }
                 Stmt::If {
@@ -2560,11 +2561,11 @@ impl TyContext<'_> {
         tags: Option<Vec<DiagnosticTag>>,
         message: T,
     ) {
-        self.add_expr_diagnostic_with_severity(file, expr, Severity::Warning, tags, message)
+        self.add_expr_diagnostic_with_severity(file, expr, Severity::Warning, tags, message);
     }
 
     fn add_expr_diagnostic_error<T: Into<String>>(&mut self, file: File, expr: ExprId, message: T) {
-        self.add_expr_diagnostic_with_severity(file, expr, Severity::Error, None, message)
+        self.add_expr_diagnostic_with_severity(file, expr, Severity::Error, None, message);
     }
 
     fn add_expr_diagnostic_with_severity<T: Into<String>>(
@@ -2651,9 +2652,7 @@ impl TyContext<'_> {
                 let module = module(self.db, file);
                 let mut return_tys = Vec::new();
                 let mut has_bare_return = false;
-                let mut definitely_terminates = false;
-
-                if let Stmt::Def { stmts, .. } = &module[stmt.value] {
+                let definitely_terminates = if let Stmt::Def { stmts, .. } = &module[stmt.value] {
                     self.collect_return_tys(
                         file,
                         module,
@@ -2661,8 +2660,10 @@ impl TyContext<'_> {
                         &mut return_tys,
                         &mut has_bare_return,
                     );
-                    definitely_terminates = self.stmts_definitely_terminate(file, module, stmts);
-                }
+                    self.stmts_definitely_terminate(file, module, stmts)
+                } else {
+                    false
+                };
 
                 let ty = if return_tys.is_empty() {
                     if !has_bare_return && definitely_terminates {
@@ -2799,13 +2800,14 @@ impl TyContext<'_> {
             let param_idx = module.param_to_def_stmt.get(&param).map(|(_, idx)| *idx);
             let has_explicit_type_ref = module[param].type_ref().is_some();
 
-            if !has_explicit_type_ref && self.shared_state.options.infer_ctx_attributes {
-                if let Some(ty) = self.infer_param_from_rule_usage(file, param) {
-                    if !nested {
-                        self.cx.type_of_param.insert(key, ty.clone());
-                    }
-                    return ty;
+            if !has_explicit_type_ref
+                && self.shared_state.options.infer_ctx_attributes
+                && let Some(ty) = self.infer_param_from_rule_usage(file, param)
+            {
+                if !nested {
+                    self.cx.type_of_param.insert(key, ty.clone());
                 }
+                return ty;
             }
 
             let silent_doc_ty = |tcx: &mut Self, doc_type_ref: &Option<TypeRef>| -> Option<Ty> {
@@ -2846,17 +2848,17 @@ impl TyContext<'_> {
                     let stardoc_ty = silent_doc_ty(self, &doc_type_ref);
                     let mut default_ty = None;
                     let mut has_none_default = false;
-                    if let Some(expr) = default_expr {
-                        if !self.expr_references_active_param(file, module, expr) {
-                            let ty = self.infer_expr(file, expr);
-                            if matches!(ty.kind(), TyKind::None) {
-                                has_none_default = true;
-                            } else if !ty.is_unknown()
-                                && !ty.is_any()
-                                && !matches!(ty.kind(), TyKind::Never)
-                            {
-                                default_ty = Some(ty.widen());
-                            }
+                    if let Some(expr) = default_expr
+                        && !self.expr_references_active_param(file, module, expr)
+                    {
+                        let ty = self.infer_expr(file, expr);
+                        if matches!(ty.kind(), TyKind::None) {
+                            has_none_default = true;
+                        } else if !ty.is_unknown()
+                            && !ty.is_any()
+                            && !matches!(ty.kind(), TyKind::Never)
+                        {
+                            default_ty = Some(ty.widen());
                         }
                     }
 
@@ -2898,16 +2900,16 @@ impl TyContext<'_> {
                                     }
                                 }
                             }
-                        } else if let Some(lambda_id) = module.param_to_lambda_expr.get(&param) {
-                            if let Expr::Lambda { body, .. } = &module[*lambda_id] {
-                                self.collect_param_usage_tys_expr(
-                                    file,
-                                    module,
-                                    &param_name,
-                                    *body,
-                                    &mut body_tys,
-                                );
-                            }
+                        } else if let Some(lambda_id) = module.param_to_lambda_expr.get(&param)
+                            && let Expr::Lambda { body, .. } = &module[*lambda_id]
+                        {
+                            self.collect_param_usage_tys_expr(
+                                file,
+                                module,
+                                &param_name,
+                                *body,
+                                &mut body_tys,
+                            );
                         }
                     }
 
@@ -3013,7 +3015,7 @@ impl TyContext<'_> {
                         }
                         break;
                     }
-                };
+                }
             }
             other => {
                 other.walk_child_exprs(|child| {
@@ -3038,35 +3040,32 @@ impl TyContext<'_> {
         for stmt_id in stmts {
             match &module[*stmt_id] {
                 Stmt::Assign { lhs, rhs, op, .. } => {
-                    if let Expr::Name { name } = &module[*lhs] {
-                        if name == param_name {
-                            match op {
-                                Some(AssignOp::Arith(ArithAssignOp::Add)) => {
-                                    if !self.expr_references_active_param(file, module, *rhs) {
-                                        let rhs_ty = self.infer_expr(file, *rhs);
-                                        if let Some(ty) =
-                                            infer_param_from_add_operand(rhs_ty.kind())
-                                        {
-                                            out.push(ty);
-                                        }
-                                    }
-                                }
-                                Some(AssignOp::Normal)
-                                    if has_none_default
-                                        && !self
-                                            .expr_references_active_param(file, module, *rhs) =>
-                                {
+                    if let Expr::Name { name } = &module[*lhs]
+                        && name == param_name
+                    {
+                        match op {
+                            Some(AssignOp::Arith(ArithAssignOp::Add)) => {
+                                if !self.expr_references_active_param(file, module, *rhs) {
                                     let rhs_ty = self.infer_expr(file, *rhs);
-                                    if !matches!(rhs_ty.kind(), TyKind::None)
-                                        && !rhs_ty.is_unknown()
-                                        && !rhs_ty.is_any()
-                                        && !matches!(rhs_ty.kind(), TyKind::Never)
-                                    {
-                                        out.push(rhs_ty.widen());
+                                    if let Some(ty) = infer_param_from_add_operand(rhs_ty.kind()) {
+                                        out.push(ty);
                                     }
                                 }
-                                _ => {}
                             }
+                            Some(AssignOp::Normal)
+                                if has_none_default
+                                    && !self.expr_references_active_param(file, module, *rhs) =>
+                            {
+                                let rhs_ty = self.infer_expr(file, *rhs);
+                                if !matches!(rhs_ty.kind(), TyKind::None)
+                                    && !rhs_ty.is_unknown()
+                                    && !rhs_ty.is_any()
+                                    && !matches!(rhs_ty.kind(), TyKind::Never)
+                                {
+                                    out.push(rhs_ty.widen());
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     self.collect_param_usage_tys_expr(file, module, param_name, *rhs, out);
@@ -3160,21 +3159,18 @@ impl TyContext<'_> {
                     expr: receiver,
                     field,
                 } = &module[*callee]
+                    && matches!(&module[*receiver], Expr::Name { name } if name == param_name)
+                    && let Some(ty) =
+                        self.infer_param_from_method_call(file, module, field.as_str(), args)
                 {
-                    if matches!(&module[*receiver], Expr::Name { name } if name == param_name) {
-                        if let Some(ty) =
-                            self.infer_param_from_method_call(file, module, field.as_str(), args)
-                        {
-                            out.push(ty);
-                        }
-                    }
+                    out.push(ty);
                 }
 
                 // Argument forwarding to typed callables (walking down compound expressions).
                 let mut pos_idx = 0usize;
                 let mut forwarded: Vec<(ParamArgKey<'_>, ExprId)> = Vec::new();
                 let mut can_forward = true;
-                for arg in args.iter() {
+                for arg in args {
                     match arg {
                         Argument::Simple { expr: arg_expr } => {
                             if can_forward
@@ -3220,7 +3216,7 @@ impl TyContext<'_> {
                 }
 
                 self.collect_param_usage_tys_expr(file, module, param_name, *callee, out);
-                for arg in args.iter() {
+                for arg in args {
                     let arg_expr = match arg {
                         Argument::Simple { expr }
                         | Argument::Keyword { expr, .. }
@@ -3254,12 +3250,11 @@ impl TyContext<'_> {
                         | "is_isolated" => Some("module_ctx"),
                         _ => None,
                     };
-                    if let Some(ctx_name) = ctx_name {
-                        if let Some(ty) =
+                    if let Some(ctx_name) = ctx_name
+                        && let Some(ty) =
                             builtin_types(self.db).types(self.db).get(ctx_name).cloned()
-                        {
-                            out.push(ty);
-                        }
+                    {
+                        out.push(ty);
                     }
                 }
                 self.collect_param_usage_tys_expr(file, module, param_name, *receiver, out);
@@ -3293,7 +3288,7 @@ impl TyContext<'_> {
                 comp_clauses,
             } => {
                 let mut shadowed = false;
-                for clause in comp_clauses.iter() {
+                for clause in comp_clauses {
                     match clause {
                         crate::def::CompClause::For { iterable, targets } => {
                             if !shadowed && is_name_expr(module, *iterable, param_name) {
@@ -3331,7 +3326,7 @@ impl TyContext<'_> {
                 comp_clauses,
             } => {
                 let mut shadowed = false;
-                for clause in comp_clauses.iter() {
+                for clause in comp_clauses {
                     match clause {
                         crate::def::CompClause::For { iterable, targets } => {
                             if !shadowed && is_name_expr(module, *iterable, param_name) {
@@ -3565,10 +3560,10 @@ impl TyContext<'_> {
                             arg_key,
                             depth + 1,
                             visited_stmts,
-                        ) {
-                            if !ty.is_unknown() && !ty.is_any() {
-                                return Some(ty);
-                            }
+                        ) && !ty.is_unknown()
+                            && !ty.is_any()
+                        {
+                            return Some(ty);
                         }
                     }
                 }
@@ -3789,49 +3784,45 @@ impl TyContext<'_> {
         is_keyword_only: bool,
         out: &mut Vec<ExprId>,
     ) {
-        if let Expr::Call { callee, args } = &module[expr] {
-            if let Expr::Name { name } = &module[*callee] {
-                if name == target_name {
-                    let resolver = Resolver::new_for_hir_execution_scope(
-                        self.db,
-                        file,
-                        ScopeHirId::Expr(*callee),
+        if let Expr::Call { callee, args } = &module[expr]
+            && let Expr::Name { name } = &module[*callee]
+            && name == target_name
+        {
+            let resolver =
+                Resolver::new_for_hir_execution_scope(self.db, file, ScopeHirId::Expr(*callee));
+            let expr_scope = resolver.scope_for_hir_id(ScopeHirId::Expr(*callee));
+            let matches_target = resolver.resolve_name(name).is_some_and(|(_, defs)| {
+                for def in defs {
+                    if expr_scope.is_some_and(|s| def.scope > s) {
+                        continue;
+                    }
+                    return matches!(
+                        &def.def,
+                        ScopeDef::Function(FunctionDef::Def { stmt, .. })
+                            if stmt.file == file && stmt.value == target_stmt_id
                     );
-                    let expr_scope = resolver.scope_for_hir_id(ScopeHirId::Expr(*callee));
-                    let matches_target = resolver.resolve_name(name).is_some_and(|(_, defs)| {
-                        for def in defs {
-                            if expr_scope.is_some_and(|s| def.scope > s) {
-                                continue;
+                }
+                false
+            });
+            if matches_target {
+                let mut pos_idx = 0usize;
+                let mut allow_positional = !is_keyword_only;
+                for arg in args {
+                    match arg {
+                        Argument::Simple { expr } => {
+                            if allow_positional && pos_idx == param_idx {
+                                out.push(*expr);
                             }
-                            return matches!(
-                                &def.def,
-                                ScopeDef::Function(FunctionDef::Def { stmt, .. })
-                                    if stmt.file == file && stmt.value == target_stmt_id
-                            );
+                            pos_idx += 1;
                         }
-                        false
-                    });
-                    if matches_target {
-                        let mut pos_idx = 0usize;
-                        let mut allow_positional = !is_keyword_only;
-                        for arg in args.iter() {
-                            match arg {
-                                Argument::Simple { expr } => {
-                                    if allow_positional && pos_idx == param_idx {
-                                        out.push(*expr);
-                                    }
-                                    pos_idx += 1;
-                                }
-                                Argument::Keyword { name: kw, expr } => {
-                                    allow_positional = false;
-                                    if kw == param_name {
-                                        out.push(*expr);
-                                    }
-                                }
-                                Argument::UnpackedList { .. } | Argument::UnpackedDict { .. } => {
-                                    allow_positional = false;
-                                }
+                        Argument::Keyword { name: kw, expr } => {
+                            allow_positional = false;
+                            if kw == param_name {
+                                out.push(*expr);
                             }
+                        }
+                        Argument::UnpackedList { .. } | Argument::UnpackedDict { .. } => {
+                            allow_positional = false;
                         }
                     }
                 }
@@ -3860,18 +3851,18 @@ impl TyContext<'_> {
             _ => return None,
         };
         let param_name = match &module[param] {
-            crate::def::Param::Simple { name, .. } => Some(name.clone()),
+            Param::Simple { name, .. } => Some(name.clone()),
             _ => None,
         };
         let call_expr_id = *module.call_expr_with_impl_fn.get(&name)?;
-        if let Expr::Call { callee, .. } = &module[call_expr_id] {
-            if matches!(&module[*callee], Expr::Name { name } if name.as_str() == "transition") {
-                return match param_idx {
-                    0 => Some(Ty::dict(self.string_ty(), self.any_ty(), None)),
-                    1 => Some(TyKind::Struct(None).intern()),
-                    _ => None,
-                };
-            }
+        if let Expr::Call { callee, .. } = &module[call_expr_id]
+            && matches!(&module[*callee], Expr::Name { name } if name.as_str() == "transition")
+        {
+            return match param_idx {
+                0 => Some(Ty::dict(self.string_ty(), self.any_ty(), None)),
+                1 => Some(TyKind::Struct(None).intern()),
+                _ => None,
+            };
         }
         let callee_ty = self.infer_expr(file, call_expr_id);
         match callee_ty.kind() {
@@ -3884,7 +3875,7 @@ impl TyContext<'_> {
                     (TyKind::BuiltinType(ty, _), Some(attrs)) => Some(
                         TyKind::BuiltinType(
                             *ty,
-                            Some(TyData::Attributes(rule.kind.clone(), attrs.clone())),
+                            Some(TyData::Attributes(rule.kind.clone(), Arc::clone(attrs))),
                         )
                         .intern(),
                     ),
@@ -3899,7 +3890,7 @@ impl TyContext<'_> {
                         (TyKind::BuiltinType(ty, _), Some(attrs)) => Some(
                             TyKind::BuiltinType(
                                 *ty,
-                                Some(TyData::Attributes(RuleKind::Build, attrs.clone())),
+                                Some(TyData::Attributes(RuleKind::Build, Arc::clone(attrs))),
                             )
                             .intern(),
                         ),
@@ -3995,60 +3986,56 @@ impl TyContext<'_> {
             | LoadItem::Aliased {
                 name, load_stmt, ..
             } => {
-                self.resolve_load_stmt(file, *load_stmt)
-                    .map(|loaded_file| {
-                        // Check for potential circular imports, including importing the current file.
-                        if file == loaded_file {
-                            self.add_diagnostic_for_range(
-                                file,
-                                Severity::Warning,
-                                range(),
-                                None,
-                                "Cannot load the current file",
-                            );
-                            return self.unknown_ty();
-                        }
-
-                        if self
-                            .cx
-                            .load_resolution_stack
-                            .iter()
-                            .any(|(entry_file, _)| loaded_file == *entry_file)
-                        {
-                            let mut message = String::from("Detected circular import\n");
-                            for (_, load_stmt) in self.cx.load_resolution_stack.iter() {
-                                message.push_str("- ");
-                                message.push_str(load_stmt.module(db));
-                                message.push('\n');
-                            }
+                if let Some(loaded_file) = self.resolve_load_stmt(file, *load_stmt) {
+                    // Check for potential circular imports, including importing the current file.
+                    if file == loaded_file {
+                        self.add_diagnostic_for_range(
+                            file,
+                            Severity::Warning,
+                            range(),
+                            None,
+                            "Cannot load the current file",
+                        );
+                        self.unknown_ty()
+                    } else if self
+                        .cx
+                        .load_resolution_stack
+                        .iter()
+                        .any(|(entry_file, _)| loaded_file == *entry_file)
+                    {
+                        let mut message = String::from("Detected circular import\n");
+                        for (_, load_stmt) in &self.cx.load_resolution_stack {
                             message.push_str("- ");
                             message.push_str(load_stmt.module(db));
                             message.push('\n');
+                        }
+                        message.push_str("- ");
+                        message.push_str(load_stmt.module(db));
+                        message.push('\n');
 
-                            // Use a range here to avoid having to allocate.
-                            for i in 0..self.cx.load_resolution_stack.len() {
-                                let (file, load_stmt) = self.cx.load_resolution_stack[i];
-                                self.add_diagnostic_for_range(
-                                    file,
-                                    Severity::Warning,
-                                    load_stmt.ptr(db).text_range(),
-                                    None,
-                                    message.clone(),
-                                )
-                            }
-
-                            // Also add the current (importing) file.
+                        // Use a range here to avoid having to allocate.
+                        for i in 0..self.cx.load_resolution_stack.len() {
+                            let (file, load_stmt) = self.cx.load_resolution_stack[i];
                             self.add_diagnostic_for_range(
                                 file,
                                 Severity::Warning,
                                 load_stmt.ptr(db).text_range(),
                                 None,
-                                message,
+                                message.clone(),
                             );
-
-                            return self.unknown_ty();
                         }
 
+                        // Also add the current (importing) file.
+                        self.add_diagnostic_for_range(
+                            file,
+                            Severity::Warning,
+                            load_stmt.ptr(db).text_range(),
+                            None,
+                            message,
+                        );
+
+                        self.unknown_ty()
+                    } else {
                         // Add the current file to the load resolution stack.
                         self.push_load_resolution(file, *load_stmt, |tcx| {
                             // TODO(withered-magic): This is potentially super slow.
@@ -4082,8 +4069,10 @@ impl TyContext<'_> {
                                 }
                             }
                         })
-                    })
-                    .unwrap_or_else(|| self.unknown_ty())
+                    }
+                } else {
+                    self.unknown_ty()
+                }
             }
         };
 
@@ -4243,8 +4232,8 @@ fn is_name_expr(module: &crate::def::Module, expr: ExprId, target: &Name) -> boo
 }
 
 fn merge_dict_literals(
-    lhs: &Option<Arc<DictLiteral>>,
-    rhs: &Option<Arc<DictLiteral>>,
+    lhs: Option<&Arc<DictLiteral>>,
+    rhs: Option<&Arc<DictLiteral>>,
 ) -> Option<Arc<DictLiteral>> {
     if lhs.is_none() && rhs.is_none() {
         return None;
@@ -4258,12 +4247,12 @@ fn merge_dict_literals(
         }
     };
     if let Some(lhs) = lhs {
-        for (k, v) in lhs.known_keys.iter() {
+        for (k, v) in &lhs.known_keys {
             insert_or_replace(*k, v.clone());
         }
     }
     if let Some(rhs) = rhs {
-        for (k, v) in rhs.known_keys.iter() {
+        for (k, v) in &rhs.known_keys {
             insert_or_replace(*k, v.clone());
         }
     }
@@ -4301,10 +4290,9 @@ fn expr_contains_param_name(module: &crate::def::Module, expr: ExprId, target: &
         Expr::Call { callee, args } => {
             if matches!(&module[*callee], Expr::Name { name } if name.as_str() == "list")
                 && args.len() == 1
+                && let Argument::Simple { expr } = &args[0]
             {
-                if let Argument::Simple { expr } = &args[0] {
-                    return expr_contains_param_name(module, *expr, target);
-                }
+                return expr_contains_param_name(module, *expr, target);
             }
             false
         }
@@ -4375,7 +4363,7 @@ fn propagate_expected_ty_to_param(
                 _ => None,
             };
             if let Some(elem_ty) = elem_ty {
-                for elem_expr in exprs.iter() {
+                for elem_expr in exprs {
                     propagate_expected_ty_to_param(module, *elem_expr, target, &elem_ty, out);
                 }
             }
@@ -4405,10 +4393,9 @@ fn is_alias_rhs(module: &crate::def::Module, expr: ExprId, target: &Name) -> boo
         Expr::Call { callee, args } => {
             if matches!(&module[*callee], Expr::Name { name } if name.as_str() == "list")
                 && args.len() == 1
+                && let Argument::Simple { expr } = &args[0]
             {
-                if let Argument::Simple { expr } = &args[0] {
-                    return is_alias_rhs(module, *expr, target);
-                }
+                return is_alias_rhs(module, *expr, target);
             }
             false
         }
@@ -4431,13 +4418,12 @@ fn collect_local_aliases(
                 op: Some(AssignOp::Normal),
                 ..
             } => {
-                if let Expr::Name { name: alias } = &module[*lhs] {
-                    if alias != target
-                        && !param_names.contains(alias)
-                        && is_alias_rhs(module, *rhs, target)
-                    {
-                        out.push(alias.clone());
-                    }
+                if let Expr::Name { name: alias } = &module[*lhs]
+                    && alias != target
+                    && !param_names.contains(alias)
+                    && is_alias_rhs(module, *rhs, target)
+                {
+                    out.push(alias.clone());
                 }
             }
             Stmt::If {
@@ -4623,7 +4609,7 @@ fn collect_kwargs_forwarding_callees_expr(
             out.push(*callee);
         }
         collect_kwargs_forwarding_callees_expr(module, *callee, kw_name, out);
-        for arg in args.iter() {
+        for arg in args {
             let arg_expr = match arg {
                 Argument::Simple { expr }
                 | Argument::Keyword { expr, .. }
@@ -4715,13 +4701,10 @@ fn merge_inferred_param_ty(
     let mut refined = Vec::new();
     for ty in &candidates {
         match ty.kind() {
-            TyKind::List(elem) if !is_concrete_ty(elem) && has_concrete_list => continue,
-            TyKind::Depset(elem) if !is_concrete_ty(elem) && has_concrete_depset => continue,
+            TyKind::List(elem) if !is_concrete_ty(elem) && has_concrete_list => {}
+            TyKind::Depset(elem) if !is_concrete_ty(elem) && has_concrete_depset => {}
             TyKind::Dict(k, v, _)
-                if !is_concrete_ty(k) && !is_concrete_ty(v) && has_concrete_dict =>
-            {
-                continue;
-            }
+                if !is_concrete_ty(k) && !is_concrete_ty(v) && has_concrete_dict => {}
             TyKind::Dict(k, v, _)
                 if !is_concrete_ty(v)
                     && candidates.iter().any(|other| {
@@ -4729,22 +4712,13 @@ fn merge_inferred_param_ty(
                             other.kind(),
                             TyKind::Dict(ok, ov, _) if ok == k && is_concrete_ty(ov)
                         )
-                    }) =>
-            {
-                continue;
-            }
+                    }) => {}
             TyKind::Protocol(Protocol::Iterable(elem) | Protocol::Sequence(elem))
-                if !is_concrete_ty(elem) && has_concrete_iterable =>
-            {
-                continue;
-            }
+                if !is_concrete_ty(elem) && has_concrete_iterable => {}
             TyKind::Protocol(Protocol::Iterable(elem) | Protocol::Sequence(elem))
                 if candidates
                     .iter()
-                    .any(|other| matches!(other.kind(), TyKind::List(le) if le == elem)) =>
-            {
-                continue;
-            }
+                    .any(|other| matches!(other.kind(), TyKind::List(le) if le == elem)) => {}
             _ => refined.push(ty.clone()),
         }
     }

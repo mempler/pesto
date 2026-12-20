@@ -374,6 +374,8 @@ impl From<u16> for SyntaxKind {
     #[inline]
     fn from(value: u16) -> Self {
         assert!(value <= MODULE as u16);
+        // SAFETY: `SyntaxKind` is `#[repr(u16)]` with contiguous discriminants
+        // from 0 (`ERROR`) through `MODULE`, and the assertion above checks the bound.
         unsafe { std::mem::transmute(value) }
     }
 }
@@ -381,30 +383,30 @@ impl From<u16> for SyntaxKind {
 impl From<SyntaxKind> for u16 {
     #[inline]
     fn from(kind: SyntaxKind) -> Self {
-        kind as u16
+        kind as Self
     }
 }
 
 /// A bitset of `SyntaxKind`s. Only `SyntaxKind`s corresponding to lexer tokens should be added to a `SyntaxKindSet`.
 #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SyntaxKindSet(u128);
+pub(crate) struct SyntaxKindSet(u128);
 
 impl SyntaxKindSet {
-    pub const fn new(kinds: &[SyntaxKind]) -> SyntaxKindSet {
+    pub(crate) const fn new(kinds: &[SyntaxKind]) -> Self {
         let mut inner = 0;
         let mut i = 0;
         while i < kinds.len() {
             inner |= 1 << kinds[i] as u16;
             i += 1;
         }
-        SyntaxKindSet(inner)
+        Self(inner)
     }
 
-    pub const fn contains(&self, kind: SyntaxKind) -> bool {
+    pub(crate) const fn contains(&self, kind: SyntaxKind) -> bool {
         self.0 & 1 << kind as usize > 0
     }
 
-    pub const fn union(&self, other: SyntaxKindSet) -> SyntaxKindSet {
-        SyntaxKindSet(self.0 | other.0)
+    pub(crate) const fn union(&self, other: Self) -> Self {
+        Self(self.0 | other.0)
     }
 }

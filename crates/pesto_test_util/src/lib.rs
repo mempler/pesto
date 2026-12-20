@@ -1,8 +1,8 @@
+use pesto_bazel::Builtins;
 use pesto_bazel::builtin::Callable;
 use pesto_bazel::builtin::Param;
 use pesto_bazel::builtin::Type;
 use pesto_bazel::builtin::Value;
-use pesto_bazel::Builtins;
 use pesto_syntax::TextRange;
 use pesto_syntax::TextSize;
 
@@ -17,14 +17,14 @@ pub struct FixtureFile {
 impl FixtureFile {
     pub fn parse(input: &str) -> Self {
         let mut contents = String::with_capacity(input.len());
-        let mut cursor_pos = None;
-        if let Some(offset) = input.find(CURSOR_MARKER) {
+        let cursor_pos = if let Some(offset) = input.find(CURSOR_MARKER) {
             contents.push_str(&input[..offset]);
             contents.push_str(&input[offset + CURSOR_MARKER.len()..]);
-            cursor_pos = Some(TextSize::new(offset as u32));
+            Some(TextSize::new(offset as u32))
         } else {
             contents.push_str(input);
-        }
+            None
+        };
 
         let selected_ranges = find_selected_ranges(&contents);
 
@@ -47,7 +47,7 @@ fn find_selected_ranges(contents: &str) -> Vec<TextRange> {
                 let range_start = prev_line_start + TextSize::try_from(start).unwrap();
                 let range_end =
                     range_start + TextSize::try_from("#^".len() + additional_carets).unwrap();
-                ranges.push(TextRange::new(range_start, range_end))
+                ranges.push(TextRange::new(range_start, range_end));
             }
         }
         line_starts.push(line_starts.last().unwrap() + TextSize::of(line));
@@ -64,13 +64,13 @@ pub struct FixtureType {
 
 impl FixtureType {
     pub fn new(name: &str, fields: Vec<(&str, &str)>, methods: Vec<&str>) -> Self {
-        FixtureType {
+        Self {
             name: name.into(),
             fields: fields
                 .into_iter()
                 .map(|(name, ty)| (name.into(), ty.into()))
                 .collect(),
-            methods: methods.into_iter().map(|method| method.into()).collect(),
+            methods: methods.into_iter().map(Into::into).collect(),
         }
     }
 }

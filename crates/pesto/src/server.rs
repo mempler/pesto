@@ -13,6 +13,8 @@ use log::info;
 use lsp_server::Connection;
 use lsp_server::ReqQueue;
 use parking_lot::RwLock;
+use pesto_bazel::APIContext;
+use pesto_bazel::Builtins;
 use pesto_bazel::build_language::decode_rules;
 use pesto_bazel::bzlmod::BcrClient;
 use pesto_bazel::bzlmod::GeneratedRepoSpec;
@@ -21,8 +23,6 @@ use pesto_bazel::bzlmod::ResolvedModuleVersion;
 use pesto_bazel::client::BazelCLI;
 use pesto_bazel::client::BazelClient;
 use pesto_bazel::decode_builtins;
-use pesto_bazel::APIContext;
-use pesto_bazel::Builtins;
 use pesto_common::FileId;
 use pesto_common::FileInfo;
 use pesto_ide::Analysis;
@@ -36,11 +36,11 @@ use crate::bazel::BazelContext;
 use crate::config::ServerConfig;
 use crate::debouncer::AnalysisDebouncer;
 use crate::diagnostics::DiagnosticsManager;
-use crate::document::api_context_for_workspace_path;
 use crate::document::DefaultFileLoader;
 use crate::document::DocumentChangeKind;
 use crate::document::DocumentManager;
 use crate::document::PathInterner;
+use crate::document::api_context_for_workspace_path;
 use crate::event_loop::FetchExternalReposProgress;
 use crate::event_loop::RefreshAllWorkspaceTargetsProgress;
 use crate::event_loop::Task;
@@ -139,12 +139,9 @@ impl Server {
             .args
             .bazel_path
             .clone()
-            .unwrap_or("bazel".to_string());
+            .unwrap_or_else(|| "bazel".to_string());
 
-        debug!(
-            "fetching Bazel configuration using Bazel executable at {:?}",
-            bazel_path
-        );
+        debug!("fetching Bazel configuration using Bazel executable at {bazel_path:?}");
 
         // Determine Bazel configuration.
         let mut has_bazel_init_err = false;
@@ -153,7 +150,7 @@ impl Server {
             Ok(cx) => cx,
             Err(err) => {
                 has_bazel_init_err = true;
-                error!("failed to initialize Bazel context: {}", err);
+                error!("failed to initialize Bazel context: {err}");
                 Default::default()
             }
         };
@@ -213,7 +210,7 @@ impl Server {
                     targets
                 }
                 Err(err) => {
-                    error!("failed to query all workspace targets: {}", err);
+                    error!("failed to query all workspace targets: {err}");
                     has_bazel_init_err = true;
                     Default::default()
                 }
@@ -225,16 +222,17 @@ impl Server {
         let path_interner = Arc::new(PathInterner::default());
         let external_output_base = bazel_cx.info.output_base.join("external");
         let loader = Arc::new(DefaultFileLoader::new(
-            bazel_client.clone(),
-            path_interner.clone(),
+            Arc::clone(&bazel_client),
+            Arc::clone(&path_interner),
             bazel_cx.info.workspace.clone(),
             bazel_cx.info.workspace_name,
             external_output_base.clone(),
             task_pool_sender.clone(),
             bazel_cx.bzlmod_enabled,
         ));
+        let loader_copy = Arc::clone(&loader);
         let mut analysis = Analysis::new(
-            loader.clone(),
+            loader_copy,
             InferenceOptions {
                 infer_ctx_attributes: !config.args.inference_options.disable_infer_ctx_attributes,
                 use_code_flow_analysis: config.args.inference_options.use_code_flow_analysis,
@@ -253,7 +251,7 @@ impl Server {
         // Check for a prelude file. We skip verifying that `//tools/build_tools` is actually a package (i.e.
         // that it actually contains a `BUILD.bazel`) file for simplicity.
         if let Ok((prelude, contents)) = load_bazel_prelude(&bazel_cx.info.workspace) {
-            info!("found prelude file at {:?}", prelude);
+            info!("found prelude file at {}", prelude.display());
             let file_id = path_interner.intern_path(prelude);
             let mut change = Change::default();
             change.create_file(
@@ -273,11 +271,11 @@ impl Server {
             workspace.clone(),
             !config.args.disable_bcr_network,
         ));
-        analysis.set_module_registry(Arc::new(BcrModuleRegistry(bcr_client.clone())));
+        analysis.set_module_registry(Arc::new(BcrModuleRegistry(Arc::clone(&bcr_client))));
 
         let disable_workspace_indexing = config.args.disable_workspace_indexing;
         let analysis_debounce_interval = config.args.analysis_debounce_interval;
-        let server = Server {
+        let server = Self {
             config: Arc::new(config),
             connection,
             req_queue: Default::default(),
@@ -311,8 +309,7 @@ impl Server {
 
         if server.bzlmod_enabled && workspace.is_dir() {
             let initial_modules = fs::read_to_string(workspace.join("MODULE.bazel"))
-                .map(|contents| extract_module_names_from_text(&contents))
-                .unwrap_or_default();
+                .map_or_default(|contents| extract_module_names_from_text(&contents));
             server.prefetch_bcr_metadata(initial_modules, Vec::new(), true);
         }
 
@@ -329,7 +326,7 @@ impl Server {
 
     pub(crate) fn snapshot(&self) -> ServerSnapshot {
         ServerSnapshot {
-            config: self.config.clone(),
+            config: Arc::clone(&self.config),
             analysis_snapshot: self.analysis.snapshot(),
             document_manager: Arc::clone(&self.document_manager),
         }
@@ -348,14 +345,13 @@ impl Server {
         let mut prelude_file = None;
 
         for (file_id, change_kind) in changes {
-            let document = match document_manager.get(file_id) {
-                Some(document) => document,
-                None => continue,
+            let Some(document) = document_manager.get(file_id) else {
+                continue;
             };
             match change_kind {
                 DocumentChangeKind::Create => {
                     if document.info.api_context == APIContext::Prelude {
-                        prelude_file = Some(file_id)
+                        prelude_file = Some(file_id);
                     }
 
                     change.create_file(file_id, document.info.clone(), document.contents.clone());
@@ -407,13 +403,13 @@ impl Server {
                 message: message.to_string(),
                 typ: lsp_types::MessageType::ERROR,
             },
-        )
+        );
     }
 
     pub(crate) fn fetch_bazel_external_repos(&mut self) {
         let repos = mem::take(&mut self.pending_repos);
         let files = mem::take(&mut self.pending_files);
-        let bazel_client = self.bazel_client.clone();
+        let bazel_client = Arc::clone(&self.bazel_client);
         let bzlmod_enabled = self.bzlmod_enabled;
 
         self.is_fetching_repos = true;
@@ -428,17 +424,14 @@ impl Server {
             let mut failed_repos = vec![];
 
             for repo in &repos {
-                debug!("fetching external repository \"@@{}\"", repo);
+                debug!("fetching external repository \"@@{repo}\"");
                 if let Err(err) = if bzlmod_enabled {
                     bazel_client.fetch_repo(repo)
                 } else {
                     bazel_client.null_query_external_repo_targets(repo)
                 } {
                     failed_repos.push(repo.clone());
-                    error!(
-                        "failed to fetch external repository \"@@{}\": {}",
-                        repo, err
-                    );
+                    error!("failed to fetch external repository \"@@{repo}\": {err}");
                 }
             }
 
@@ -456,7 +449,7 @@ impl Server {
         workspace: PathBuf,
         external_output_base: PathBuf,
     ) {
-        let bazel_client = self.bazel_client.clone();
+        let bazel_client = Arc::clone(&self.bazel_client);
         let bzlmod_enabled = self.bzlmod_enabled;
         self.task_pool_handle.spawn(move || {
             let mut files = collect_workspace_starlark_files(&workspace);
@@ -467,11 +460,10 @@ impl Server {
                 let ext_count = ext_files.len();
                 files.extend(ext_files);
                 info!(
-                    "indexed {} workspace Starlark files and {} external .bzl/.scl files",
-                    ws_count, ext_count
+                    "indexed {ws_count} workspace Starlark files and {ext_count} external .bzl/.scl files"
                 );
             } else {
-                info!("indexed {} workspace Starlark files", ws_count);
+                info!("indexed {ws_count} workspace Starlark files");
             }
             Task::WorkspaceFilesIndexed(files)
         });
@@ -501,7 +493,7 @@ impl Server {
                 },
             );
         }
-        let bazel_client = self.bazel_client.clone();
+        let bazel_client = Arc::clone(&self.bazel_client);
         self.task_pool_handle.spawn(move || {
             let res = BazelContext::new(&*bazel_client).map_err(|err| err.to_string());
             Task::BazelReinitialized(Box::new(res))
@@ -526,7 +518,7 @@ impl Server {
 
         self.targets_refresh_pending = false;
         self.last_targets_refresh = Some(Instant::now());
-        let bazel_client = self.bazel_client.clone();
+        let bazel_client = Arc::clone(&self.bazel_client);
 
         self.is_refreshing_all_workspace_targets = true;
         self.task_pool_handle.spawn_with_sender(move |sender| {
@@ -539,7 +531,7 @@ impl Server {
             let targets = match bazel_client.query_all_workspace_targets() {
                 Ok(targets) => Some(targets),
                 Err(err) => {
-                    error!("failed to query all workspace targets: {}", err);
+                    error!("failed to query all workspace targets: {err}");
                     None
                 }
             };
@@ -558,8 +550,8 @@ impl Server {
         file_ids: Vec<FileId>,
         refresh_local: bool,
     ) {
-        let bcr_client = self.bcr_client.clone();
-        let bazel_client = self.bazel_client.clone();
+        let bcr_client = Arc::clone(&self.bcr_client);
+        let bazel_client = Arc::clone(&self.bazel_client);
         let bzlmod_enabled = self.bzlmod_enabled;
         self.task_pool_handle.spawn(move || {
             use rayon::prelude::*;
@@ -627,14 +619,12 @@ pub(crate) fn extract_module_names_from_text(contents: &str) -> Vec<String> {
                 }
                 _ => None,
             };
-            if let Some(ast::Expression::Literal(lit)) = expr {
-                if let ast::LiteralKind::String(tok) = lit.kind() {
-                    if let Some(val) = tok.value() {
-                        if !val.is_empty() {
-                            names.push(val.to_string());
-                        }
-                    }
-                }
+            if let Some(ast::Expression::Literal(lit)) = expr
+                && let ast::LiteralKind::String(tok) = lit.kind()
+                && let Some(val) = tok.value()
+                && !val.is_empty()
+            {
+                names.push(val.to_string());
             }
         }
     }
@@ -670,10 +660,10 @@ fn should_skip_dir(workspace: &Path, ignored: &[PathBuf], entry: &walkdir::DirEn
     {
         return true;
     }
-    if let Ok(rel) = entry.path().strip_prefix(workspace) {
-        if ignored.iter().any(|prefix| rel.starts_with(prefix)) {
-            return true;
-        }
+    if let Ok(rel) = entry.path().strip_prefix(workspace)
+        && ignored.iter().any(|prefix| rel.starts_with(prefix))
+    {
+        return true;
     }
     false
 }

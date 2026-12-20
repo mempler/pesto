@@ -67,7 +67,7 @@ fn add_tests_from_comment_blocks(
         }
 
         // Try to find a test header, e.g. "test first_example".
-        let mut lines = block.lines.iter().map(|line| line.as_str());
+        let mut lines = block.lines.iter().map(String::as_str);
         let header = loop {
             match lines.next() {
                 Some(line) => {
@@ -83,14 +83,13 @@ fn add_tests_from_comment_blocks(
         };
 
         // If this comment block doesn't have a test header, continue.
-        let (kind, name) = match header {
-            Some(header) => header,
-            None => continue,
+        let Some((kind, name)) = header else {
+            continue;
         };
 
         // Check for an existing test with the given name.
         if tests.contains_key(name) {
-            return Err(anyhow!("duplicate test name: {}", name));
+            return Err(anyhow!("duplicate test name: {name}"));
         }
 
         let text = lines.collect::<Vec<_>>().join("\n");

@@ -4,13 +4,13 @@ use std::fmt::Write;
 use std::fs;
 use std::path::PathBuf;
 
-use expect_test::expect_file;
 use expect_test::ExpectFile;
+use expect_test::expect_file;
 use runfiles::find_runfiles_dir;
 
-use crate::parse;
 use crate::StrStep;
 use crate::StrWithTokens;
+use crate::parse;
 
 fn check(input: &str, expected: ExpectFile) {
     let str_with_tokens = StrWithTokens::new(input);
@@ -70,14 +70,15 @@ fn collect_test_cases(dir: &'static str) -> Result<Vec<TestCase>, Box<dyn error:
     let filter = env::var("TEST_FILTER").ok();
 
     // let crate_root = find_runfiles_dir()?.join("pesto/crates/pesto_parser");
-    let root = find_runfiles_dir()
-        .map(|dir| dir.join("_main/crates/pesto_parser"))
-        .unwrap_or_else(|_| {
+    let root = find_runfiles_dir().map_or_else(
+        |_| {
             PathBuf::from(
                 env::var("CARGO_MANIFEST_DIR")
                     .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string()),
             )
-        });
+        },
+        |dir| dir.join("_main/crates/pesto_parser"),
+    );
 
     // Determine the test data directory.
     let test_data_dir = root.join(dir);
@@ -96,23 +97,20 @@ fn collect_test_cases(dir: &'static str) -> Result<Vec<TestCase>, Box<dyn error:
 
         // If a filter was specified, check if the test name (the base name of the file without the extension) matches it.
         let stripped = entry_path.with_extension("");
-        let test_name = match stripped.file_name().and_then(|name| name.to_str()) {
-            Some(test_name) => test_name,
-            None => {
-                continue;
-            }
+        let Some(test_name) = stripped.file_name().and_then(|name| name.to_str()) else {
+            continue;
         };
-        if let Some(ref filter) = filter {
-            if !test_name.contains(filter) {
-                continue;
-            }
+        if let Some(ref filter) = filter
+            && !test_name.contains(filter)
+        {
+            continue;
         }
 
         // For a Starlark source file `source.star`, the corresponding expect file is `source.rast`.
         let input = fs::read_to_string(&entry_path)?;
         let expect_file = stripped.with_extension("rast");
 
-        test_cases.push(TestCase { input, expect_file })
+        test_cases.push(TestCase { input, expect_file });
     }
 
     Ok(test_cases)

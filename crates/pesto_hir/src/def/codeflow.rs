@@ -4,19 +4,19 @@ use id_arena::Id;
 use pesto_common::File;
 use rustc_hash::FxHashMap;
 
-use crate::def::scope::module_scopes;
-use crate::def::scope::ExecutionScopeId;
-use crate::def::scope::ScopeHirId;
-use crate::def::scope::Scopes;
-use crate::def::CompClause;
-use crate::def::Expr;
-use crate::def::Stmt;
-use crate::def::StmtId;
-use crate::lower;
 use crate::Db;
 use crate::ExprId;
 use crate::Module;
 use crate::Name;
+use crate::def::CompClause;
+use crate::def::Expr;
+use crate::def::Stmt;
+use crate::def::StmtId;
+use crate::def::scope::ExecutionScopeId;
+use crate::def::scope::ScopeHirId;
+use crate::def::scope::Scopes;
+use crate::def::scope::module_scopes;
+use crate::lower;
 
 #[allow(unused)]
 pub(crate) mod pretty;
@@ -160,7 +160,7 @@ impl<'a> CodeFlowLoweringContext<'a> {
                 stmts,
             } => {
                 self.lower_expr(*iterable);
-                for target in targets.iter() {
+                for target in targets {
                     self.lower_assignment_target(*target, *iterable);
                 }
 
@@ -237,7 +237,7 @@ impl<'a> CodeFlowLoweringContext<'a> {
                 self.curr_node = self.new_flow_node(FlowNode::Call {
                     expr,
                     antecedent: self.curr_node,
-                })
+                });
             }
             expr => expr.walk_child_exprs(|expr| {
                 self.lower_expr(expr);
@@ -247,7 +247,7 @@ impl<'a> CodeFlowLoweringContext<'a> {
 
     fn lower_assignment_target(&mut self, expr: ExprId, source: ExprId) {
         match &self.module[expr] {
-            Expr::Name { ref name } => {
+            Expr::Name { name } => {
                 self.curr_node = self.new_flow_node(FlowNode::Assign {
                     expr,
                     name: name.clone(),
@@ -263,7 +263,7 @@ impl<'a> CodeFlowLoweringContext<'a> {
                 self.lower_assignment_target(*expr, source);
             }
             Expr::Tuple { exprs } | Expr::List { exprs } => {
-                for expr in exprs.iter() {
+                for expr in exprs {
                     self.lower_assignment_target(*expr, source);
                 }
             }
@@ -274,11 +274,11 @@ impl<'a> CodeFlowLoweringContext<'a> {
     }
 
     fn lower_comp_clauses(&mut self, comp_clauses: &[CompClause]) {
-        for comp_clause in comp_clauses.iter() {
+        for comp_clause in comp_clauses {
             match comp_clause {
                 CompClause::For { iterable, targets } => {
                     self.lower_expr(*iterable);
-                    for target in targets.iter() {
+                    for target in targets {
                         self.lower_assignment_target(*target, *iterable);
                     }
                 }
@@ -356,8 +356,8 @@ pub(crate) fn code_flow_graph(db: &dyn Db, file: File) -> CodeFlowGraphResult {
 
 #[cfg(test)]
 mod tests {
-    use expect_test::expect;
     use expect_test::Expect;
+    use expect_test::expect;
     use pesto_bazel::APIContext;
     use pesto_common::FileId;
     use pesto_common::FileInfo;
@@ -549,7 +549,7 @@ nums = [x for x in [1, 2, 3]]
                     }
 
             "#]],
-        )
+        );
     }
 
     #[test]
@@ -832,7 +832,7 @@ for x in [1, 2, 3]:
                     }
 
             "#]],
-        )
+        );
     }
 
     #[test]

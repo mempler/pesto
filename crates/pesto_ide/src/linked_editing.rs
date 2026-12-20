@@ -1,9 +1,9 @@
 use pesto_syntax::TextRange;
 
-use crate::find_references::find_symbol_occurrences;
-use crate::find_references::OccurrenceKind;
 use crate::Database;
 use crate::FilePosition;
+use crate::find_references::OccurrenceKind;
+use crate::find_references::find_symbol_occurrences;
 
 pub(crate) fn linked_editing_ranges(db: &Database, pos: FilePosition) -> Option<Vec<TextRange>> {
     let res = find_symbol_occurrences(db, pos, false, false)?;

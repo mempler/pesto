@@ -4,12 +4,12 @@ use std::io::Write;
 use std::io::{self};
 use std::net::TcpStream;
 use std::net::ToSocketAddrs;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -18,8 +18,6 @@ use anyhow::anyhow;
 use anyhow::bail;
 use prost::Message;
 
-use crate::starlark_debugging::debug_event;
-use crate::starlark_debugging::debug_request;
 use crate::starlark_debugging::Breakpoint;
 use crate::starlark_debugging::ContinueExecutionRequest;
 use crate::starlark_debugging::DebugEvent;
@@ -33,6 +31,8 @@ use crate::starlark_debugging::SetBreakpointsRequest;
 use crate::starlark_debugging::StartDebuggingRequest;
 use crate::starlark_debugging::Stepping;
 use crate::starlark_debugging::Value;
+use crate::starlark_debugging::debug_event;
+use crate::starlark_debugging::debug_request;
 
 const MAX_DELIMITED_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -56,31 +56,27 @@ pub fn read_delimited_message<M: Message + Default>(
     let mut byte = [0u8; 1];
 
     loop {
-        match reader.read(&mut byte)? {
-            0 => {
-                if shift == 0 {
-                    return Ok(None);
-                }
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated varint length prefix",
-                ));
+        if reader.read(&mut byte)? == 0 {
+            if shift == 0 {
+                return Ok(None);
             }
-            _ => {
-                let b = byte[0];
-                if shift >= 64 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "varint length prefix overflow",
-                    ));
-                }
-                len |= ((b & 0x7f) as usize) << shift;
-                if (b & 0x80) == 0 {
-                    break;
-                }
-                shift += 7;
-            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated varint length prefix",
+            ));
         }
+        let b = byte[0];
+        if shift >= 64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "varint length prefix overflow",
+            ));
+        }
+        len |= ((b & 0x7f) as usize) << shift;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        shift += 7;
     }
 
     if len > MAX_DELIMITED_MESSAGE_BYTES {
@@ -124,15 +120,18 @@ impl StarlarkDebugClient {
 
         let stream = loop {
             if should_abort() {
-                bail!("aborted connecting to Starlark debug server at {addr_str}: target process exited");
+                bail!(
+                    "aborted connecting to Starlark debug server at {addr_str}: target process exited"
+                );
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(anyhow!(
                     "timed out connecting to Starlark debug server at {addr_str}: {}",
-                    last_err
-                        .map(|e: io::Error| e.to_string())
-                        .unwrap_or_else(|| "deadline exceeded".to_string())
+                    last_err.map_or_else(
+                        || "deadline exceeded".to_string(),
+                        |e: io::Error| e.to_string()
+                    )
                 ));
             }
             let attempt_timeout = remaining.min(Duration::from_millis(500));
@@ -328,8 +327,6 @@ impl StarlarkDebugClient {
 mod tests {
     use std::io::Cursor;
     use std::net::TcpListener;
-    use std::thread;
-    use std::time::Duration;
 
     use super::*;
     use crate::starlark_debugging::EvaluateResponse;
@@ -353,9 +350,11 @@ mod tests {
         let mut cursor = Cursor::new(buf);
         let decoded: DebugRequest = read_delimited_message(&mut cursor).unwrap().unwrap();
         assert_eq!(decoded, req);
-        assert!(read_delimited_message::<DebugRequest>(&mut cursor)
-            .unwrap()
-            .is_none());
+        assert!(
+            read_delimited_message::<DebugRequest>(&mut cursor)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -439,7 +438,7 @@ mod tests {
                 }
                 other => panic!("unexpected event: {other:?}"),
             },
-            other => panic!("unexpected server event: {other:?}"),
+            DebugServerEvent::Disconnected(reason) => panic!("unexpected disconnect: {reason:?}"),
         }
         let val = client.evaluate(9, "120 + 3".to_string()).unwrap();
         assert_eq!(val.description, "123");

@@ -1,14 +1,14 @@
 use pesto_bazel::APIContext;
-use pesto_common::parse;
 use pesto_common::Db as _;
 use pesto_common::FileId;
 use pesto_common::FileInfo;
+use pesto_common::parse;
+use pesto_syntax::TextRange;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::{self};
-use pesto_syntax::TextRange;
 
-use crate::build_targets;
 use crate::Database;
+use crate::build_targets;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeLens {
@@ -66,7 +66,7 @@ pub(crate) fn code_lens(db: &Database, file_id: FileId) -> Option<Vec<CodeLens>>
         let Some(target_name) = target_name else {
             continue;
         };
-        let label = format!("//{}:{}", package, target_name);
+        let label = format!("//{package}:{target_name}");
         let range = callee.syntax().text_range();
         let ref_count = build_targets::find_target_references(db, &package, &target_name)
             .into_iter()
@@ -74,14 +74,14 @@ pub(crate) fn code_lens(db: &Database, file_id: FileId) -> Option<Vec<CodeLens>>
             .count();
         lenses.push(CodeLens {
             range,
-            title: format!("Build {}", label),
+            title: format!("Build {label}"),
             command: "pesto.bazelBuild".to_string(),
             arguments: vec![label.clone()],
         });
         if rule_name.ends_with("_test") || rule_name == "test_suite" {
             lenses.push(CodeLens {
                 range,
-                title: format!("Test {}", label),
+                title: format!("Test {label}"),
                 command: "pesto.bazelTest".to_string(),
                 arguments: vec![label],
             });
@@ -92,7 +92,7 @@ pub(crate) fn code_lens(db: &Database, file_id: FileId) -> Option<Vec<CodeLens>>
                 title: if ref_count == 1 {
                     "1 reference".to_string()
                 } else {
-                    format!("{} references", ref_count)
+                    format!("{ref_count} references")
                 },
                 command: String::new(),
                 arguments: Vec::new(),

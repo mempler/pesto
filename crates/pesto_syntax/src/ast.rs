@@ -3,9 +3,9 @@ use std::fmt::Write;
 use std::marker::PhantomData;
 use std::str::Chars;
 
+pub use rowan::Direction;
 pub use rowan::ast::AstNode;
 pub use rowan::ast::AstPtr;
-pub use rowan::Direction;
 
 use crate::StarlarkLanguage;
 use crate::SyntaxKind::*;
@@ -13,8 +13,8 @@ use crate::SyntaxKind::{self};
 use crate::SyntaxNode;
 use crate::SyntaxNodeChildren;
 use crate::SyntaxToken;
-use crate::TextSize;
 use crate::T;
+use crate::TextSize;
 
 #[macro_export]
 macro_rules! match_ast {
@@ -142,7 +142,7 @@ pub struct AstChildren<N> {
 
 impl<N> AstChildren<N> {
     fn new(parent: &SyntaxNode) -> Self {
-        AstChildren {
+        Self {
             inner: parent.children(),
             phantom: PhantomData,
         }
@@ -170,7 +170,7 @@ fn children<N: AstNode<Language = StarlarkLanguage>>(
 fn token(parent: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxToken> {
     parent
         .children_with_tokens()
-        .filter_map(|element| element.into_token())
+        .filter_map(rowan::NodeOrToken::into_token)
         .find(|token| token.kind() == kind)
 }
 
@@ -354,7 +354,7 @@ impl AssignStmt {
     pub fn assign_op_info(&self) -> Option<(SyntaxToken, AssignOp)> {
         self.syntax()
             .children_with_tokens()
-            .filter_map(|el| el.into_token())
+            .filter_map(rowan::NodeOrToken::into_token)
             .find_map(|token| {
                 let op = match token.kind() {
                     T![=] => AssignOp::Normal,
@@ -383,7 +383,7 @@ impl AssignStmt {
         self.syntax
             .siblings_with_tokens(Direction::Next)
             .take_while(|el| !matches!(el.kind(), T![;] | T!['\n']))
-            .filter_map(|el| el.into_node())
+            .filter_map(rowan::NodeOrToken::into_node)
             .find_map(TypeComment::cast)
     }
 }
@@ -474,22 +474,22 @@ impl AstNode for Expression {
 
     fn syntax(&self) -> &SyntaxNode {
         match self {
-            Expression::Name(NameRef { syntax }) => syntax,
-            Expression::Literal(LiteralExpr { syntax }) => syntax,
-            Expression::If(IfExpr { syntax }) => syntax,
-            Expression::Unary(UnaryExpr { syntax }) => syntax,
-            Expression::Binary(BinaryExpr { syntax }) => syntax,
-            Expression::Lambda(LambdaExpr { syntax }) => syntax,
-            Expression::List(ListExpr { syntax }) => syntax,
-            Expression::ListComp(ListComp { syntax }) => syntax,
-            Expression::Dict(DictExpr { syntax }) => syntax,
-            Expression::DictComp(DictComp { syntax }) => syntax,
-            Expression::Tuple(TupleExpr { syntax }) => syntax,
-            Expression::Paren(ParenExpr { syntax }) => syntax,
-            Expression::Dot(DotExpr { syntax }) => syntax,
-            Expression::Call(CallExpr { syntax }) => syntax,
-            Expression::Index(IndexExpr { syntax }) => syntax,
-            Expression::Slice(SliceExpr { syntax }) => syntax,
+            Self::Name(NameRef { syntax }) => syntax,
+            Self::Literal(LiteralExpr { syntax }) => syntax,
+            Self::If(IfExpr { syntax }) => syntax,
+            Self::Unary(UnaryExpr { syntax }) => syntax,
+            Self::Binary(BinaryExpr { syntax }) => syntax,
+            Self::Lambda(LambdaExpr { syntax }) => syntax,
+            Self::List(ListExpr { syntax }) => syntax,
+            Self::ListComp(ListComp { syntax }) => syntax,
+            Self::Dict(DictExpr { syntax }) => syntax,
+            Self::DictComp(DictComp { syntax }) => syntax,
+            Self::Tuple(TupleExpr { syntax }) => syntax,
+            Self::Paren(ParenExpr { syntax }) => syntax,
+            Self::Dot(DotExpr { syntax }) => syntax,
+            Self::Call(CallExpr { syntax }) => syntax,
+            Self::Index(IndexExpr { syntax }) => syntax,
+            Self::Slice(SliceExpr { syntax }) => syntax,
         }
     }
 }
@@ -525,7 +525,7 @@ impl LiteralExpr {
         self.syntax
             .children_with_tokens()
             .find(|el| !el.kind().is_trivia_token())
-            .and_then(|el| el.into_token())
+            .and_then(rowan::NodeOrToken::into_token)
             .unwrap()
     }
 
@@ -576,7 +576,7 @@ impl UnaryExpr {
     pub fn unary_op_info(&self) -> Option<(SyntaxToken, UnaryOp)> {
         self.syntax
             .children_with_tokens()
-            .filter_map(|el| el.into_token())
+            .filter_map(rowan::NodeOrToken::into_token)
             .find_map(|token| {
                 let op = match token.kind() {
                     T![+] => UnaryOp::Arith(UnaryArithOp::Add),
@@ -603,7 +603,7 @@ impl BinaryExpr {
     pub fn binary_op_info(&self) -> Option<(SyntaxToken, BinaryOp)> {
         self.syntax
             .children_with_tokens()
-            .filter_map(|el| el.into_token())
+            .filter_map(rowan::NodeOrToken::into_token)
             .find_map(|token| {
                 let op = match token.kind() {
                     T![+] => BinaryOp::Arith(ArithOp::Add),
@@ -707,7 +707,7 @@ impl SliceExpr {
         self.syntax()
             .children_with_tokens()
             .take_while(|el| el.kind() != T![:])
-            .filter_map(|el| el.into_node())
+            .filter_map(rowan::NodeOrToken::into_node)
             .filter_map(Expression::cast)
             .nth(1)
     }
@@ -719,7 +719,7 @@ impl SliceExpr {
             .skip_while(|el| el.kind() != T![:])
             .skip(1)
             .take_while(|el| el.kind() != T![:])
-            .filter_map(|el| el.into_node())
+            .filter_map(rowan::NodeOrToken::into_node)
             .find_map(Expression::cast)
     }
 
@@ -731,7 +731,7 @@ impl SliceExpr {
             .skip(1)
             .skip_while(|el| el.kind() != T![:])
             .skip(1)
-            .filter_map(|el| el.into_node())
+            .filter_map(rowan::NodeOrToken::into_node)
             .find_map(Expression::cast)
     }
 }
@@ -827,9 +827,9 @@ pub enum Parameter {
 impl Parameter {
     pub fn type_annotation(&self) -> Option<Type> {
         match self {
-            Parameter::Simple(param) => param.type_annotation(),
-            Parameter::ArgsList(param) => param.type_annotation(),
-            Parameter::KwargsDict(param) => param.type_annotation(),
+            Self::Simple(param) => param.type_annotation(),
+            Self::ArgsList(param) => param.type_annotation(),
+            Self::KwargsDict(param) => param.type_annotation(),
         }
     }
 
@@ -838,15 +838,15 @@ impl Parameter {
             .siblings_with_tokens(Direction::Next)
             .skip(1)
             .take_while(|el| el.kind() != CLOSE_PAREN && !Self::can_cast(el.kind()))
-            .filter_map(|el| el.into_node())
+            .filter_map(rowan::NodeOrToken::into_node)
             .find_map(TypeComment::cast)
     }
 
     pub fn name(&self) -> Option<std::string::String> {
         match self {
-            Parameter::Simple(param) => param.name(),
-            Parameter::ArgsList(param) => param.name(),
-            Parameter::KwargsDict(param) => param.name(),
+            Self::Simple(param) => param.name(),
+            Self::ArgsList(param) => param.name(),
+            Self::KwargsDict(param) => param.name(),
         }
         .and_then(|name| name.name())
         .map(|token| token.text().to_string())
@@ -962,8 +962,8 @@ impl AstNode for CompClause {
         Self: Sized,
     {
         Some(match syntax.kind() {
-            COMP_CLAUSE_FOR => CompClause::For(CompClauseFor { syntax }),
-            COMP_CLAUSE_IF => CompClause::If(CompClauseIf { syntax }),
+            COMP_CLAUSE_FOR => Self::For(CompClauseFor { syntax }),
+            COMP_CLAUSE_IF => Self::If(CompClauseIf { syntax }),
             _ => return None,
         })
     }
@@ -1007,16 +1007,16 @@ impl AstNode for LoadItem {
         Self: Sized,
     {
         Some(match syntax.kind() {
-            DIRECT_LOAD_ITEM => LoadItem::Direct(DirectLoadItem { syntax }),
-            ALIASED_LOAD_ITEM => LoadItem::Aliased(AliasedLoadItem { syntax }),
+            DIRECT_LOAD_ITEM => Self::Direct(DirectLoadItem { syntax }),
+            ALIASED_LOAD_ITEM => Self::Aliased(AliasedLoadItem { syntax }),
             _ => return None,
         })
     }
 
     fn syntax(&self) -> &SyntaxNode {
         match self {
-            LoadItem::Direct(DirectLoadItem { syntax }) => syntax,
-            LoadItem::Aliased(AliasedLoadItem { syntax }) => syntax,
+            Self::Direct(DirectLoadItem { syntax }) => syntax,
+            Self::Aliased(AliasedLoadItem { syntax }) => syntax,
         }
     }
 }
@@ -1044,11 +1044,11 @@ pub enum BinaryOp {
 impl std::fmt::Display for BinaryOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            BinaryOp::Arith(op) => std::fmt::Display::fmt(op, f),
-            BinaryOp::Bitwise(op) => std::fmt::Display::fmt(op, f),
-            BinaryOp::Cmp(op) => std::fmt::Display::fmt(op, f),
-            BinaryOp::Logic(op) => std::fmt::Display::fmt(op, f),
-            BinaryOp::MemberOp(op) => std::fmt::Display::fmt(op, f),
+            Self::Arith(op) => std::fmt::Display::fmt(op, f),
+            Self::Bitwise(op) => std::fmt::Display::fmt(op, f),
+            Self::Cmp(op) => std::fmt::Display::fmt(op, f),
+            Self::Logic(op) => std::fmt::Display::fmt(op, f),
+            Self::MemberOp(op) => std::fmt::Display::fmt(op, f),
         }
     }
 }
@@ -1066,12 +1066,12 @@ pub enum ArithOp {
 impl std::fmt::Display for ArithOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            ArithOp::Add => "+",
-            ArithOp::Sub => "-",
-            ArithOp::Mul => "*",
-            ArithOp::Div => "/",
-            ArithOp::Flr => "//",
-            ArithOp::Mod => "%",
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Mul => "*",
+            Self::Div => "/",
+            Self::Flr => "//",
+            Self::Mod => "%",
         })
     }
 }
@@ -1088,11 +1088,11 @@ pub enum BitwiseOp {
 impl std::fmt::Display for BitwiseOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            BitwiseOp::And => "&",
-            BitwiseOp::Or => "|",
-            BitwiseOp::Xor => "^",
-            BitwiseOp::Shl => "<<",
-            BitwiseOp::Shr => ">>",
+            Self::And => "&",
+            Self::Or => "|",
+            Self::Xor => "^",
+            Self::Shl => "<<",
+            Self::Shr => ">>",
         })
     }
 }
@@ -1110,12 +1110,12 @@ pub enum CmpOp {
 impl std::fmt::Display for CmpOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            CmpOp::Eq => "==",
-            CmpOp::Ne => "!=",
-            CmpOp::Lt => "<",
-            CmpOp::Gt => ">",
-            CmpOp::Le => "<=",
-            CmpOp::Ge => ">=",
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::Lt => "<",
+            Self::Gt => ">",
+            Self::Le => "<=",
+            Self::Ge => ">=",
         })
     }
 }
@@ -1129,8 +1129,8 @@ pub enum LogicOp {
 impl std::fmt::Display for LogicOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            LogicOp::And => "and",
-            LogicOp::Or => "or",
+            Self::And => "and",
+            Self::Or => "or",
         })
     }
 }
@@ -1144,8 +1144,8 @@ pub enum MemberOp {
 impl std::fmt::Display for MemberOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            MemberOp::In => "in",
-            MemberOp::NotIn => "not in",
+            Self::In => "in",
+            Self::NotIn => "not in",
         })
     }
 }
@@ -1160,9 +1160,9 @@ pub enum AssignOp {
 impl std::fmt::Display for AssignOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AssignOp::Normal => f.write_char('='),
-            AssignOp::Arith(op) => std::fmt::Display::fmt(op, f),
-            AssignOp::Bitwise(op) => std::fmt::Display::fmt(op, f),
+            Self::Normal => f.write_char('='),
+            Self::Arith(op) => std::fmt::Display::fmt(op, f),
+            Self::Bitwise(op) => std::fmt::Display::fmt(op, f),
         }
     }
 }
@@ -1180,12 +1180,12 @@ pub enum ArithAssignOp {
 impl std::fmt::Display for ArithAssignOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            ArithAssignOp::Add => "+=",
-            ArithAssignOp::Sub => "-=",
-            ArithAssignOp::Mul => "*=",
-            ArithAssignOp::Div => "/=",
-            ArithAssignOp::Flr => "//=",
-            ArithAssignOp::Mod => "%=",
+            Self::Add => "+=",
+            Self::Sub => "-=",
+            Self::Mul => "*=",
+            Self::Div => "/=",
+            Self::Flr => "//=",
+            Self::Mod => "%=",
         })
     }
 }
@@ -1202,11 +1202,11 @@ pub enum BitwiseAssignOp {
 impl std::fmt::Display for BitwiseAssignOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            BitwiseAssignOp::And => "&=",
-            BitwiseAssignOp::Or => "|=",
-            BitwiseAssignOp::Shl => "<<=",
-            BitwiseAssignOp::Shr => ">>=",
-            BitwiseAssignOp::Xor => "^=",
+            Self::And => "&=",
+            Self::Or => "|=",
+            Self::Shl => "<<=",
+            Self::Shr => ">>=",
+            Self::Xor => "^=",
         })
     }
 }
@@ -1221,9 +1221,9 @@ pub enum UnaryOp {
 impl std::fmt::Display for UnaryOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            UnaryOp::Arith(op) => std::fmt::Display::fmt(op, f),
-            UnaryOp::Inv => f.write_char('~'),
-            UnaryOp::Not => f.write_char('!'),
+            Self::Arith(op) => std::fmt::Display::fmt(op, f),
+            Self::Inv => f.write_char('~'),
+            Self::Not => f.write_char('!'),
         }
     }
 }
@@ -1237,8 +1237,8 @@ pub enum UnaryArithOp {
 impl std::fmt::Display for UnaryArithOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_char(match self {
-            UnaryArithOp::Add => '+',
-            UnaryArithOp::Sub => '-',
+            Self::Add => '+',
+            Self::Sub => '-',
         })
     }
 }
@@ -1286,7 +1286,7 @@ impl String {
             Some('r') => {
                 is_raw = true;
                 cursor.bump();
-                if let Some('b') = cursor.first() {
+                if cursor.first() == Some('b') {
                     is_bytes = true;
                     cursor.bump();
                 }
@@ -1294,7 +1294,7 @@ impl String {
             Some('b') => {
                 is_bytes = true;
                 cursor.bump();
-                if let Some('r') = cursor.first() {
+                if cursor.first() == Some('r') {
                     is_raw = true;
                     cursor.bump();
                 }
@@ -1433,10 +1433,10 @@ impl AstNode for Type {
 
     fn syntax(&self) -> &rowan::SyntaxNode<Self::Language> {
         match self {
-            Type::PathType(type_) => type_.syntax(),
-            Type::UnionType(type_) => type_.syntax(),
-            Type::NoneType(type_) => type_.syntax(),
-            Type::EllipsisType(type_) => type_.syntax(),
+            Self::PathType(type_) => type_.syntax(),
+            Self::UnionType(type_) => type_.syntax(),
+            Self::NoneType(type_) => type_.syntax(),
+            Self::EllipsisType(type_) => type_.syntax(),
         }
     }
 }
@@ -1494,9 +1494,9 @@ pub enum ParameterType {
 impl ParameterType {
     pub fn type_(&self) -> Option<Type> {
         match self {
-            ParameterType::Simple(type_) => type_.type_(),
-            ParameterType::ArgsList(type_) => type_.type_(),
-            ParameterType::KwargsDict(type_) => type_.type_(),
+            Self::Simple(type_) => type_.type_(),
+            Self::ArgsList(type_) => type_.type_(),
+            Self::KwargsDict(type_) => type_.type_(),
         }
     }
 }
@@ -1528,9 +1528,9 @@ impl AstNode for ParameterType {
 
     fn syntax(&self) -> &rowan::SyntaxNode<Self::Language> {
         match self {
-            ParameterType::Simple(type_) => type_.syntax(),
-            ParameterType::ArgsList(type_) => type_.syntax(),
-            ParameterType::KwargsDict(type_) => type_.syntax(),
+            Self::Simple(type_) => type_.syntax(),
+            Self::ArgsList(type_) => type_.syntax(),
+            Self::KwargsDict(type_) => type_.syntax(),
         }
     }
 }

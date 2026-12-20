@@ -59,9 +59,10 @@ pub(super) fn postprocess_step_events(mut events: Vec<StepEvent>) -> Output {
                         _ => unreachable!(),
                     }
                 }
-                for kind in forward_parent_kinds.drain(..).rev() {
+                for kind in forward_parent_kinds.iter().rev().copied() {
                     steps.push(Step::Start { kind });
                 }
+                forward_parent_kinds.clear();
             }
             StepEvent::Finish => steps.push(Step::Finish),
             StepEvent::Token { kind } => steps.push(Step::Token { kind }),

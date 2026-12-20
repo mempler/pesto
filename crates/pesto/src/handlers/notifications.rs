@@ -1,6 +1,6 @@
 use crate::convert;
-use crate::server::extract_module_names_from_text;
 use crate::server::Server;
+use crate::server::extract_module_names_from_text;
 use crate::utils::apply_document_content_changes;
 
 fn is_module_bazel_path(path: &std::path::Path) -> bool {
@@ -52,7 +52,7 @@ pub(crate) fn did_change_text_document(
             .map(|document| document.contents.clone())
             .expect("lookup contents of non-existent file");
         let contents = apply_document_content_changes(contents, params.content_changes);
-        document_manager.modify(file_id, contents, Some(params.text_document.version))
+        document_manager.modify(file_id, contents, Some(params.text_document.version));
     }
     Ok(())
 }
@@ -91,8 +91,7 @@ pub(crate) fn did_save_text_document(
             if let Some(file_id) = dm.lookup_by_path_buf(&path) {
                 let names = dm
                     .get(file_id)
-                    .map(|doc| extract_module_names_from_text(&doc.contents))
-                    .unwrap_or_default();
+                    .map_or_default(|doc| extract_module_names_from_text(&doc.contents));
                 drop(dm);
                 server.prefetch_bcr_metadata(names, vec![file_id], true);
             }
@@ -101,6 +100,7 @@ pub(crate) fn did_save_text_document(
     Ok(())
 }
 
+#[allow(clippy::unnecessary_wraps)]
 pub(crate) fn did_change_watched_files(
     server: &mut Server,
     params: lsp_types::DidChangeWatchedFilesParams,
@@ -140,8 +140,7 @@ pub(crate) fn did_change_watched_files(
                     let file_id = dm.lookup_by_path_buf(&path);
                     let names = file_id
                         .and_then(|id| dm.get(id))
-                        .map(|doc| extract_module_names_from_text(&doc.contents))
-                        .unwrap_or_default();
+                        .map_or_default(|doc| extract_module_names_from_text(&doc.contents));
                     drop(dm);
                     server.prefetch_bcr_metadata(names, file_id.into_iter().collect(), true);
                 }
@@ -163,8 +162,7 @@ pub(crate) fn did_change_watched_files(
                 let file_id = dm.lookup_by_path_buf(&path);
                 let names = file_id
                     .and_then(|id| dm.get(id))
-                    .map(|doc| extract_module_names_from_text(&doc.contents))
-                    .unwrap_or_default();
+                    .map_or_default(|doc| extract_module_names_from_text(&doc.contents));
                 drop(dm);
                 server.prefetch_bcr_metadata(names, file_id.into_iter().collect(), true);
             }

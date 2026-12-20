@@ -12,7 +12,7 @@ pub(crate) enum CursorState {
     AfterLeadingSpaces,
 }
 
-pub struct Cursor<'a> {
+pub(crate) struct Cursor<'a> {
     pub(crate) state: CursorState,
     pub(crate) indents: Vec<u32>,
     pub(crate) type_comment_tokens: bool,
@@ -23,7 +23,7 @@ pub struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
-    pub fn new(input: &'a str) -> Self {
+    pub(crate) fn new(input: &'a str) -> Self {
         Self {
             state: CursorState::BeforeLeadingSpaces,
             chars: input.chars(),
@@ -35,7 +35,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    pub fn new_for_type_comment(input: &'a str) -> Self {
+    pub(crate) fn new_for_type_comment(input: &'a str) -> Self {
         Self {
             type_comment_tokens: true,
             ..Self::new(input)
@@ -98,7 +98,7 @@ impl<'a> Cursor<'a> {
     }
 
     pub(crate) fn close_block(&mut self, closer: char) {
-        if closer == self.closers.last().cloned().unwrap_or(EOF_CHAR) {
+        if closer == self.closers.last().copied().unwrap_or(EOF_CHAR) {
             self.closers.pop();
         }
     }

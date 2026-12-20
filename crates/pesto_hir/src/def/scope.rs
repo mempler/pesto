@@ -1,5 +1,5 @@
-use std::collections::hash_map::Entry;
 use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 
 use either::Either;
 use id_arena::Arena;
@@ -12,6 +12,11 @@ use pesto_common::InFile;
 use pesto_common::Severity;
 use rustc_hash::FxHashMap;
 
+use crate::Db;
+use crate::Module;
+use crate::ModuleInfo;
+use crate::ModuleSourceMap;
+use crate::Name;
 use crate::def::CompClause;
 use crate::def::Expr;
 use crate::def::ExprId;
@@ -23,14 +28,9 @@ use crate::def::ParamId;
 use crate::def::Stmt;
 use crate::def::StmtId;
 use crate::lower;
+use crate::typeck::TypeRef;
 use crate::typeck::builtins::BuiltinFunction;
 use crate::typeck::intrinsics::IntrinsicFunction;
-use crate::typeck::TypeRef;
-use crate::Db;
-use crate::Module;
-use crate::ModuleInfo;
-use crate::ModuleSourceMap;
-use crate::Name;
 
 pub(crate) type ScopeId = Id<Scope>;
 
@@ -107,20 +107,21 @@ pub(crate) enum FunctionDef {
 impl FunctionDef {
     pub(crate) fn func(&self) -> Function {
         match self {
-            FunctionDef::Def { func, .. } => *func,
-            FunctionDef::Lambda { func, .. } => *func,
+            Self::Def { func, .. } => *func,
+            Self::Lambda { func, .. } => *func,
         }
     }
 
     pub(crate) fn stmt(&self) -> Option<InFile<StmtId>> {
         match self {
-            FunctionDef::Def { stmt, .. } => Some(*stmt),
-            FunctionDef::Lambda { .. } => None,
+            Self::Def { stmt, .. } => Some(*stmt),
+            Self::Lambda { .. } => None,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_field_names)]
 pub(crate) struct Scope {
     pub(crate) defs: FxHashMap<Name, Vec<ScopeDef>>,
     pub(crate) execution_scope: ExecutionScopeId,
@@ -147,6 +148,7 @@ impl From<StmtId> for ScopeHirId {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_field_names)]
 pub(crate) struct Scopes {
     pub(crate) scopes: Arena<Scope>,
     pub(crate) scopes_by_hir_id: FxHashMap<ScopeHirId, ScopeId>,
@@ -173,7 +175,7 @@ impl Scopes {
             file: info.file(db),
             module: info.module(db),
             source_map: info.source_map(db),
-            scopes: Scopes {
+            scopes: Self {
                 scopes: Default::default(),
                 scopes_by_hir_id: Default::default(),
                 scopes_by_execution_scope_id: Default::default(),
@@ -319,7 +321,7 @@ impl ScopeCollector<'_> {
                 *current = self.alloc_scope(*current);
                 self.scopes.add_decl(
                     *current,
-                    func.name(self.db).clone(),
+                    func.name(self.db),
                     ScopeDef::Function(FunctionDef::Def {
                         stmt: InFile {
                             file: self.file,
@@ -374,7 +376,7 @@ impl ScopeCollector<'_> {
             }
             Stmt::Load { items, .. } => {
                 *current = self.alloc_scope(*current);
-                for item in items.iter() {
+                for item in items {
                     let name: &str = match &self.module.load_items[*item] {
                         LoadItem::Direct { name, .. } => name,
                         LoadItem::Aliased { alias, .. } => alias.as_str(),
@@ -386,7 +388,7 @@ impl ScopeCollector<'_> {
                             file: self.file,
                             load_item: *item,
                         }),
-                    )
+                    );
                 }
             }
             Stmt::Return { expr } => {
@@ -535,7 +537,7 @@ impl ScopeCollector<'_> {
     }
 
     fn collect_comp_clauses(&mut self, comp_clauses: &[CompClause], current: &mut ScopeId) {
-        for comp_clause in comp_clauses.iter() {
+        for comp_clause in comp_clauses {
             match comp_clause {
                 CompClause::For { iterable, targets } => {
                     self.collect_expr(*iterable, *current, None);
@@ -559,7 +561,7 @@ impl ScopeCollector<'_> {
                 ..
             } = param
             {
-                self.collect_expr(*expr, current, None)
+                self.collect_expr(*expr, current, None);
             }
         }
     }

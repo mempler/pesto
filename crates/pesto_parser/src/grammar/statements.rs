@@ -1,6 +1,5 @@
-use crate::grammar::*;
-use crate::syntax_kind::SyntaxKindSet;
 use crate::SyntaxKind;
+use crate::grammar::*;
 
 pub(crate) const SMALL_STMT_START: SyntaxKindSet = EXPR_START.union(SyntaxKindSet::new(&[
     T![return],
@@ -18,7 +17,7 @@ const SUITE_START: SyntaxKindSet = SMALL_STMT_START.union(SyntaxKindSet::new(&[T
 ///
 /// Grammar: `File = {Statement | newline} eof .
 /// Statement = DefStmt | IfStmt | ForStmt | SimpleStmt .`
-pub(crate) fn statement(p: &mut Parser) {
+pub(crate) fn statement(p: &mut Parser<'_>) {
     match p.current() {
         T![def] => def_stmt(p),
         T![if] => if_stmt(p, T![if]),
@@ -40,7 +39,7 @@ pub(crate) fn statement(p: &mut Parser) {
 /// Parses a function definition.
 ///
 /// Grammar: `DefStmt = 'def' identifier '(' [Parameters [',']] ')' ':' Suite .`
-pub(crate) fn def_stmt(p: &mut Parser) {
+pub(crate) fn def_stmt(p: &mut Parser<'_>) {
     let m = p.start();
     p.bump(T![def]);
 
@@ -73,15 +72,15 @@ pub(crate) fn def_stmt(p: &mut Parser) {
             m.complete(p, DEF_STMT);
             return;
         }
-        p.error("Expected parameter list")
+        p.error("Expected parameter list");
     }
 
     if p.eat(ARROW) {
-        type_comments::union_type(p);
+        union_type(p);
     } else if p.at(T![-]) && p.nth(1) == T![>] {
         p.bump(T![-]);
         p.bump(T![>]);
-        type_comments::union_type(p);
+        union_type(p);
     }
 
     if !p.eat(T![:]) {
@@ -102,7 +101,7 @@ pub(crate) fn def_stmt(p: &mut Parser) {
 /// Parses an `if` statement.
 ///
 /// Grammar: `IfStmt = 'if' Test ':' Suite {'elif' Test ':' Suite} ['else' ':' Suite] .`
-pub(crate) fn if_stmt(p: &mut Parser, if_or_elif: SyntaxKind) {
+pub(crate) fn if_stmt(p: &mut Parser<'_>, if_or_elif: SyntaxKind) {
     let m = p.start();
     p.bump(if_or_elif);
 
@@ -146,7 +145,7 @@ pub(crate) fn if_stmt(p: &mut Parser, if_or_elif: SyntaxKind) {
 /// Parses a `for` statement.
 ///
 /// Grammar: `ForStmt = 'for' LoopVariables 'in' Expression ':' Suite .`
-pub(crate) fn for_stmt(p: &mut Parser) {
+pub(crate) fn for_stmt(p: &mut Parser<'_>) {
     // test test_for_stmt_full
     // for i, value in enumerate(values):
     //     print(i, value)
@@ -203,7 +202,7 @@ pub(crate) fn for_stmt(p: &mut Parser) {
 /// Parses a semicolon-delimited list of small statements.
 ///
 /// Grammar: `SimpleStmt = SmallStmt {';' SmallStmt} [';'] '\n' .`
-pub(crate) fn simple_stmt(p: &mut Parser) {
+pub(crate) fn simple_stmt(p: &mut Parser<'_>) {
     small_stmt(p);
     while p.at(T![;]) && SMALL_STMT_START.contains(p.nth(1)) {
         p.bump(T![;]);
@@ -222,7 +221,7 @@ pub(crate) fn simple_stmt(p: &mut Parser) {
 /// Parses a small statement.
 ///
 /// Grammar: `SmallStmt = ReturnStmt | BreakStmt | ContinueStmt | PassStmt | AssignStmt | ExprStmt | LoadStmt .`
-pub(crate) fn small_stmt(p: &mut Parser) {
+pub(crate) fn small_stmt(p: &mut Parser<'_>) {
     match p.current() {
         T![return] => return_stmt(p),
         T![break] => break_stmt(p),
@@ -236,7 +235,7 @@ pub(crate) fn small_stmt(p: &mut Parser) {
 }
 
 /// Grammar: `ReturnStmt = 'return' [Expression] .`
-pub(crate) fn return_stmt(p: &mut Parser) {
+pub(crate) fn return_stmt(p: &mut Parser<'_>) {
     // test test_return_stmt
     // return
     // return 1 + 2
@@ -249,7 +248,7 @@ pub(crate) fn return_stmt(p: &mut Parser) {
 }
 
 /// Grammar: `BreakStmt = 'break' .`
-pub(crate) fn break_stmt(p: &mut Parser) {
+pub(crate) fn break_stmt(p: &mut Parser<'_>) {
     // test test_break_stmt
     // break
     let m = p.start();
@@ -258,7 +257,7 @@ pub(crate) fn break_stmt(p: &mut Parser) {
 }
 
 /// Grammar: `ContinueStmt = 'continue' .`
-pub(crate) fn continue_stmt(p: &mut Parser) {
+pub(crate) fn continue_stmt(p: &mut Parser<'_>) {
     // test test_continue_stmt
     // continue
     let m = p.start();
@@ -267,7 +266,7 @@ pub(crate) fn continue_stmt(p: &mut Parser) {
 }
 
 /// Grammar: `PassStmt = 'pass' .`
-pub(crate) fn pass_stmt(p: &mut Parser) {
+pub(crate) fn pass_stmt(p: &mut Parser<'_>) {
     // test test_pass_stmt
     // pass
     let m = p.start();
@@ -276,7 +275,7 @@ pub(crate) fn pass_stmt(p: &mut Parser) {
 }
 
 /// Grammar: `LoadStmt = 'load' '(' string {',' [identifier '='] string} [','] ')' .`
-pub(crate) fn load_stmt(p: &mut Parser) {
+pub(crate) fn load_stmt(p: &mut Parser<'_>) {
     let m = p.start();
     p.bump(T![load]);
     if !p.eat(T!['(']) {
@@ -323,18 +322,18 @@ pub(crate) fn load_stmt(p: &mut Parser) {
 }
 
 /// Grammar: `AssignStmt = Expression ('=' | '+=' | '-=' | '*=' | '/=' | '//=' | '%=' | '&=' | '|=' | '^=' | '<<=' | '>>=') Expression .`
-pub(crate) fn assign_or_expr_stmt(p: &mut Parser) {
+pub(crate) fn assign_or_expr_stmt(p: &mut Parser<'_>) {
     let mut completed_marker = tuple_or_paren_expr(p, false);
 
     if p.at(T![:]) {
         let m = completed_marker.precede(p);
         p.bump(T![:]);
-        type_comments::union_type(p);
+        union_type(p);
         if p.eat(T![=]) {
-            if !p.at_kinds(EXPR_START) {
-                p.error_recover_until("Expected expression", STMT_RECOVERY);
-            } else {
+            if p.at_kinds(EXPR_START) {
                 tuple_or_paren_expr(p, false);
+            } else {
+                p.error_recover_until("Expected expression", STMT_RECOVERY);
             }
         }
         m.complete(p, ASSIGN_STMT);
@@ -374,7 +373,7 @@ pub(crate) fn assign_or_expr_stmt(p: &mut Parser) {
 }
 
 /// Grammar: `Suite = [newline indent {Statement} outdent] | SimpleStmt .`
-fn suite(p: &mut Parser) {
+fn suite(p: &mut Parser<'_>) {
     // test test_suite_full
     // def f(x, y): print(x); print(y)
     // def g(x, y):
@@ -405,7 +404,7 @@ fn suite(p: &mut Parser) {
 }
 
 /// Grammar: `LoopVariables = PrimaryExpr {',' PrimaryExpr} .`
-pub(crate) fn loop_variables(p: &mut Parser) {
+pub(crate) fn loop_variables(p: &mut Parser<'_>) {
     let m = p.start();
     primary_expr(p);
     while p.at(T![,]) && PRIMARY_EXPR_START.contains(p.nth(1)) {
@@ -415,7 +414,7 @@ pub(crate) fn loop_variables(p: &mut Parser) {
     m.complete(p, LOOP_VARIABLES);
 }
 
-fn error_block(p: &mut Parser) {
+fn error_block(p: &mut Parser<'_>) {
     // test_err test_error_block
     // x = 1
     //     y = 2

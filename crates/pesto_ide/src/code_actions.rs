@@ -1,22 +1,22 @@
 use pesto_bazel::bzlmod::compare_bzlmod_versions;
-use pesto_common::line_index;
-use pesto_common::parse;
 use pesto_common::Db as _;
 use pesto_common::FileId;
+use pesto_common::line_index;
+use pesto_common::parse;
 use pesto_hir::DisplayWithDb;
 use pesto_hir::Semantics;
+use pesto_syntax::SyntaxNode;
+use pesto_syntax::T;
+use pesto_syntax::TextRange;
+use pesto_syntax::TextSize;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstToken;
 use pesto_syntax::ast::{self};
-use pesto_syntax::SyntaxNode;
-use pesto_syntax::TextRange;
-use pesto_syntax::TextSize;
-use pesto_syntax::T;
 
+use crate::Database;
 use crate::bzlmod;
 use crate::completions::TextEdit;
 use crate::diagnostics::diagnostics;
-use crate::Database;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodeActionKind {
@@ -62,10 +62,9 @@ fn make_load_import_action_edit(
                     .and_then(|m| m.name())
                     .and_then(ast::String::cast)
                     .and_then(|s| s.value())
+                    && load_label.as_ref() == label
                 {
-                    if load_label.as_ref() == label {
-                        existing_load = Some(load_stmt);
-                    }
+                    existing_load = Some(load_stmt);
                 }
             }
         }
@@ -81,10 +80,10 @@ fn make_load_import_action_edit(
         let last_item = existing_load.items().last()?;
         let insert_pos = last_item.syntax().text_range().end();
         Some((
-            format!("Add \"{}\" to load(\"{}\")", symbol, label),
+            format!("Add \"{symbol}\" to load(\"{label}\")"),
             TextEdit {
                 range: TextRange::new(insert_pos, insert_pos),
-                new_text: format!(", \"{}\"", symbol),
+                new_text: format!(", \"{symbol}\""),
             },
         ))
     } else {
@@ -99,16 +98,16 @@ fn make_load_import_action_edit(
                 }
                 (
                     TextSize::from(pos as u32),
-                    format!("load(\"{}\", \"{}\")\n", label, symbol),
+                    format!("load(\"{label}\", \"{symbol}\")\n"),
                 )
             }
             None => (
                 TextSize::from(0),
-                format!("load(\"{}\", \"{}\")\n", label, symbol),
+                format!("load(\"{label}\", \"{symbol}\")\n"),
             ),
         };
         Some((
-            format!("Import \"{}\" from \"{}\"", symbol, label),
+            format!("Import \"{symbol}\" from \"{label}\""),
             TextEdit {
                 range: TextRange::new(insert_pos, insert_pos),
                 new_text,
@@ -167,11 +166,7 @@ fn parse_missing_attrs(message: &str) -> Option<Vec<&str>> {
         let name = part.strip_prefix('"')?.strip_suffix('"')?;
         attrs.push(name);
     }
-    if attrs.is_empty() {
-        None
-    } else {
-        Some(attrs)
-    }
+    if attrs.is_empty() { None } else { Some(attrs) }
 }
 
 fn stub_value_for_type(ty_str: &str) -> &'static str {
@@ -194,13 +189,11 @@ fn load_item_sort_key(item: &ast::LoadItem) -> String {
             .name()
             .and_then(ast::String::cast)
             .and_then(|s| s.value())
-            .map(|v| v.to_string())
-            .unwrap_or_default(),
+            .map_or_default(|v| v.to_string()),
         ast::LoadItem::Aliased(a) => a
             .alias()
             .and_then(|n| n.name())
-            .map(|t| t.text().to_string())
-            .unwrap_or_default(),
+            .map_or_default(|t| t.text().to_string()),
     }
 }
 
@@ -272,12 +265,11 @@ fn find_load_item_at_range(
 fn find_call_expr_at_range(root: &SyntaxNode, range: TextRange) -> Option<ast::CallExpr> {
     let tok = root.token_at_offset(range.start()).right_biased()?;
     for ancestor in tok.parent_ancestors() {
-        if let Some(call) = ast::CallExpr::cast(ancestor) {
-            if call.syntax().text_range() == range
-                || ranges_overlap(call.syntax().text_range(), range)
-            {
-                return Some(call);
-            }
+        if let Some(call) = ast::CallExpr::cast(ancestor)
+            && (call.syntax().text_range() == range
+                || ranges_overlap(call.syntax().text_range(), range))
+        {
+            return Some(call);
         }
     }
     None
@@ -306,14 +298,14 @@ pub(crate) fn code_actions(
             if let Some((load_stmt, load_item)) = find_load_item_at_range(&root, diag.range.range) {
                 if let Some(edit) = remove_load_item_edit(source, &load_stmt, &load_item) {
                     actions.push(CodeAction {
-                        title: format!("Remove unused load item \"{}\"", unused_name),
+                        title: format!("Remove unused load item \"{unused_name}\""),
                         kind: CodeActionKind::QuickFix,
                         edits: vec![(file_id, vec![edit])],
                     });
                 }
             } else if !unused_name.starts_with('_') {
                 actions.push(CodeAction {
-                    title: format!("Prefix \"{}\" with \"_\"", unused_name),
+                    title: format!("Prefix \"{unused_name}\" with \"_\""),
                     kind: CodeActionKind::QuickFix,
                     edits: vec![(
                         file_id,
@@ -328,115 +320,113 @@ pub(crate) fn code_actions(
                 });
             }
         } else if let Some(missing_attrs) = parse_missing_attrs(&diag.message) {
-            if let Some(call) = find_call_expr_at_range(&root, diag.range.range) {
-                if let Some(args) = call.arguments() {
-                    let close_paren = args
-                        .syntax()
-                        .children_with_tokens()
-                        .filter_map(|el| el.into_token())
-                        .find(|t| t.kind() == T![')']);
-                    if let Some(close_paren) = close_paren {
-                        let callable = sema.resolve_call_expr(file, &call);
-                        let params = callable.map(|c| c.params(db)).unwrap_or_default();
-                        let call_line = line_idx.line_col(call.syntax().text_range().start()).line;
-                        let close_line = line_idx.line_col(close_paren.text_range().start()).line;
-                        let is_multiline = close_line > call_line;
+            if let Some(call) = find_call_expr_at_range(&root, diag.range.range)
+                && let Some(args) = call.arguments()
+            {
+                let close_paren = args
+                    .syntax()
+                    .children_with_tokens()
+                    .filter_map(pesto_syntax::SyntaxElement::into_token)
+                    .find(|t| t.kind() == T![')']);
+                if let Some(close_paren) = close_paren {
+                    let callable = sema.resolve_call_expr(file, &call);
+                    let params = callable.map_or_default(|c| c.params(db));
+                    let call_line = line_idx.line_col(call.syntax().text_range().start()).line;
+                    let close_line = line_idx.line_col(close_paren.text_range().start()).line;
+                    let is_multiline = close_line > call_line;
 
-                        let call_line_start: usize = source
-                            [..call.syntax().text_range().start().into()]
-                            .rfind('\n')
-                            .map(|i| i + 1)
-                            .unwrap_or(0);
-                        let base_indent: String = source[call_line_start..]
-                            .chars()
-                            .take_while(|c| *c == ' ' || *c == '\t')
-                            .collect();
-                        let arg_indent = format!("{}    ", base_indent);
+                    let call_line_start: usize = source
+                        [..call.syntax().text_range().start().into()]
+                        .rfind('\n')
+                        .map_or(0, |i| i + 1);
+                    let base_indent: String = source[call_line_start..]
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .collect();
+                    let arg_indent = format!("{base_indent}    ");
 
-                        let entries: Vec<String> = missing_attrs
-                            .iter()
-                            .map(|attr| {
-                                let stub = params
-                                    .iter()
-                                    .find(|(p, _)| {
-                                        p.name(db).as_ref().is_some_and(|n| n.as_str() == *attr)
-                                    })
-                                    .map(|(_, ty)| stub_value_for_type(&ty.display(db).to_string()))
-                                    .unwrap_or("\"\"");
-                                format!("{} = {}", attr, stub)
-                            })
-                            .collect();
+                    let entries: Vec<String> = missing_attrs
+                        .iter()
+                        .map(|attr| {
+                            let stub = params
+                                .iter()
+                                .find(|(p, _)| {
+                                    p.name(db).as_ref().is_some_and(|n| n.as_str() == *attr)
+                                })
+                                .map_or("\"\"", |(_, ty)| {
+                                    stub_value_for_type(&ty.display(db).to_string())
+                                });
+                            format!("{attr} = {stub}")
+                        })
+                        .collect();
 
-                        let has_existing_args = args.arguments().next().is_some();
-                        let before_close = &source[..close_paren.text_range().start().into()];
-                        let trimmed_before = before_close.trim_end();
-                        let has_trailing_comma = trimmed_before.ends_with(',');
+                    let has_existing_args = args.arguments().next().is_some();
+                    let before_close = &source[..close_paren.text_range().start().into()];
+                    let trimmed_before = before_close.trim_end();
+                    let has_trailing_comma = trimmed_before.ends_with(',');
 
-                        let insert_pos = close_paren.text_range().start();
-                        let new_text = if is_multiline {
-                            let mut buf = String::new();
-                            if has_existing_args && !has_trailing_comma {
-                                // Insert comma right after the last non-whitespace char.
-                                buf.push(',');
-                            }
-                            if !before_close.ends_with('\n') {
-                                buf.push('\n');
-                            }
-                            for entry in &entries {
-                                buf.push_str(&arg_indent);
-                                buf.push_str(entry);
-                                buf.push_str(",\n");
-                            }
-                            buf.push_str(&base_indent);
-                            let insert_start = if has_existing_args && !has_trailing_comma {
-                                TextSize::from(trimmed_before.len() as u32)
-                            } else {
-                                insert_pos
-                            };
-                            let edit = TextEdit {
-                                range: TextRange::new(insert_start, insert_pos),
-                                new_text: buf,
-                            };
-                            actions.push(CodeAction {
-                                title: "Add missing mandatory attributes".to_string(),
-                                kind: CodeActionKind::QuickFix,
-                                edits: vec![(file_id, vec![edit])],
-                            });
-                            continue;
-                        } else if has_existing_args {
-                            format!(", {}", entries.join(", "))
+                    let insert_pos = close_paren.text_range().start();
+                    let new_text = if is_multiline {
+                        let mut buf = String::new();
+                        if has_existing_args && !has_trailing_comma {
+                            // Insert comma right after the last non-whitespace char.
+                            buf.push(',');
+                        }
+                        if !before_close.ends_with('\n') {
+                            buf.push('\n');
+                        }
+                        for entry in &entries {
+                            buf.push_str(&arg_indent);
+                            buf.push_str(entry);
+                            buf.push_str(",\n");
+                        }
+                        buf.push_str(&base_indent);
+                        let insert_start = if has_existing_args && !has_trailing_comma {
+                            TextSize::from(trimmed_before.len() as u32)
                         } else {
-                            entries.join(", ")
+                            insert_pos
                         };
-
+                        let edit = TextEdit {
+                            range: TextRange::new(insert_start, insert_pos),
+                            new_text: buf,
+                        };
                         actions.push(CodeAction {
                             title: "Add missing mandatory attributes".to_string(),
                             kind: CodeActionKind::QuickFix,
-                            edits: vec![(
-                                file_id,
-                                vec![TextEdit {
-                                    range: TextRange::new(insert_pos, insert_pos),
-                                    new_text,
-                                }],
-                            )],
+                            edits: vec![(file_id, vec![edit])],
                         });
-                    }
+                        continue;
+                    } else if has_existing_args {
+                        format!(", {}", entries.join(", "))
+                    } else {
+                        entries.join(", ")
+                    };
+
+                    actions.push(CodeAction {
+                        title: "Add missing mandatory attributes".to_string(),
+                        kind: CodeActionKind::QuickFix,
+                        edits: vec![(
+                            file_id,
+                            vec![TextEdit {
+                                range: TextRange::new(insert_pos, insert_pos),
+                                new_text,
+                            }],
+                        )],
+                    });
                 }
             }
         } else if let Some(dup_val) = parse_duplicate_entry(&diag.message) {
             if let Some(tok) = root
                 .token_at_offset(diag.range.range.start())
                 .right_biased()
+                && let Some(list) = tok.parent_ancestors().find_map(ast::ListExpr::cast)
+                && let Some(edit) = remove_list_elem_edit(&list, diag.range.range)
             {
-                if let Some(list) = tok.parent_ancestors().find_map(ast::ListExpr::cast) {
-                    if let Some(edit) = remove_list_elem_edit(&list, diag.range.range) {
-                        actions.push(CodeAction {
-                            title: format!("Remove duplicate entry \"{}\"", dup_val),
-                            kind: CodeActionKind::QuickFix,
-                            edits: vec![(file_id, vec![edit])],
-                        });
-                    }
-                }
+                actions.push(CodeAction {
+                    title: format!("Remove duplicate entry \"{dup_val}\""),
+                    kind: CodeActionKind::QuickFix,
+                    edits: vec![(file_id, vec![edit])],
+                });
             }
         } else if let Some(undef_name) = parse_undefined_name(&diag.message) {
             let mut candidates: Vec<(String, FileId)> = Vec::new();
@@ -489,10 +479,10 @@ pub(crate) fn code_actions(
     // HIR unused diagnostic is emitted for load items).
     let mut used_names = std::collections::HashSet::new();
     for node in root.descendants() {
-        if let Some(name_ref) = ast::NameRef::cast(node) {
-            if let Some(tok) = name_ref.name() {
-                used_names.insert(tok.text().to_string());
-            }
+        if let Some(name_ref) = ast::NameRef::cast(node)
+            && let Some(tok) = name_ref.name()
+        {
+            used_names.insert(tok.text().to_string());
         }
     }
     for node in root.descendants() {
@@ -510,7 +500,7 @@ pub(crate) fn code_actions(
             if local_name.is_empty() || used_names.contains(&local_name) {
                 continue;
             }
-            let title = format!("Remove unused load item \"{}\"", local_name);
+            let title = format!("Remove unused load item \"{local_name}\"");
             if actions.iter().any(|a| a.title == title) {
                 continue;
             }
@@ -568,13 +558,12 @@ pub(crate) fn code_actions(
         let new_text = if is_multiline {
             let first_line_start: usize = source[..first_start.into()]
                 .rfind('\n')
-                .map(|i| i + 1)
-                .unwrap_or(0);
+                .map_or(0, |i| i + 1);
             let indent: String = source[first_line_start..]
                 .chars()
                 .take_while(|c| *c == ' ' || *c == '\t')
                 .collect();
-            let sep = format!(",\n{}", indent);
+            let sep = format!(",\n{indent}");
             sorted_texts.join(&sep)
         } else {
             sorted_texts.join(", ")
@@ -618,13 +607,12 @@ pub(crate) fn code_actions(
         let mut vals = Vec::with_capacity(elems.len());
         let mut all_strings = true;
         for elem in &elems {
-            if let ast::Expression::Literal(lit) = elem {
-                if let ast::LiteralKind::String(s) = lit.kind() {
-                    if let Some(v) = s.value() {
-                        vals.push(v.to_string());
-                        continue;
-                    }
-                }
+            if let ast::Expression::Literal(lit) = elem
+                && let ast::LiteralKind::String(s) = lit.kind()
+                && let Some(v) = s.value()
+            {
+                vals.push(v.to_string());
+                continue;
             }
             all_strings = false;
             break;
@@ -656,18 +644,17 @@ pub(crate) fn code_actions(
         let new_text = if is_multiline {
             let line_start: usize = source[..first_start.into()]
                 .rfind('\n')
-                .map(|i| i + 1)
-                .unwrap_or(0);
+                .map_or(0, |i| i + 1);
             let indent: String = source[line_start..]
                 .chars()
                 .take_while(|c| *c == ' ' || *c == '\t')
                 .collect();
-            sorted_texts.join(&format!(",\n{}", indent))
+            sorted_texts.join(&format!(",\n{indent}"))
         } else {
             sorted_texts.join(", ")
         };
         actions.push(CodeAction {
-            title: format!("Sort \"{}\" alphabetically", attr_name),
+            title: format!("Sort \"{attr_name}\" alphabetically"),
             kind: CodeActionKind::QuickFix,
             edits: vec![(
                 file_id,
@@ -692,12 +679,7 @@ pub(crate) fn code_actions(
         if !top_loads.is_empty() {
             let mut merged: std::collections::BTreeMap<String, Vec<(String, String)>> =
                 std::collections::BTreeMap::new();
-            let mut original_lines = Vec::new();
             for load_stmt in &top_loads {
-                let r = load_stmt.syntax().text_range();
-                let s: usize = r.start().into();
-                let e: usize = r.end().into();
-                original_lines.push(&source[s..e]);
                 let Some(label) = load_stmt
                     .module()
                     .and_then(|m| m.name())
@@ -751,48 +733,48 @@ pub(crate) fn code_actions(
             let latest = meta
                 .as_ref()
                 .and_then(|m| m.latest_non_yanked_version())
-                .map(|s| s.to_string());
+                .map(ToString::to_string);
             let resolved = db.module_registry.resolved_version(&dep.name);
 
             if let (Some(ver), Some(ver_inner)) = (dep.version.as_deref(), dep.version_inner_range)
             {
-                if let Some(latest_ver) = latest.as_deref() {
-                    if ver != latest_ver {
-                        let edit = TextEdit {
-                            range: ver_inner,
-                            new_text: latest_ver.to_string(),
-                        };
-                        if compare_bzlmod_versions(latest_ver, ver) == std::cmp::Ordering::Greater {
-                            bulk_updates.push(edit.clone());
-                        }
-                        if ranges_overlap(dep.call_range, range) {
-                            actions.push(CodeAction {
-                                title: format!("Update \"{}\" to \"{}\"", dep.name, latest_ver),
-                                kind: CodeActionKind::QuickFix,
-                                edits: vec![(file_id, vec![edit])],
-                            });
-                        }
+                if let Some(latest_ver) = latest.as_deref()
+                    && ver != latest_ver
+                {
+                    let edit = TextEdit {
+                        range: ver_inner,
+                        new_text: latest_ver.to_string(),
+                    };
+                    if compare_bzlmod_versions(latest_ver, ver) == std::cmp::Ordering::Greater {
+                        bulk_updates.push(edit.clone());
+                    }
+                    if ranges_overlap(dep.call_range, range) {
+                        actions.push(CodeAction {
+                            title: format!("Update \"{}\" to \"{}\"", dep.name, latest_ver),
+                            kind: CodeActionKind::QuickFix,
+                            edits: vec![(file_id, vec![edit])],
+                        });
                     }
                 }
-                if ranges_overlap(dep.call_range, range) {
-                    if let Some(res) = resolved.as_ref() {
-                        if res.version != ver && latest.as_deref() != Some(res.version.as_str()) {
-                            actions.push(CodeAction {
-                                title: format!(
-                                    "Sync \"{}\" to resolved version \"{}\"",
-                                    dep.name, res.version
-                                ),
-                                kind: CodeActionKind::QuickFix,
-                                edits: vec![(
-                                    file_id,
-                                    vec![TextEdit {
-                                        range: ver_inner,
-                                        new_text: res.version.clone(),
-                                    }],
-                                )],
-                            });
-                        }
-                    }
+                if ranges_overlap(dep.call_range, range)
+                    && let Some(res) = resolved.as_ref()
+                    && res.version != ver
+                    && latest.as_deref() != Some(res.version.as_str())
+                {
+                    actions.push(CodeAction {
+                        title: format!(
+                            "Sync \"{}\" to resolved version \"{}\"",
+                            dep.name, res.version
+                        ),
+                        kind: CodeActionKind::QuickFix,
+                        edits: vec![(
+                            file_id,
+                            vec![TextEdit {
+                                range: ver_inner,
+                                new_text: res.version.clone(),
+                            }],
+                        )],
+                    });
                 }
             }
         }
@@ -800,26 +782,24 @@ pub(crate) fn code_actions(
             if ov.directive != "single_version_override" || !ranges_overlap(ov.call_range, range) {
                 continue;
             }
-            if let (Some(ver), Some(ver_inner)) = (ov.version.as_deref(), ov.version_inner_range) {
-                if let Some(latest_ver) = db
+            if let (Some(ver), Some(ver_inner)) = (ov.version.as_deref(), ov.version_inner_range)
+                && let Some(latest_ver) = db
                     .module_registry
                     .module_metadata(&ov.module_name, false)
-                    .and_then(|m| m.latest_non_yanked_version().map(|s| s.to_string()))
-                {
-                    if ver != latest_ver {
-                        actions.push(CodeAction {
-                            title: format!("Update \"{}\" to \"{}\"", ov.module_name, latest_ver),
-                            kind: CodeActionKind::QuickFix,
-                            edits: vec![(
-                                file_id,
-                                vec![TextEdit {
-                                    range: ver_inner,
-                                    new_text: latest_ver,
-                                }],
-                            )],
-                        });
-                    }
-                }
+                    .and_then(|m| m.latest_non_yanked_version().map(ToString::to_string))
+                && ver != latest_ver
+            {
+                actions.push(CodeAction {
+                    title: format!("Update \"{}\" to \"{}\"", ov.module_name, latest_ver),
+                    kind: CodeActionKind::QuickFix,
+                    edits: vec![(
+                        file_id,
+                        vec![TextEdit {
+                            range: ver_inner,
+                            new_text: latest_ver,
+                        }],
+                    )],
+                });
             }
         }
         if bulk_updates.len() >= 2 {
@@ -957,7 +937,7 @@ my_r$0ule()
             .find(|a| a.title == "Add missing mandatory attributes")
             .expect("expected add missing mandatory attributes action");
         let updated = apply_edits(&raw_code, &action.edits[0].1);
-        assert!(updated.contains("src = \"\""), "got:\n{}", updated);
+        assert!(updated.contains("src = \"\""), "got:\n{updated}");
     }
 
     #[test]
@@ -1082,9 +1062,9 @@ load("//:b.bzl", "k")
         use std::collections::HashMap;
         use std::sync::Arc;
 
+        use pesto_bazel::APIContext;
         use pesto_bazel::bzlmod::ModuleMetadata;
         use pesto_bazel::bzlmod::ResolvedModuleVersion;
-        use pesto_bazel::APIContext;
         use pesto_common::FileInfo;
         use pesto_hir::Fixture;
 
@@ -1144,9 +1124,11 @@ load("//:b.bzl", "k")
             apply_edits(code, &update_a.edits[0].1),
             "bazel_dep(name = \"a\", version = \"2.0.0\")\nbazel_dep(name = \"b\", version = \"1.0.0\")\n"
         );
-        assert!(actions
-            .iter()
-            .any(|a| a.title == "Sync \"a\" to resolved version \"1.5.0\""));
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.title == "Sync \"a\" to resolved version \"1.5.0\"")
+        );
         let update_all = actions
             .iter()
             .find(|a| a.title == "Update all outdated bazel_dep versions to latest")

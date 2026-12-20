@@ -3,6 +3,8 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 use smallvec::smallvec;
 
+use crate::Db;
+use crate::Name;
 use crate::def::Argument;
 use crate::def::InternedString;
 use crate::typeck::Binders;
@@ -12,8 +14,6 @@ use crate::typeck::Tuple as TupleVariants;
 use crate::typeck::Ty;
 use crate::typeck::TyKind;
 use crate::typeck::{self};
-use crate::Db;
-use crate::Name;
 
 #[salsa::tracked]
 pub(crate) struct Intrinsics {
@@ -151,12 +151,12 @@ impl IntrinsicFunction {
                 }
                 Argument::Simple { .. } | Argument::UnpackedDict { .. } => {
                     if let TyKind::Dict(_, _, Some(lit)) = ty.kind() {
-                        for (k, v) in lit.known_keys.iter() {
+                        for (k, v) in &lit.known_keys {
                             insert_or_replace(*k, v.clone());
                         }
                     }
                 }
-                _ => {}
+                Argument::UnpackedList { .. } => {}
             }
         }
 
@@ -214,24 +214,24 @@ pub(crate) enum IntrinsicFunctionParam {
 impl IntrinsicFunctionParam {
     pub(crate) fn is_optional(&self) -> bool {
         match self {
-            IntrinsicFunctionParam::Positional { optional, .. } => *optional,
+            Self::Positional { optional, .. } => *optional,
             _ => true,
         }
     }
 
     pub(crate) fn name(&self) -> Option<&Name> {
         match self {
-            IntrinsicFunctionParam::Keyword { name, .. } => Some(name),
+            Self::Keyword { name, .. } => Some(name),
             _ => None,
         }
     }
 
     pub(crate) fn ty(&self) -> Option<Ty> {
         Some(match self {
-            IntrinsicFunctionParam::Positional { ty, .. }
-            | IntrinsicFunctionParam::Keyword { ty, .. }
-            | IntrinsicFunctionParam::ArgsList { ty } => ty.clone(),
-            IntrinsicFunctionParam::KwargsDict => return None,
+            Self::Positional { ty, .. } | Self::Keyword { ty, .. } | Self::ArgsList { ty } => {
+                ty.clone()
+            }
+            Self::KwargsDict => return None,
         })
     }
 }
@@ -258,10 +258,30 @@ pub(crate) fn intrinsic_functions(db: &dyn Db) -> IntrinsicFunctions {
     };
 
     // TODO(withered-magic): SupportsAbs[T] -> T
-    add_function("abs", "`abs(x)` takes either an integer or a float, and returns the absolute value of that number (a non-negative number with the same magnitude).", vec![positional(Any)], Any);
-    add_function("any", "`any(x)` returns `True` if any element of the iterable sequence x is true. If the iterable is empty, it returns `False`.", vec![positional(Any)], non_literal_bool());
-    add_function("all", "`all(x)` returns `False` if any element of the iterable sequence x is false. If the iterable is empty, it returns `True`.", vec![positional(Any)], non_literal_bool());
-    add_function("bool", "`bool(x)` interprets `x` as a Boolean value---`True` or `False`. With no argument, `bool()` returns `False`.", vec![positional_opt(Any)], non_literal_bool());
+    add_function(
+        "abs",
+        "`abs(x)` takes either an integer or a float, and returns the absolute value of that number (a non-negative number with the same magnitude).",
+        vec![positional(Any)],
+        Any,
+    );
+    add_function(
+        "any",
+        "`any(x)` returns `True` if any element of the iterable sequence x is true. If the iterable is empty, it returns `False`.",
+        vec![positional(Any)],
+        non_literal_bool(),
+    );
+    add_function(
+        "all",
+        "`all(x)` returns `False` if any element of the iterable sequence x is false. If the iterable is empty, it returns `True`.",
+        vec![positional(Any)],
+        non_literal_bool(),
+    );
+    add_function(
+        "bool",
+        "`bool(x)` interprets `x` as a Boolean value---`True` or `False`. With no argument, `bool()` returns `False`.",
+        vec![positional_opt(Any)],
+        non_literal_bool(),
+    );
     // TODO(withered-magic): SupportsBytes[T] -> T
     add_function(
         "bytes",
@@ -307,7 +327,7 @@ With no arguments, `dict()` returns a new empty dictionary.
         
 `dict(x)` where x is a dictionary returns a new copy of x."#,
         vec![
-            positional_opt(TyKind::Union(smallvec![
+            positional_opt(Union(smallvec![
                 Ty::dict(Ty::unknown(), Ty::unknown(), Option::None),
                 Protocol(typeck::Protocol::Iterable(
                     Protocol(typeck::Protocol::Iterable(Any.intern())).intern(),
@@ -406,7 +426,7 @@ fail("oops", 1, False)		# "fail: oops 1 False"
             },
             Keyword {
                 name: Name::new_inline("sep"),
-                ty: TyKind::String(Some(InternedString::new(
+                ty: String(Some(InternedString::new(
                     db,
                     " ".to_string().into_boxed_str(),
                 )))
@@ -820,7 +840,7 @@ fn make_string_base_class(db: &dyn Db) -> IntrinsicClass {
     use TyKind::*;
     IntrinsicClass::new(
         db,
-        crate::Name::new_inline("string"),
+        Name::new_inline("string"),
         0,
         vec![
             function_field(
@@ -1398,9 +1418,9 @@ function reports whether any one of them is a prefix.
 ```
 "#,
                 vec![
-                    positional(TyKind::Union(smallvec![
+                    positional(Union(smallvec![
                         Ty::string(),
-                        TyKind::Tuple(typeck::Tuple::Variable(Ty::string())).intern()
+                        Tuple(typeck::Tuple::Variable(Ty::string())).intern()
                     ])),
                     positional_opt(non_literal_int()),
                     positional_opt(non_literal_int()),
@@ -1463,7 +1483,7 @@ fn make_bytes_base_class(db: &dyn Db) -> IntrinsicClass {
     use TyKind::*;
     IntrinsicClass::new(
         db,
-        crate::Name::new_inline("bytes"),
+        Name::new_inline("bytes"),
         0,
         vec![function_field(
             db,
@@ -1501,7 +1521,7 @@ fn make_list_base_class(db: &dyn Db) -> IntrinsicClass {
     use TyKind::*;
     IntrinsicClass::new(
         db,
-        crate::Name::new_inline("list"),
+        Name::new_inline("list"),
         1,
         vec![
             function_field(
@@ -1663,7 +1683,7 @@ fn make_dict_base_class(db: &dyn Db) -> IntrinsicClass {
     use TyKind::*;
     IntrinsicClass::new(
         db,
-        crate::Name::new_inline("dict"),
+        Name::new_inline("dict"),
         2,
         vec![
             function_field(
@@ -1837,10 +1857,10 @@ x                                       # {"a": 1, "b": "2", "c": 3, "d": 4, "e"
 ```
 "#,
                 vec![
-                    positional_opt(TyKind::Union(smallvec![
-                        Ty::dict(Ty::unknown(), Ty::unknown(), std::option::Option::None,),
-                        TyKind::Protocol(typeck::Protocol::Iterable(
-                            TyKind::Protocol(typeck::Protocol::Iterable(Ty::any())).intern()
+                    positional_opt(Union(smallvec![
+                        Ty::dict(Ty::unknown(), Ty::unknown(), Option::None,),
+                        Protocol(typeck::Protocol::Iterable(
+                            Protocol(typeck::Protocol::Iterable(Ty::any())).intern()
                         ))
                         .intern(),
                         Ty::none(),
@@ -1874,7 +1894,7 @@ fn make_depset_base_class(db: &dyn Db) -> IntrinsicClass {
     use TyKind::*;
     IntrinsicClass::new(
         db,
-        crate::Name::new_inline("depset"),
+        Name::new_inline("depset"),
         1,
         vec![function_field(
             db,

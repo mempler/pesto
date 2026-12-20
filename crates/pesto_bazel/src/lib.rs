@@ -23,6 +23,13 @@ pub mod builtin {
 }
 
 #[cfg(not(bazel))]
+#[allow(
+    warnings,
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::empty_structs_with_brackets
+)]
 pub mod builtin {
     include!(concat!(env!("OUT_DIR"), "/builtin.rs"));
 }
@@ -33,6 +40,13 @@ pub mod build {
 }
 
 #[cfg(not(bazel))]
+#[allow(
+    warnings,
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::empty_structs_with_brackets
+)]
 pub mod build {
     include!(concat!(env!("OUT_DIR"), "/blaze_query.rs"));
 }
@@ -43,6 +57,13 @@ pub mod starlark_debugging {
 }
 
 #[cfg(not(bazel))]
+#[allow(
+    warnings,
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::empty_structs_with_brackets
+)]
 pub mod starlark_debugging {
     include!(concat!(env!("OUT_DIR"), "/starlark_debugging.rs"));
 }
@@ -148,6 +169,7 @@ pub enum APIContext {
     Scl,
 }
 
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
 pub fn is_build_file_name(file_name: &str) -> bool {
     file_name == "BUILD"
         || file_name.starts_with("BUILD.")
@@ -186,7 +208,7 @@ pub fn resolve_workspace(from: impl AsRef<Path>) -> io::Result<Option<(PathBuf, 
                     )));
                 }
                 Some(file_name) if is_build_file_name(file_name) => {
-                    package.get_or_insert(ancestor.to_path_buf());
+                    package.get_or_insert_with(|| ancestor.to_path_buf());
                 }
                 _ => {}
             }

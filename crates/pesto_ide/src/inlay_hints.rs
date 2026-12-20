@@ -5,13 +5,13 @@ use pesto_common::Db as _;
 use pesto_common::FileId;
 use pesto_hir::DisplayWithDb;
 use pesto_hir::Semantics;
-use pesto_syntax::ast::AstNode;
-use pesto_syntax::ast::{self};
 use pesto_syntax::TextRange;
 use pesto_syntax::TextSize;
+use pesto_syntax::ast::AstNode;
+use pesto_syntax::ast::{self};
 
-use crate::bzlmod;
 use crate::Database;
+use crate::bzlmod;
 
 const SKIP_BUILTINS: &[&str] = &[
     "len",
@@ -99,7 +99,7 @@ pub(crate) fn inlay_hints(
                 let latest = meta
                     .as_ref()
                     .and_then(|m| m.latest_non_yanked_version())
-                    .map(|s| s.to_string());
+                    .map(ToString::to_string);
                 let label = match declared.filter(|v| !v.is_empty()) {
                     Some(ver) => {
                         if meta.as_ref().is_some_and(|m| m.yank_reason(ver).is_some()) {
@@ -114,7 +114,7 @@ pub(crate) fn inlay_hints(
                             }
                         } else if let Some(latest_ver) = latest.as_deref() {
                             match compare_bzlmod_versions(latest_ver, ver) {
-                                Ordering::Greater => format!("⬆ {}", latest_ver),
+                                Ordering::Greater => format!("⬆ {latest_ver}"),
                                 Ordering::Equal => "✓ latest".to_string(),
                                 Ordering::Less => return,
                             }
@@ -144,10 +144,10 @@ pub(crate) fn inlay_hints(
             push_version_hint(&dep.name, dep.version.as_deref(), anchor);
         }
         for ov in bzlmod::extract_overrides(&root) {
-            if ov.directive == "single_version_override" {
-                if let Some(ver_range) = ov.version_range {
-                    push_version_hint(&ov.module_name, ov.version.as_deref(), ver_range);
-                }
+            if ov.directive == "single_version_override"
+                && let Some(ver_range) = ov.version_range
+            {
+                push_version_hint(&ov.module_name, ov.version.as_deref(), ver_range);
             }
         }
     }
@@ -162,13 +162,12 @@ pub(crate) fn inlay_hints(
             let Some(callee) = call.callee() else {
                 continue;
             };
-            if let ast::Expression::Name(name_ref) = &callee {
-                if name_ref
+            if let ast::Expression::Name(name_ref) = &callee
+                && name_ref
                     .name()
                     .is_some_and(|tok| SKIP_BUILTINS.contains(&tok.text()))
-                {
-                    continue;
-                }
+            {
+                continue;
             }
             let Some(callable) = sema.resolve_call_expr(file, &call) else {
                 continue;
@@ -200,14 +199,14 @@ pub(crate) fn inlay_hints(
                         if arg_range.end() < range.start() || arg_range.start() > range.end() {
                             continue;
                         }
-                        if let Some(expr) = simple.expr() {
-                            if expr_matches_param_name(&expr, name_str) {
-                                continue;
-                            }
+                        if let Some(expr) = simple.expr()
+                            && expr_matches_param_name(&expr, name_str)
+                        {
+                            continue;
                         }
                         hints.push(InlayHint {
                             position: arg_range.start(),
-                            label: format!("{}=", name_str),
+                            label: format!("{name_str}="),
                             kind: InlayHintKind::Parameter,
                             padding_left: false,
                             padding_right: true,
@@ -223,7 +222,7 @@ pub(crate) fn inlay_hints(
             let Some(colon_tok) = def_stmt
                 .syntax()
                 .children_with_tokens()
-                .filter_map(|el| el.into_token())
+                .filter_map(pesto_syntax::SyntaxElement::into_token)
                 .find(|tok| tok.kind() == pesto_syntax::T![:])
             else {
                 continue;
@@ -331,11 +330,7 @@ foo(1, target)
             .inlay_hints(file_id, range)
             .unwrap()
             .unwrap();
-        let param_hints: Vec<_> = hints
-            .iter()
-            .filter(|h| h.kind == InlayHintKind::Parameter)
-            .collect();
-        assert!(param_hints.is_empty());
+        assert!(!hints.iter().any(|h| h.kind == InlayHintKind::Parameter));
     }
 
     #[test]
@@ -343,9 +338,9 @@ foo(1, target)
         use std::collections::HashMap;
         use std::sync::Arc;
 
+        use pesto_bazel::APIContext;
         use pesto_bazel::bzlmod::ModuleMetadata;
         use pesto_bazel::bzlmod::ResolvedModuleVersion;
-        use pesto_bazel::APIContext;
         use pesto_common::FileInfo;
         use pesto_hir::Fixture;
 

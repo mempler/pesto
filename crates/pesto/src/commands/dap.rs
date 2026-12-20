@@ -29,6 +29,8 @@ impl DapCommand {
             let reader = BufReader::new(stream.try_clone()?);
             dap::session::run(reader, stream, bazel_path)
         } else {
+            // `dap::session::run` requires `Send`, and `io::StdinLock` is `!Send`.
+            #[allow(clippy::bufreader_stdin)]
             let reader = BufReader::new(io::stdin());
             let writer = io::stdout();
             dap::session::run(reader, writer, bazel_path)

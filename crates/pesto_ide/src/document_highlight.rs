@@ -1,8 +1,8 @@
 use pesto_syntax::TextRange;
 
-use crate::find_references::find_symbol_occurrences;
 use crate::Database;
 use crate::FilePosition;
+use crate::find_references::find_symbol_occurrences;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocumentHighlightKind {

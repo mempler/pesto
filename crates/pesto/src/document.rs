@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::hash::BuildHasherDefault;
 use std::mem;
+use std::path::MAIN_SEPARATOR;
 use std::path::Path;
 use std::path::PathBuf;
-use std::path::MAIN_SEPARATOR;
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -13,16 +13,26 @@ use crossbeam_channel::Sender;
 use dashmap::DashMap;
 use indexmap::IndexSet;
 use parking_lot::RwLock;
-use pesto_bazel::client::BazelClient;
-use pesto_bazel::label::PartialParse;
-use pesto_bazel::label::RepoKind;
 use pesto_bazel::APIContext;
 use pesto_bazel::Label;
 use pesto_bazel::ParseError;
+use pesto_bazel::client::BazelClient;
+use pesto_bazel::label::PartialParse;
+use pesto_bazel::label::RepoKind;
 use pesto_bazel::{self};
 use pesto_common::FileId;
 use pesto_common::FileInfo;
 use pesto_common::LoadItemCandidate;
+
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
+fn is_starlark_load_file(name: &str) -> bool {
+    name.ends_with(".bzl") || name.ends_with(".scl")
+}
+
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
+fn is_scl_file(name: &str) -> bool {
+    name.ends_with(".scl")
+}
 use pesto_common::LoadItemCandidateKind;
 use pesto_common::ResolvedPath;
 use pesto_ide::FileLoader;
@@ -50,7 +60,7 @@ pub(crate) enum DocumentSource {
 
 impl From<Option<i32>> for DocumentSource {
     fn from(value: Option<i32>) -> Self {
-        value.map(Self::Editor).unwrap_or(Self::Disk)
+        value.map_or(Self::Disk, Self::Editor)
     }
 }
 
@@ -151,7 +161,7 @@ impl DocumentManager {
             self.has_closed_or_opened_documents = true;
             if let Some(document) = self.documents.get_mut(&file_id) {
                 document.source = DocumentSource::Disk;
-            };
+            }
         }
     }
 
@@ -161,7 +171,7 @@ impl DocumentManager {
             document.source = version.into();
             self.changed_file_ids
                 .push((file_id, DocumentChangeKind::Update));
-        };
+        }
     }
 
     pub(crate) fn take_changes(&mut self) -> (bool, Vec<(FileId, DocumentChangeKind)>) {
@@ -188,9 +198,8 @@ impl DocumentManager {
         let file_name = rel.file_name()?.to_str()?;
         let dir = rel
             .parent()
-            .map(|p| p.to_string_lossy().replace(MAIN_SEPARATOR, "/"))
-            .unwrap_or_default();
-        Some(format!("//{}:{}", dir, file_name))
+            .map_or_default(|p| p.to_string_lossy().replace(MAIN_SEPARATOR, "/"));
+        Some(format!("//{dir}:{file_name}"))
     }
 
     pub(crate) fn load_disk_file(&mut self, path: PathBuf, contents: String) {
@@ -221,14 +230,13 @@ impl DocumentManager {
     }
 
     pub(crate) fn remove_disk_file(&mut self, path: &PathBuf) {
-        if let Some(file_id) = self.path_interner.lookup_by_path_buf(path) {
-            if let Some(doc) = self.documents.get_mut(&file_id) {
-                if matches!(doc.source, DocumentSource::Disk) {
-                    doc.contents.clear();
-                    self.changed_file_ids
-                        .push((file_id, DocumentChangeKind::Update));
-                }
-            }
+        if let Some(file_id) = self.path_interner.lookup_by_path_buf(path)
+            && let Some(doc) = self.documents.get_mut(&file_id)
+            && matches!(doc.source, DocumentSource::Disk)
+        {
+            doc.contents.clear();
+            self.changed_file_ids
+                .push((file_id, DocumentChangeKind::Update));
         }
     }
 }
@@ -339,7 +347,7 @@ impl DefaultFileLoader {
         found
     }
 
-    fn maybe_fetch_repo_for_label(&self, label: &Label, from: FileId) {
+    fn maybe_fetch_repo_for_label(&self, label: &Label<'_>, from: FileId) {
         if !label.has_leading_slashes() || label.repo().is_empty() {
             return;
         }
@@ -361,30 +369,29 @@ impl DefaultFileLoader {
             RepoKind::Apparent => Some(label.repo().to_string()),
             RepoKind::Current => None,
         };
-        if let Some(repo) = canonical {
-            if !repo.is_empty()
-                && !external_output_base
-                    .join(&repo)
-                    .try_exists()
-                    .ok()
-                    .unwrap_or_default()
-            {
-                let _ = self.fetch_repo_sender.send(Task::FetchExternalRepoRequest(
-                    FetchExternalRepoRequest {
-                        file_id: from,
-                        repo,
-                    },
-                ));
-            }
+        if let Some(repo) = canonical
+            && !repo.is_empty()
+            && !external_output_base
+                .join(&repo)
+                .try_exists()
+                .ok()
+                .unwrap_or_default()
+        {
+            let _ = self.fetch_repo_sender.send(Task::FetchExternalRepoRequest(
+                FetchExternalRepoRequest {
+                    file_id: from,
+                    repo,
+                },
+            ));
         }
     }
 
-    fn make_cache_key(&self, repo_kind: &RepoKind, path: &str, from: FileId) -> String {
-        format!("{:?}-{:?}-{:?}", repo_kind, path, from.0)
+    fn make_cache_key(repo_kind: &RepoKind, path: &str, from: FileId) -> String {
+        format!("{repo_kind:?}-{path:?}-{:?}", from.0)
     }
 
     fn read_cache_result(&self, repo_kind: &RepoKind, path: &str, from: FileId) -> Option<PathBuf> {
-        let key = self.make_cache_key(repo_kind, path, from);
+        let key = Self::make_cache_key(repo_kind, path, from);
         self.cached_load_results
             .get(&key)
             .map(|path_buf| path_buf.clone())
@@ -397,7 +404,7 @@ impl DefaultFileLoader {
         from: FileId,
         resolved_path: PathBuf,
     ) {
-        let key = self.make_cache_key(repo_kind, path, from);
+        let key = Self::make_cache_key(repo_kind, path, from);
         self.cached_load_results.insert(key, resolved_path);
     }
 }
@@ -408,7 +415,11 @@ struct ResolvedLabel {
 }
 
 impl DefaultFileLoader {
-    fn resolve_label(&self, label: &Label, from: FileId) -> anyhow::Result<Option<ResolvedLabel>> {
+    fn resolve_label(
+        &self,
+        label: &Label<'_>,
+        from: FileId,
+    ) -> anyhow::Result<Option<ResolvedLabel>> {
         let (workspace, workspace_name, external_output_base, bzlmod_enabled) = {
             let info = self.info.read();
             (
@@ -430,7 +441,7 @@ impl DefaultFileLoader {
                 match canonical_repo {
                     Some(canonical_repo) => (
                         if canonical_repo.is_empty() {
-                            workspace.clone()
+                            workspace
                         } else {
                             canonical_repo_res = Some(canonical_repo.clone());
                             external_output_base.join(canonical_repo)
@@ -455,7 +466,7 @@ impl DefaultFileLoader {
                 }
 
                 if workspace_name.as_deref() == Some(label.repo()) || label.repo().is_empty() {
-                    (workspace.clone(), PathBuf::new())
+                    (workspace, PathBuf::new())
                 } else {
                     (external_output_base.join(label.repo()), PathBuf::new())
                 }
@@ -492,36 +503,34 @@ impl DefaultFileLoader {
         fetch_repo_on_err: Option<String>,
     ) -> anyhow::Result<(FileId, Option<String>)> {
         // If we've already interned this file, then simply return the file id.
-        let (file_id, contents) = match self.interner.lookup_by_path_buf(&path) {
-            Some(file_id) => (file_id, None),
-            None => {
-                let contents = match fs::read_to_string(&path) {
-                    Ok(contents) => contents,
-                    Err(err) => {
-                        if let Some(canonical_repo) = fetch_repo_on_err {
-                            if !self
-                                .info
-                                .read()
-                                .external_output_base
-                                .join(&canonical_repo)
-                                .try_exists()
-                                .ok()
-                                .unwrap_or_default()
-                            {
-                                let _ = self.fetch_repo_sender.send(
-                                    Task::FetchExternalRepoRequest(FetchExternalRepoRequest {
-                                        file_id: from,
-                                        repo: canonical_repo,
-                                    }),
-                                );
-                            }
-                        }
-                        return Err(err.into());
+        let (file_id, contents) = if let Some(file_id) = self.interner.lookup_by_path_buf(&path) {
+            (file_id, None)
+        } else {
+            let contents = match fs::read_to_string(&path) {
+                Ok(contents) => contents,
+                Err(err) => {
+                    if let Some(canonical_repo) = fetch_repo_on_err
+                        && !self
+                            .info
+                            .read()
+                            .external_output_base
+                            .join(&canonical_repo)
+                            .try_exists()
+                            .ok()
+                            .unwrap_or_default()
+                    {
+                        let _ = self.fetch_repo_sender.send(Task::FetchExternalRepoRequest(
+                            FetchExternalRepoRequest {
+                                file_id: from,
+                                repo: canonical_repo,
+                            },
+                        ));
                     }
-                };
+                    return Err(err.into());
+                }
+            };
 
-                (self.interner.intern_path(path), Some(contents))
-            }
+            (self.interner.intern_path(path), Some(contents))
         };
 
         Ok((file_id, contents))
@@ -557,11 +566,7 @@ impl FileLoader for DefaultFileLoader {
 
         let resolved_label = try_opt!(self.resolve_label(&label, from)?);
         let maybe_file_path = resolved_label.resolved_path.join(label.target());
-        let res = if fs::metadata(&maybe_file_path)
-            .ok()
-            .map(|metadata| metadata.is_file())
-            .unwrap_or_default()
-        {
+        let res = if fs::metadata(&maybe_file_path).is_ok_and(|metadata| metadata.is_file()) {
             ResolvedPath::Source {
                 path: maybe_file_path.canonicalize().unwrap_or(maybe_file_path),
             }
@@ -599,22 +604,22 @@ impl FileLoader for DefaultFileLoader {
         };
 
         // Only .bzl and .scl files can be loaded.
-        let is_scl = label.target().ends_with(".scl");
-        if !label.target().ends_with(".bzl") && !is_scl {
+        let is_scl = is_scl_file(label.target());
+        if !is_starlark_load_file(label.target()) {
             self.maybe_fetch_repo_for_label(&label, from);
             bail!("cannot load a non-bzl file");
         }
 
         let repo_kind = label.kind();
-        let (resolved_path, canonical_repo) = match self.read_cache_result(&repo_kind, path, from) {
-            Some(path) => (path, None),
-            None => {
+        let (resolved_path, canonical_repo) =
+            if let Some(path) = self.read_cache_result(&repo_kind, path, from) {
+                (path, None)
+            } else {
                 let res = try_opt!(self.resolve_label(&label, from)?);
                 let resolved_path = res.resolved_path.join(label.target());
                 self.record_cache_result(&repo_kind, path, from, resolved_path.clone());
                 (resolved_path, res.canonical_repo)
-            }
-        };
+            };
 
         // Compute `is_external` before canonicalizing so vendored external repos keep
         // their external classification even when symlinks resolve into the workspace.
@@ -672,7 +677,7 @@ impl FileLoader for DefaultFileLoader {
                         .into_iter()
                         .map(|repo| LoadItemCandidate {
                             kind: LoadItemCandidateKind::Directory,
-                            path: repo.to_string(),
+                            path: repo,
                             replace_trailing_slash: false,
                         })
                         .collect(),
@@ -694,7 +699,7 @@ impl FileLoader for DefaultFileLoader {
                         }))
                         .collect(),
                 ),
-                _ => None,
+                RepoKind::Current => None,
             });
         }
 
@@ -702,11 +707,12 @@ impl FileLoader for DefaultFileLoader {
         match label.kind() {
             RepoKind::Apparent if bzlmod_enabled => {
                 let from_repo = try_opt!(self.repo_for_path(&from_path));
-                let canonical_repo = try_opt!(self
-                    .bazel_client
-                    .resolve_repo_from_mapping(label.repo(), &from_repo)?);
+                let canonical_repo = try_opt!(
+                    self.bazel_client
+                        .resolve_repo_from_mapping(label.repo(), &from_repo)?
+                );
                 root = if canonical_repo.is_empty() {
-                    workspace.clone()
+                    workspace
                 } else {
                     canonical_repo_for_fetch = Some(canonical_repo.clone());
                     external_output_base.join(canonical_repo)
@@ -715,7 +721,7 @@ impl FileLoader for DefaultFileLoader {
             RepoKind::Canonical | RepoKind::Apparent => {
                 root = if workspace_name.as_deref() == Some(label.repo()) || label.repo().is_empty()
                 {
-                    workspace.clone()
+                    workspace
                 } else {
                     canonical_repo_for_fetch = Some(label.repo().to_string());
                     external_output_base.join(label.repo())
@@ -765,17 +771,16 @@ impl FileLoader for DefaultFileLoader {
                 Ok(None)
             }
         };
-        if res.is_err() {
-            if let Some(repo) = canonical_repo_for_fetch {
-                if !root.try_exists().ok().unwrap_or_default() {
-                    let _ = self.fetch_repo_sender.send(Task::FetchExternalRepoRequest(
-                        FetchExternalRepoRequest {
-                            file_id: from,
-                            repo,
-                        },
-                    ));
-                }
-            }
+        if res.is_err()
+            && let Some(repo) = canonical_repo_for_fetch
+            && !root.try_exists().ok().unwrap_or_default()
+        {
+            let _ = self.fetch_repo_sender.send(Task::FetchExternalRepoRequest(
+                FetchExternalRepoRequest {
+                    file_id: from,
+                    repo,
+                },
+            ));
         }
         res
     }
@@ -806,9 +811,8 @@ impl FileLoader for DefaultFileLoader {
             let file_name = rel.file_name()?.to_str()?;
             let dir = rel
                 .parent()
-                .map(|p| p.to_string_lossy().replace(MAIN_SEPARATOR, "/"))
-                .unwrap_or_default();
-            return Some(format!("//{}:{}", dir, file_name));
+                .map_or_default(|p| p.to_string_lossy().replace(MAIN_SEPARATOR, "/"));
+            return Some(format!("//{dir}:{file_name}"));
         }
         if let Ok(stripped) = path.strip_prefix(&external_output_base) {
             let mut components = stripped.components();
@@ -818,18 +822,16 @@ impl FileLoader for DefaultFileLoader {
             let file_name = rel.file_name()?.to_str()?;
             let dir = rel
                 .parent()
-                .map(|p| p.to_string_lossy().replace(MAIN_SEPARATOR, "/"))
-                .unwrap_or_default();
-            return Some(format!("@{}//{}:{}", apparent, dir, file_name));
+                .map_or_default(|p| p.to_string_lossy().replace(MAIN_SEPARATOR, "/"));
+            return Some(format!("@{apparent}//{dir}:{file_name}"));
         }
         let (ws_root, _) = pesto_bazel::resolve_workspace(&path).ok()??;
         let rel = path.strip_prefix(&ws_root).ok()?;
         let file_name = rel.file_name()?.to_str()?;
         let dir = rel
             .parent()
-            .map(|p| p.to_string_lossy().replace(MAIN_SEPARATOR, "/"))
-            .unwrap_or_default();
-        Some(format!("//{}:{}", dir, file_name))
+            .map_or_default(|p| p.to_string_lossy().replace(MAIN_SEPARATOR, "/"));
+        Some(format!("//{dir}:{file_name}"))
     }
 
     fn resolve_package_dir(&self, file_id: FileId) -> Option<PathBuf> {
@@ -860,10 +862,10 @@ fn read_dir_packages_and_targets(
                         file_name.to_string(),
                         false,
                     )
-                } else if file_name.ends_with(".bzl") || file_name.ends_with(".scl") {
+                } else if is_starlark_load_file(file_name) {
                     (
                         LoadItemCandidateKind::File,
-                        format!(":{}", file_name),
+                        format!(":{file_name}"),
                         has_trailing_slash,
                     )
                 } else {
@@ -893,7 +895,7 @@ fn read_dir_targets(path: impl AsRef<Path>) -> anyhow::Result<Vec<LoadItemCandid
                 Some(LoadItemCandidate {
                     kind: if file_type.is_dir() {
                         LoadItemCandidateKind::Directory
-                    } else if file_name.ends_with(".bzl") || file_name.ends_with(".scl") {
+                    } else if is_starlark_load_file(file_name) {
                         LoadItemCandidateKind::File
                     } else {
                         return None;

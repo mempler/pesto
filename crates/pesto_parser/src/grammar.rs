@@ -1,12 +1,12 @@
+use crate::Parser;
+use crate::SyntaxKind::*;
+use crate::T;
 use crate::grammar::arguments::*;
 use crate::grammar::expressions::*;
 use crate::grammar::parameters::*;
 use crate::grammar::statements::*;
 use crate::grammar::type_comments::*;
 use crate::syntax_kind::SyntaxKindSet;
-use crate::Parser;
-use crate::SyntaxKind::*;
-use crate::T;
 
 mod arguments;
 mod expressions;
@@ -14,7 +14,7 @@ mod parameters;
 mod statements;
 mod type_comments;
 
-pub(crate) fn module(p: &mut Parser) {
+pub(crate) fn module(p: &mut Parser<'_>) {
     let m = p.start();
     while !p.at(EOF) {
         statement(p);
@@ -22,7 +22,7 @@ pub(crate) fn module(p: &mut Parser) {
     m.complete(p, MODULE);
 }
 
-pub(crate) fn type_comment_body(p: &mut Parser) {
+pub(crate) fn type_comment_body(p: &mut Parser<'_>) {
     let m = p.start();
     match p.current() {
         T![ignore] => {

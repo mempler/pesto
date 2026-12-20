@@ -9,12 +9,9 @@ pub(crate) struct TaskPool<T> {
 }
 
 impl<T> TaskPool<T> {
-    pub(crate) fn with_num_threads(
-        sender: Sender<T>,
-        num_threads: usize,
-    ) -> anyhow::Result<TaskPool<T>> {
+    pub(crate) fn with_num_threads(sender: Sender<T>, num_threads: usize) -> anyhow::Result<Self> {
         let thread_pool = ThreadPoolBuilder::new().num_threads(num_threads).build()?;
-        Ok(TaskPool {
+        Ok(Self {
             sender,
             inner: thread_pool,
         })
@@ -28,7 +25,7 @@ impl<T> TaskPool<T> {
         self.inner.spawn({
             let sender = self.sender.clone();
             move || sender.send(f()).unwrap()
-        })
+        });
     }
 
     #[allow(unused)]
@@ -40,7 +37,7 @@ impl<T> TaskPool<T> {
         self.inner.spawn({
             let sender = self.sender.clone();
             move || f(sender)
-        })
+        });
     }
 }
 
@@ -59,7 +56,7 @@ impl<T> TaskPoolHandle<T> {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        self.pool.spawn(f)
+        self.pool.spawn(f);
     }
 
     #[allow(unused)]
@@ -68,6 +65,6 @@ impl<T> TaskPoolHandle<T> {
         T: Send + 'static,
         F: FnOnce(Sender<T>) + Send + 'static,
     {
-        self.pool.spawn_with_sender(f)
+        self.pool.spawn_with_sender(f);
     }
 }

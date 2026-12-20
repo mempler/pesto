@@ -1,16 +1,16 @@
-use lsp_types::request::Request;
 use lsp_types::TextDocumentIdentifier;
+use lsp_types::request::Request;
 use serde::Deserialize;
 use serde::Serialize;
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
-pub struct ShowSyntaxTreeParams {
+pub(crate) struct ShowSyntaxTreeParams {
     pub text_document: TextDocumentIdentifier,
 }
 
 #[derive(Debug)]
-pub enum ShowSyntaxTree {}
+pub(crate) enum ShowSyntaxTree {}
 
 impl Request for ShowSyntaxTree {
     type Params = ShowSyntaxTreeParams;
@@ -20,12 +20,12 @@ impl Request for ShowSyntaxTree {
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
-pub struct ShowHirParams {
+pub(crate) struct ShowHirParams {
     pub text_document: TextDocumentIdentifier,
 }
 
 #[derive(Debug)]
-pub enum ShowHir {}
+pub(crate) enum ShowHir {}
 
 impl Request for ShowHir {
     type Params = ShowHirParams;

@@ -36,7 +36,7 @@ struct CodeFlowGraphPrettyCtx<'a> {
     indent: String,
 }
 
-impl<'a> CodeFlowGraphPrettyCtx<'a> {
+impl CodeFlowGraphPrettyCtx<'_> {
     fn pretty_print(mut self) -> String {
         wln!(&mut self.result, "def main():");
         self.push_indent_level();
@@ -46,21 +46,23 @@ impl<'a> CodeFlowGraphPrettyCtx<'a> {
 
     fn format_flow_nodes(&mut self) {
         for (id, flow_node) in &self.cfg.flow_nodes {
-            let formatted_id = self.format_flow_node_id(id);
+            let formatted_id = Self::format_flow_node_id(id);
             wln!(&mut self.result, "{}{}: {{", self.indent, formatted_id);
             self.push_indent_level();
             wln!(&mut self.result, "{}data: {:?}", self.indent, flow_node);
             w!(&mut self.result, "{}antecedents: [", self.indent);
             match flow_node {
                 FlowNode::Assign { antecedent, .. } => {
-                    self.result.push_str(&self.format_flow_node_id(*antecedent));
+                    self.result
+                        .push_str(&Self::format_flow_node_id(*antecedent));
                 }
                 FlowNode::Branch { antecedents } | FlowNode::Loop { antecedents } => {
                     for (i, antecedent) in antecedents.iter().enumerate() {
                         if i > 0 {
                             self.result.push_str(", ");
                         }
-                        self.result.push_str(&self.format_flow_node_id(*antecedent));
+                        self.result
+                            .push_str(&Self::format_flow_node_id(*antecedent));
                     }
                 }
                 _ => {}
@@ -73,7 +75,7 @@ impl<'a> CodeFlowGraphPrettyCtx<'a> {
         }
     }
 
-    fn format_flow_node_id(&self, id: FlowNodeId) -> String {
+    fn format_flow_node_id(id: FlowNodeId) -> String {
         format!("'bb{}", id.index())
     }
 

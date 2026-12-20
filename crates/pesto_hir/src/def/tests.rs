@@ -1,20 +1,20 @@
 use std::collections::HashSet;
 
+use pesto_bazel::APIContext;
 use pesto_bazel::env::make_build_builtins;
 use pesto_bazel::env::make_bzl_builtins;
-use pesto_bazel::APIContext;
 use pesto_common::Db as _;
 use pesto_common::FileId;
 use pesto_common::FileInfo;
 use pesto_test_util::FixtureFile;
 
+use crate::Db as _;
 use crate::def::resolver::Resolver;
 use crate::test_database::TestDatabase;
 use crate::typeck::intrinsics::intrinsic_functions;
-use crate::Db as _;
 
 fn check_scope(fixture: &str, expected: &[&str]) {
-    check_scope_full(fixture, expected, None)
+    check_scope_full(fixture, expected, None);
 }
 
 fn check_scope_full(fixture: &str, expected: &[&str], prelude: Option<&str>) {
@@ -48,7 +48,7 @@ fn check_scope_full(fixture: &str, expected: &[&str], prelude: Option<&str>) {
     let names_to_filter = intrinsic_functions(&test_db)
         .functions(&test_db)
         .keys()
-        .map(|name| name.to_string())
+        .map(ToString::to_string)
         .chain(
             make_bzl_builtins()
                 .global
@@ -68,9 +68,9 @@ fn check_scope_full(fixture: &str, expected: &[&str], prelude: Option<&str>) {
     let mut actual = names
         .keys()
         .filter(|name| !names_to_filter.contains(name.as_str()))
-        .map(|name| name.as_str())
+        .map(super::Name::as_str)
         .collect::<Vec<_>>();
-    actual.sort();
+    actual.sort_unstable();
     assert_eq!(expected, &actual[..]);
 }
 
@@ -88,7 +88,7 @@ def bar():
     pass
 ",
         &["bar", "foo", "g", "x", "y"],
-    )
+    );
 }
 
 #[test]
@@ -98,7 +98,7 @@ fn test_empty_scope() {
         $0
     ",
         &[],
-    )
+    );
 }
 
 #[test]
@@ -112,7 +112,7 @@ d, e = 3, 4
 $0
         ",
         &["a", "b", "c", "d", "e", "f", "g"],
-    )
+    );
 }
 
 #[test]
@@ -124,7 +124,7 @@ def foo(x, *args, **kwargs):
     $0
 ",
         &["args", "foo", "kwargs", "x"],
-    )
+    );
 }
 
 #[test]
@@ -136,7 +136,7 @@ for x, y in 1, 2, 3:
     $0
     ",
         &["x", "y"],
-    )
+    );
 }
 
 #[test]
@@ -148,7 +148,7 @@ def f(items):
         pass
     ",
         &["f", "items"],
-    )
+    );
 }
 
 #[test]
@@ -159,7 +159,7 @@ a = 1
 f = lambda x: x + 1$0
     ",
         &["a", "x"],
-    )
+    );
 }
 
 #[test]
@@ -169,7 +169,7 @@ fn test_def() {
     x = 1
 $0",
         &["foo", "x"],
-    )
+    );
 }
 
 #[test]
@@ -179,7 +179,7 @@ fn test_list_comprehension() {
 [x*y$0 for x in range(5) for y in range(5)]
         ",
         &["x", "y"],
-    )
+    );
 }
 
 #[test]
@@ -189,7 +189,7 @@ fn test_list_comprehension_clause1() {
 [x*y for x in range(5) for y in range(5) if x*y$0 > 10] 
         ",
         &["x", "y"],
-    )
+    );
 }
 
 #[test]
@@ -199,7 +199,7 @@ fn test_list_comprehension_clause2() {
 [x*y for x in range(5) if x$0yz > 2 for y in range(5) if x*y > 10]
         ",
         &["x"],
-    )
+    );
 }
 
 #[test]
@@ -210,7 +210,7 @@ load("foo.star", "go_binary")
 $0
     "#,
         &["go_binary"],
-    )
+    );
 }
 
 #[test]
@@ -223,7 +223,7 @@ def ts_project(tsc = _t$0sc):
     pass
     "#,
         &["_tsc"],
-    )
+    );
 }
 
 #[test]
@@ -242,5 +242,5 @@ def f():
     pass
 "#,
         ),
-    )
+    );
 }

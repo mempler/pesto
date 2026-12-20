@@ -6,7 +6,7 @@ use pesto_common::FileId;
 
 #[derive(Default)]
 pub(crate) struct DiagnosticsManager {
-    diagnostics: HashMap<FileId, Vec<lsp_types::Diagnostic>>,
+    diagnostics: HashMap<FileId, Vec<Diagnostic>>,
     files_with_changed_diagnostics: Vec<FileId>,
 }
 
@@ -33,10 +33,7 @@ impl DiagnosticsManager {
         mem::take(&mut self.files_with_changed_diagnostics)
     }
 
-    pub(crate) fn get_diagnostics(
-        &self,
-        file_id: FileId,
-    ) -> impl Iterator<Item = &lsp_types::Diagnostic> {
+    pub(crate) fn get_diagnostics(&self, file_id: FileId) -> impl Iterator<Item = &Diagnostic> {
         self.diagnostics.get(&file_id).into_iter().flatten()
     }
 }

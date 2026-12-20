@@ -5,19 +5,19 @@ use pesto_hir::LoadItem;
 use pesto_hir::Name;
 use pesto_hir::ScopeDef;
 use pesto_hir::Semantics;
+use pesto_syntax::SyntaxToken;
+use pesto_syntax::T;
+use pesto_syntax::TextRange;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::{self};
 use pesto_syntax::match_ast;
-use pesto_syntax::SyntaxToken;
-use pesto_syntax::TextRange;
-use pesto_syntax::T;
 
-use crate::util::pick_best_token;
 use crate::Database;
 use crate::FilePosition;
 use crate::LocationLink;
 use crate::ResolvedPath;
 use crate::TextSize;
+use crate::util::pick_best_token;
 
 struct GotoDefinitionHandler<'a> {
     sema: Semantics<'a>,
@@ -88,7 +88,7 @@ impl<'a> GotoDefinitionHandler<'a> {
             scope
                 .resolve_name(&name)
                 .into_iter()
-                .flat_map(|def| match def {
+                .filter_map(|def| match def {
                     ScopeDef::LoadItem(load_item) => {
                         if skip_re_exports {
                             self.try_resolve_re_export(&load_item)
@@ -121,9 +121,8 @@ impl<'a> GotoDefinitionHandler<'a> {
             return None;
         }
         let assign_stmt = ast::AssignStmt::cast(syntax.parent()?)?;
-        let name_ref = match assign_stmt.rhs()? {
-            ast::Expression::Name(name_ref) => name_ref,
-            _ => return None,
+        let ast::Expression::Name(name_ref) = assign_stmt.rhs()? else {
+            return None;
         };
         let name = Name::from_ast_name_ref(name_ref.clone());
         let scope = self
@@ -193,12 +192,12 @@ impl<'a> GotoDefinitionHandler<'a> {
             .params(self.sema.db)
             .into_iter()
             .find(|(param, _)| {
-                param.name(self.sema.db).as_ref().map(|name| name.as_str())
+                param.name(self.sema.db).as_ref().map(Name::as_str)
                     == arg
                         .name()
                         .and_then(|name| name.name())
                         .as_ref()
-                        .map(|name| name.text())
+                        .map(SyntaxToken::text)
             })?;
 
         let InFile { file, value: ptr } = param.syntax_node_ptr(self.sema.db)?;
@@ -287,8 +286,7 @@ impl<'a> GotoDefinitionHandler<'a> {
                                     ast::Argument::Keyword(arg) => {
                                         arg.name()
                                             .and_then(|name| name.name())
-                                            .map(|name| name.text() == "name")
-                                            .unwrap_or_default()
+                                            .is_some_and(|name| name.text() == "name")
                                             && arg
                                                 .expr()
                                                 .and_then(|expr| match expr {
@@ -352,16 +350,16 @@ impl<'a> GotoDefinitionHandler<'a> {
         for arg in args.arguments() {
             match arg {
                 ast::Argument::Simple(simple) => {
-                    if let Some(expr) = simple.expr() {
-                        if positional_idx == 0 {
-                            if let ast::Expression::Literal(l) = &expr {
-                                if let ast::LiteralKind::String(s) = l.kind() {
-                                    dep_name = s.value();
-                                }
-                            }
-                            if expr.syntax() == lit.syntax() {
-                                is_target_arg = true;
-                            }
+                    if let Some(expr) = simple.expr()
+                        && positional_idx == 0
+                    {
+                        if let ast::Expression::Literal(l) = &expr
+                            && let ast::LiteralKind::String(s) = l.kind()
+                        {
+                            dep_name = s.value();
+                        }
+                        if expr.syntax() == lit.syntax() {
+                            is_target_arg = true;
                         }
                     }
                     positional_idx += 1;
@@ -370,19 +368,19 @@ impl<'a> GotoDefinitionHandler<'a> {
                     let kw_name = kw.name()?.name()?;
                     let expr = kw.expr()?;
                     if kw_name.text() == target_kw {
-                        if let ast::Expression::Literal(l) = &expr {
-                            if let ast::LiteralKind::String(s) = l.kind() {
-                                dep_name = s.value();
-                            }
+                        if let ast::Expression::Literal(l) = &expr
+                            && let ast::LiteralKind::String(s) = l.kind()
+                        {
+                            dep_name = s.value();
                         }
                         if expr.syntax() == lit.syntax() {
                             is_target_arg = true;
                         }
                     } else if !is_override && kw_name.text() == "repo_name" {
-                        if let ast::Expression::Literal(l) = &expr {
-                            if let ast::LiteralKind::String(s) = l.kind() {
-                                repo_name = s.value();
-                            }
+                        if let ast::Expression::Literal(l) = &expr
+                            && let ast::LiteralKind::String(s) = l.kind()
+                        {
+                            repo_name = s.value();
                         }
                         if expr.syntax() == lit.syntax() {
                             is_target_arg = true;
@@ -397,16 +395,15 @@ impl<'a> GotoDefinitionHandler<'a> {
             return None;
         }
         let repo = repo_name.or(dep_name)?;
-        let label = format!("@{}//:MODULE.bazel", repo);
+        let label = format!("@{repo}//:MODULE.bazel");
         let file_id = self.file.id(self.sema.db);
         if let Ok(Some(ResolvedPath::Source { path })) = self.sema.db.resolve_path(&label, file_id)
+            && path.try_exists().ok().unwrap_or(false)
         {
-            if path.try_exists().ok().unwrap_or(false) {
-                return Some(vec![LocationLink::External {
-                    origin_selection_range: Some(self.token.text_range()),
-                    target_path: path,
-                }]);
-            }
+            return Some(vec![LocationLink::External {
+                origin_selection_range: Some(self.token.text_range()),
+                target_path: path,
+            }]);
         }
         let loaded = self.sema.db.load_file(&label, file_id).ok()??;
         let range = TextRange::new(TextSize::new(0), TextSize::new(0));
@@ -438,13 +435,12 @@ impl<'a> GotoDefinitionHandler<'a> {
             let label = format!("@{lookup_repo}//:{file_name}");
             if let Ok(Some(ResolvedPath::Source { path })) =
                 self.sema.db.resolve_path(&label, file_id)
+                && path.try_exists().ok().unwrap_or(false)
             {
-                if path.try_exists().ok().unwrap_or(false) {
-                    return Some(vec![LocationLink::External {
-                        origin_selection_range: Some(self.token.text_range()),
-                        target_path: path,
-                    }]);
-                }
+                return Some(vec![LocationLink::External {
+                    origin_selection_range: Some(self.token.text_range()),
+                    target_path: path,
+                }]);
             }
         }
         let tag_repos = crate::bzlmod::extract_tag_declared_repos(&root, &call.proxy_name);
@@ -488,10 +484,10 @@ impl<'a> GotoDefinitionHandler<'a> {
                 ast::Argument::Simple(simple) => {
                     let expr = simple.expr()?;
                     if positional_idx == 0 {
-                        if let ast::Expression::Literal(l) = &expr {
-                            if let ast::LiteralKind::String(s) = l.kind() {
-                                bzl_path = s.value();
-                            }
+                        if let ast::Expression::Literal(l) = &expr
+                            && let ast::LiteralKind::String(s) = l.kind()
+                        {
+                            bzl_path = s.value();
                         }
                     } else if positional_idx == 1 && expr.syntax() == lit.syntax() {
                         is_symbol_arg = true;
@@ -502,10 +498,10 @@ impl<'a> GotoDefinitionHandler<'a> {
                     let kw_name = kw.name()?.name()?;
                     let expr = kw.expr()?;
                     if kw_name.text() == file_kw {
-                        if let ast::Expression::Literal(l) = &expr {
-                            if let ast::LiteralKind::String(s) = l.kind() {
-                                bzl_path = s.value();
-                            }
+                        if let ast::Expression::Literal(l) = &expr
+                            && let ast::LiteralKind::String(s) = l.kind()
+                        {
+                            bzl_path = s.value();
                         }
                     } else if kw_name.text() == sym_kw && expr.syntax() == lit.syntax() {
                         is_symbol_arg = true;
@@ -561,30 +557,20 @@ impl<'a> GotoDefinitionHandler<'a> {
     }
 
     fn def_to_location_link(&self, def: ScopeDef) -> Option<LocationLink> {
-        let location = match def {
-            ScopeDef::Callable(_) => {
-                let InFile { file, value: ptr } = def.syntax_node_ptr(self.sema.db)?;
-                let def_stmt = ptr
-                    .try_to_node(&self.sema.parse(file).syntax(self.sema.db))
-                    .and_then(ast::DefStmt::cast)?;
-                let range = def_stmt.name()?.syntax().text_range();
-                LocationLink::Local {
-                    origin_selection_range: None,
-                    target_range: range,
-                    target_selection_range: range,
-                    target_file_id: file.id(self.sema.db),
-                }
-            }
-            _ => {
-                let InFile { file, value: ptr } = def.syntax_node_ptr(self.sema.db)?;
-                let range = ptr.text_range();
-                LocationLink::Local {
-                    origin_selection_range: None,
-                    target_range: range,
-                    target_selection_range: range,
-                    target_file_id: file.id(self.sema.db),
-                }
-            }
+        let InFile { file, value: ptr } = def.syntax_node_ptr(self.sema.db)?;
+        let range = if let ScopeDef::Callable(_) = def {
+            let def_stmt = ptr
+                .try_to_node(&self.sema.parse(file).syntax(self.sema.db))
+                .and_then(ast::DefStmt::cast)?;
+            def_stmt.name()?.syntax().text_range()
+        } else {
+            ptr.text_range()
+        };
+        let location = LocationLink::Local {
+            origin_selection_range: None,
+            target_range: range,
+            target_selection_range: range,
+            target_file_id: file.id(self.sema.db),
         };
         Some(location)
     }
@@ -636,7 +622,7 @@ mod tests {
                     target_file_id,
                     ..
                 } => (target_file_id, target_range),
-                _ => panic!("expected local location"),
+                LocationLink::External { .. } => panic!("expected local location"),
             })
             .collect::<Vec<_>>();
         assert_eq!(fixture.selected_ranges, actual);
@@ -650,7 +636,7 @@ foo = 1
 #^^
 f$0oo
 "#,
-        )
+        );
     }
 
     #[test]
@@ -662,7 +648,7 @@ GLOBAL_LIST = [1, 2, 3]
 def f():
     print(GLOBAL$0_LIST)
 "#,
-        )
+        );
     }
 
     #[test]
@@ -686,7 +672,7 @@ def f(abc):
       #^^
       a$0bc
 "#,
-        )
+        );
     }
 
     #[test]
@@ -744,7 +730,7 @@ s = struct(foo = "bar")
 
 s.f$0oo
 "#,
-        )
+        );
     }
 
     #[test]
@@ -760,7 +746,7 @@ GoInfo = provider(
 info = GoInfo(foo = 123)
 info.fo$0o
 "#,
-        )
+        );
     }
 
     #[test]
@@ -1073,7 +1059,7 @@ ext = use_extension(extension_bzl_file = "//:ext.bzl", extension_name = "my_$0ex
                         .unwrap()
                 );
             }
-            other => panic!("expected Local link, got {:?}", other),
+            other @ LocationLink::External { .. } => panic!("expected Local link, got {other:?}"),
         }
     }
 
@@ -1114,7 +1100,7 @@ use_repo(rust, "my_$0tc")
                 assert_eq!(*target_file_id, file_id);
                 assert!(target_range.start() < pos.pos);
             }
-            other => panic!("expected Local link, got {:?}", other),
+            other @ LocationLink::External { .. } => panic!("expected Local link, got {other:?}"),
         }
     }
 

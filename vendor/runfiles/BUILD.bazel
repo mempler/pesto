@@ -15,5 +15,6 @@ rust_library(
     rustc_env_files = [
         ":workspace_name.env",
     ],
+    tags = ["noclippy"],
     visibility = ["//visibility:public"],
 )

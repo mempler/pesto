@@ -2,6 +2,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use either::Either;
+use pesto_bazel::BUILTINS_TYPES_DENY_LIST;
+use pesto_bazel::BUILTINS_VALUES_DENY_LIST;
+use pesto_bazel::Builtins;
+use pesto_bazel::KNOWN_PROVIDER_TYPES;
 use pesto_bazel::attr;
 use pesto_bazel::builtin::Callable;
 use pesto_bazel::builtin::Param;
@@ -9,22 +13,25 @@ use pesto_bazel::builtin::Type;
 use pesto_bazel::builtin::Value;
 use pesto_bazel::env::make_workspace_builtins;
 use pesto_bazel::env::{self};
-use pesto_bazel::Builtins;
-use pesto_bazel::BUILTINS_TYPES_DENY_LIST;
-use pesto_bazel::BUILTINS_VALUES_DENY_LIST;
-use pesto_bazel::KNOWN_PROVIDER_TYPES;
-use pesto_common::parse;
 use pesto_common::File;
 use pesto_common::InFile;
+use pesto_common::parse;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::{self};
 use rustc_hash::FxHashMap;
 use smallvec::smallvec;
 
-use crate::def::resolver::Export;
-use crate::def::resolver::Resolver;
+use crate::Db;
+use crate::ExprId;
+use crate::Name;
+use crate::Ty;
+use crate::TyContext;
+use crate::TyKind;
+use crate::TypeRef;
 use crate::def::Argument;
 use crate::def::InternedString;
+use crate::def::resolver::Export;
+use crate::def::resolver::Resolver;
 use crate::source_map;
 use crate::typeck::Aspect;
 use crate::typeck::Attribute;
@@ -46,13 +53,6 @@ use crate::typeck::Subrule;
 use crate::typeck::TagClass;
 use crate::typeck::TagClassData;
 use crate::typeck::Tuple;
-use crate::Db;
-use crate::ExprId;
-use crate::Name;
-use crate::Ty;
-use crate::TyContext;
-use crate::TyKind;
-use crate::TypeRef;
 
 const DEFAULT_DOC: &str = "See the [Bazel Build Encyclopedia](https://bazel.build/reference/be/overview) for more details.";
 
@@ -158,7 +158,7 @@ pub(crate) struct BuiltinFunction {
 impl BuiltinFunction {
     pub(crate) fn maybe_unique_ret_type<'a, I>(
         &'a self,
-        tcx: &'a mut TyContext,
+        tcx: &'a mut TyContext<'_>,
         file: File,
         call_expr: ExprId,
         mut args: I,
@@ -167,7 +167,7 @@ impl BuiltinFunction {
         I: Iterator<Item = (&'a Argument, &'a Ty)>,
     {
         let resolve_load_like =
-            |tcx: &mut TyContext, args: &mut I, path_kw: &str, name_kw: &str| {
+            |tcx: &mut TyContext<'_>, args: &mut I, path_kw: &str, name_kw: &str| {
                 let db = tcx.db;
                 let mut path = None;
                 let mut symbol_name = None;
@@ -206,16 +206,14 @@ impl BuiltinFunction {
                     {
                         Export::Variable(expr) => tcx.infer_expr(loaded_file, expr.expr),
                         Export::LoadItem(item) => tcx.infer_load_item(loaded_file, item.load_item),
-                        _ => return None,
+                        Export::Function(_) => return None,
                     },
                 )
             };
 
         let db = tcx.db;
         let ret_kind = match (
-            self.parent_type(db)
-                .as_ref()
-                .map(|parent_type| parent_type.as_str()),
+            self.parent_type(db).as_ref().map(String::as_str),
             self.name(db).as_str(),
         ) {
             (None, "depset") => {
@@ -303,9 +301,11 @@ impl BuiltinFunction {
                                         fields: lit
                                             .known_keys
                                             .iter()
-                                            .flat_map(|(key, value)| {
+                                            .filter_map(|(key, value)| {
                                                 let name = &key.value(db);
-                                                if !name.is_empty() {
+                                                if name.is_empty() {
+                                                    None
+                                                } else {
                                                     Some(ProviderField {
                                                         name: Name::from_str(key.value(db)),
                                                         doc: match value.kind() {
@@ -317,8 +317,6 @@ impl BuiltinFunction {
                                                             _ => None,
                                                         },
                                                     })
-                                                } else {
-                                                    None
                                                 }
                                             })
                                             .collect(),
@@ -350,10 +348,10 @@ impl BuiltinFunction {
                     .as_ref()
                     .and_then(|name| {
                         let text = name.text();
-                        if !text.is_empty() {
-                            Some(Name::from_str(text))
-                        } else {
+                        if text.is_empty() {
                             None
+                        } else {
+                            Some(Name::from_str(text))
                         }
                     })
                 };
@@ -416,12 +414,12 @@ impl BuiltinFunction {
                             }
                             "attrs" => {
                                 if let TyKind::Dict(_, _, Some(lit)) = ty.kind() {
-                                    attrs = Some(attrs_from_dict_literal(db, lit, false))
+                                    attrs = Some(attrs_from_dict_literal(db, lit, false));
                                 }
                             }
                             "parent" if rule_fn_name == "rule" => {
                                 if let TyKind::Rule(parent_rule) = ty.kind() {
-                                    parent_attrs = parent_rule.attrs.clone();
+                                    parent_attrs.clone_from(&parent_rule.attrs);
                                 }
                             }
                             _ => {}
@@ -597,12 +595,11 @@ impl BuiltinFunction {
                                     .into_boxed_slice(),
                             );
                         }
-                    } else if let Argument::Keyword { name, .. } = arg {
-                        if name.as_str() == "doc" {
-                            if let TyKind::String(Some(s)) = ty.kind() {
-                                doc = Some(*s);
-                            }
-                        }
+                    } else if let Argument::Keyword { name, .. } = arg
+                        && name.as_str() == "doc"
+                        && let TyKind::String(Some(s)) = ty.kind()
+                    {
+                        doc = Some(*s);
                     }
                 }
 
@@ -629,9 +626,8 @@ impl BuiltinFunction {
                         _ => false,
                     };
                     if is_tag_classes {
-                        let lit = match ty.kind() {
-                            TyKind::Dict(_, _, Some(lit)) => lit,
-                            _ => continue,
+                        let TyKind::Dict(_, _, Some(lit)) = ty.kind() else {
+                            continue;
                         };
                         tag_classes_expr = lit.expr;
                         tag_classes = Some(
@@ -640,19 +636,18 @@ impl BuiltinFunction {
                                 .filter_map(|(name, ty)| match ty.kind() {
                                     TyKind::TagClass(tag_class) => Some(TagClassData {
                                         name: Name::from_str(name.value(db)),
-                                        tag_class: tag_class.clone(),
+                                        tag_class: Arc::clone(tag_class),
                                     }),
                                     _ => None,
                                 })
                                 .collect::<Vec<_>>()
                                 .into_boxed_slice(),
                         );
-                    } else if let Argument::Keyword { name, .. } = arg {
-                        if name.as_str() == "doc" {
-                            if let TyKind::String(Some(s)) = ty.kind() {
-                                doc = Some(s.value(db).clone());
-                            }
-                        }
+                    } else if let Argument::Keyword { name, .. } = arg
+                        && name.as_str() == "doc"
+                        && let TyKind::String(Some(s)) = ty.kind()
+                    {
+                        doc = Some(s.value(db).clone());
                     }
                 }
 
@@ -799,7 +794,7 @@ impl BuiltinFunction {
             (None, "use_extension") => {
                 let ty = resolve_load_like(tcx, &mut args, "extension_bzl_file", "extension_name")?;
                 let module_extension = match ty.kind() {
-                    TyKind::ModuleExtension(module_extension) => module_extension.clone(),
+                    TyKind::ModuleExtension(module_extension) => Arc::clone(module_extension),
                     _ => return None,
                 };
                 TyKind::ModuleExtensionProxy(module_extension)
@@ -846,34 +841,35 @@ pub(crate) enum BuiltinFunctionParam {
 }
 
 impl BuiltinFunctionParam {
+    #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn type_ref(&self) -> Option<TypeRef> {
         Some(match self {
-            BuiltinFunctionParam::Simple { type_ref, .. }
-            | BuiltinFunctionParam::ArgsList { type_ref, .. }
-            | BuiltinFunctionParam::KwargsDict { type_ref, .. } => type_ref.clone(),
+            Self::Simple { type_ref, .. }
+            | Self::ArgsList { type_ref, .. }
+            | Self::KwargsDict { type_ref, .. } => type_ref.clone(),
         })
     }
 
     pub(crate) fn is_mandatory(&self) -> bool {
         match self {
-            BuiltinFunctionParam::Simple { is_mandatory, .. } => *is_mandatory,
+            Self::Simple { is_mandatory, .. } => *is_mandatory,
             _ => false,
         }
     }
 
     pub(crate) fn name(&self) -> Name {
         match self {
-            BuiltinFunctionParam::Simple { name, .. }
-            | BuiltinFunctionParam::ArgsList { name, .. }
-            | BuiltinFunctionParam::KwargsDict { name, .. } => name.clone(),
+            Self::Simple { name, .. }
+            | Self::ArgsList { name, .. }
+            | Self::KwargsDict { name, .. } => name.clone(),
         }
     }
 
     pub(crate) fn doc(&self) -> &str {
         match self {
-            BuiltinFunctionParam::Simple { doc, .. }
-            | BuiltinFunctionParam::ArgsList { doc, .. }
-            | BuiltinFunctionParam::KwargsDict { doc, .. } => doc,
+            Self::Simple { doc, .. }
+            | Self::ArgsList { doc, .. }
+            | Self::KwargsDict { doc, .. } => doc,
         }
     }
 }
@@ -969,7 +965,7 @@ pub(crate) fn builtin_globals_query(db: &dyn Db, defs: BuiltinDefs) -> BuiltinGl
     let repo_globals =
         APIGlobals::from_values(db, providers, env::make_repo_builtins().global.iter());
     let workspace_globals =
-        APIGlobals::from_values(db, providers, env::make_workspace_builtins().global.iter());
+        APIGlobals::from_values(db, providers, make_workspace_builtins().global.iter());
     let cquery_globals =
         APIGlobals::from_values(db, providers, env::make_cquery_builtins().global.iter());
     let vendor_globals =
@@ -1008,7 +1004,7 @@ pub(crate) fn builtin_types_query(db: &dyn Db, defs: BuiltinDefs) -> BuiltinType
         )
     }));
 
-    for type_ in builtins.r#type.iter() {
+    for type_ in &builtins.r#type {
         // Skip deny-listed types, which are handled directly by `intrinsics.rs`, and provider types,
         // which are handled above.
         if type_.name.is_empty()
@@ -1144,7 +1140,7 @@ fn builtin_function(
     BuiltinFunction::new(
         db,
         Name::from_str(name),
-        parent_name.map(|parent_name| parent_name.to_string()),
+        parent_name.map(ToString::to_string),
         callable.param.iter().map(builtin_param).collect(),
         parse_type_ref(ret_type_ref),
         if doc.is_empty() {
@@ -1174,10 +1170,10 @@ fn builtin_param(param: &Param) -> BuiltinFunctionParam {
             name,
             type_ref: parse_type_ref(&param.r#type),
             doc: normalize_doc_text(&param.doc),
-            default_value: if !param.default_value.is_empty() {
-                Some(param.default_value.clone())
-            } else {
+            default_value: if param.default_value.is_empty() {
                 None
+            } else {
+                Some(param.default_value.clone())
             },
             positional: true,
             is_mandatory: param.is_mandatory,
@@ -1426,36 +1422,36 @@ fn decode_html_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after_amp = &rest[amp + 1..];
-        if let Some(semi) = after_amp.find(';') {
-            if semi <= 10 {
-                let entity = &after_amp[..semi];
-                let decoded = match entity {
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "amp" => Some('&'),
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    "nbsp" => Some(' '),
-                    "mdash" => Some('—'),
-                    "ndash" => Some('–'),
-                    _ => {
-                        if let Some(hex) = entity
-                            .strip_prefix("#x")
-                            .or_else(|| entity.strip_prefix("#X"))
-                        {
-                            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
-                        } else if let Some(dec) = entity.strip_prefix('#') {
-                            dec.parse::<u32>().ok().and_then(char::from_u32)
-                        } else {
-                            None
-                        }
+        if let Some(semi) = after_amp.find(';')
+            && semi <= 10
+        {
+            let entity = &after_amp[..semi];
+            let decoded = match entity {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                "mdash" => Some('—'),
+                "ndash" => Some('–'),
+                _ => {
+                    if let Some(hex) = entity
+                        .strip_prefix("#x")
+                        .or_else(|| entity.strip_prefix("#X"))
+                    {
+                        u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                    } else if let Some(dec) = entity.strip_prefix('#') {
+                        dec.parse::<u32>().ok().and_then(char::from_u32)
+                    } else {
+                        None
                     }
-                };
-                if let Some(ch) = decoded {
-                    out.push(ch);
-                    rest = &after_amp[semi + 1..];
-                    continue;
                 }
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after_amp[semi + 1..];
+                continue;
             }
         }
         out.push('&');
@@ -1500,8 +1496,7 @@ fn flush_table(rows: &mut Vec<(bool, Vec<String>)>, out: &mut String) {
         for col in 0..col_count {
             let cell = cells
                 .get(col)
-                .map(|c| c.replace('\n', " ").trim().to_string())
-                .unwrap_or_default();
+                .map_or_default(|c| c.replace('\n', " ").trim().to_string());
             out.push(' ');
             out.push_str(&cell);
             out.push_str(" |");
@@ -1634,7 +1629,7 @@ fn html_to_markdown(text: &str) -> String {
                         ("hr", _) => {
                             push_text("\n---\n", &mut out, &mut current_cell, false);
                         }
-                        ("ul" | "ol" | "dl", false) | ("ul" | "ol" | "dl", true) => {
+                        ("ul" | "ol" | "dl", false | true) => {
                             if current_cell.is_none() {
                                 out.push('\n');
                             }
@@ -1720,7 +1715,7 @@ fn html_to_markdown(text: &str) -> String {
             continue;
         }
 
-        let next_lt = text[i..].find('<').map(|off| i + off).unwrap_or(text.len());
+        let next_lt = text[i..].find('<').map_or(text.len(), |off| i + off);
         let chunk = &text[i..next_lt];
         push_text(chunk, &mut out, &mut current_cell, true);
         i = next_lt;

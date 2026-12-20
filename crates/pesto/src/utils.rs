@@ -25,7 +25,7 @@ pub(crate) fn text_offset(
         .ok_or_else(|| format_err!("error converting wide line col to utf-8"))?;
     line_index
         .offset(line_col)
-        .map(|offset| offset.into())
+        .map(Into::into)
         .ok_or_else(|| format_err!("invalid offset"))
 }
 
@@ -50,7 +50,7 @@ pub(crate) fn apply_document_content_changes(
             continue;
         };
         if let Ok(range) = text_range(&line_index, pos_range) {
-            current_document_contents.replace_range(range.clone(), &change.text);
+            current_document_contents.replace_range(range, &change.text);
             line_index = LineIndex::new(&current_document_contents);
         }
     }
@@ -67,9 +67,8 @@ where
     T: Iterator<Item = LocationLink>,
     U: From<Vec<lsp_types::Location>> + From<Vec<lsp_types::LocationLink>>,
 {
-    let source_line_index = match snapshot.analysis_snapshot.line_index(source_file_id) {
-        Ok(Some(source_line_index)) => source_line_index,
-        _ => return Vec::<lsp_types::Location>::new().into(),
+    let Ok(Some(source_line_index)) = snapshot.analysis_snapshot.line_index(source_file_id) else {
+        return Vec::<lsp_types::Location>::new().into();
     };
 
     // let get_line_index = |file_id| snapshot.analysis_snapshot.line_index(file_id);
@@ -148,12 +147,12 @@ where
 
     if snapshot.config.has_text_document_definition_link_support() {
         locations
-            .flat_map(to_lsp_location_link)
+            .filter_map(to_lsp_location_link)
             .collect::<Vec<_>>()
             .into()
     } else {
         locations
-            .flat_map(to_lsp_location)
+            .filter_map(to_lsp_location)
             .collect::<Vec<_>>()
             .into()
     }

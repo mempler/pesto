@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 
-use pesto_common::parse;
 use pesto_common::Db as _;
 use pesto_common::FileId;
 use pesto_common::ResolvedPath;
+use pesto_common::parse;
+use pesto_syntax::TextRange;
+use pesto_syntax::TextSize;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstToken;
 use pesto_syntax::ast::{self};
-use pesto_syntax::TextRange;
-use pesto_syntax::TextSize;
 
 use crate::Database;
 
@@ -51,7 +51,10 @@ fn is_first_arg_of_path_call(lit: &ast::LiteralExpr) -> bool {
         return false;
     };
     matches!(
-        name_ref.name().as_ref().map(|t| t.text()),
+        name_ref
+            .name()
+            .as_ref()
+            .map(pesto_syntax::SyntaxToken::text),
         Some("include" | "use_extension" | "use_repo_rule")
     )
 }
@@ -77,30 +80,30 @@ fn bazel_dep_repo_label(lit: &ast::LiteralExpr) -> Option<String> {
     for arg in args.arguments() {
         match arg {
             ast::Argument::Simple(simple) => {
-                if positional_idx == 0 {
-                    if let Some(ast::Expression::Literal(l)) = simple.expr() {
-                        if let ast::LiteralKind::String(s) = l.kind() {
-                            dep_name = s.value();
-                        }
-                        if l.syntax() == lit.syntax() {
-                            is_name_arg = true;
-                        }
+                if positional_idx == 0
+                    && let Some(ast::Expression::Literal(l)) = simple.expr()
+                {
+                    if let ast::LiteralKind::String(s) = l.kind() {
+                        dep_name = s.value();
+                    }
+                    if l.syntax() == lit.syntax() {
+                        is_name_arg = true;
                     }
                 }
                 positional_idx += 1;
             }
             ast::Argument::Keyword(kw) => {
                 let kw_name = kw.name()?.name()?;
-                if let Some(ast::Expression::Literal(l)) = kw.expr() {
-                    if let ast::LiteralKind::String(s) = l.kind() {
-                        if kw_name.text() == "name" {
-                            dep_name = s.value();
-                            if l.syntax() == lit.syntax() {
-                                is_name_arg = true;
-                            }
-                        } else if kw_name.text() == "repo_name" {
-                            repo_name = s.value();
+                if let Some(ast::Expression::Literal(l)) = kw.expr()
+                    && let ast::LiteralKind::String(s) = l.kind()
+                {
+                    if kw_name.text() == "name" {
+                        dep_name = s.value();
+                        if l.syntax() == lit.syntax() {
+                            is_name_arg = true;
                         }
+                    } else if kw_name.text() == "repo_name" {
+                        repo_name = s.value();
                     }
                 }
             }
@@ -112,7 +115,7 @@ fn bazel_dep_repo_label(lit: &ast::LiteralExpr) -> Option<String> {
         return None;
     }
     let repo = repo_name.or(dep_name)?;
-    Some(format!("@{}//:MODULE.bazel", repo))
+    Some(format!("@{repo}//:MODULE.bazel"))
 }
 
 fn is_bazel_label(s: &str) -> bool {
@@ -144,35 +147,34 @@ pub(crate) fn document_links(db: &Database, file_id: FileId) -> Option<Vec<Docum
 
     for node in root.descendants() {
         if let Some(load_module) = ast::LoadModule::cast(node.clone()) {
-            if let Some(name_tok) = load_module.name().and_then(ast::String::cast) {
-                if let Some(link) = try_make_link(&name_tok, true) {
-                    links.push(link);
-                }
+            if let Some(name_tok) = load_module.name().and_then(ast::String::cast)
+                && let Some(link) = try_make_link(&name_tok, true)
+            {
+                links.push(link);
             }
-        } else if let Some(lit) = ast::LiteralExpr::cast(node) {
-            if let ast::LiteralKind::String(str_tok) = lit.kind() {
-                if let Some(label) = bazel_dep_repo_label(&lit) {
-                    if let Ok(Some(resolved)) = db.resolve_path(&label, file_id) {
-                        if let Some((value, offset)) = str_tok.value_and_offset() {
-                            let target = match resolved {
-                                ResolvedPath::Source { path } => DocumentLinkTarget::Path(path),
-                                ResolvedPath::BuildTarget { build_file, .. } => {
-                                    DocumentLinkTarget::FileId(build_file)
-                                }
-                            };
-                            links.push(DocumentLink {
-                                range: inner_string_range(&str_tok, &value, offset),
-                                target,
-                                tooltip: Some(label),
-                            });
-                            continue;
-                        }
+        } else if let Some(lit) = ast::LiteralExpr::cast(node)
+            && let ast::LiteralKind::String(str_tok) = lit.kind()
+        {
+            if let Some(label) = bazel_dep_repo_label(&lit)
+                && let Ok(Some(resolved)) = db.resolve_path(&label, file_id)
+                && let Some((value, offset)) = str_tok.value_and_offset()
+            {
+                let target = match resolved {
+                    ResolvedPath::Source { path } => DocumentLinkTarget::Path(path),
+                    ResolvedPath::BuildTarget { build_file, .. } => {
+                        DocumentLinkTarget::FileId(build_file)
                     }
-                }
-                let is_call_path = is_first_arg_of_path_call(&lit);
-                if let Some(link) = try_make_link(&str_tok, is_call_path) {
-                    links.push(link);
-                }
+                };
+                links.push(DocumentLink {
+                    range: inner_string_range(&str_tok, &value, offset),
+                    target,
+                    tooltip: Some(label),
+                });
+                continue;
+            }
+            let is_call_path = is_first_arg_of_path_call(&lit);
+            if let Some(link) = try_make_link(&str_tok, is_call_path) {
+                links.push(link);
             }
         }
     }
@@ -184,8 +186,8 @@ pub(crate) fn document_links(db: &Database, file_id: FileId) -> Option<Vec<Docum
 mod tests {
     use pesto_hir::Fixture;
 
-    use crate::document_links::DocumentLinkTarget;
     use crate::Analysis;
+    use crate::document_links::DocumentLinkTarget;
 
     #[test]
     fn test_document_links_load_and_label() {

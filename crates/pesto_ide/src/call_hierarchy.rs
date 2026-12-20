@@ -1,22 +1,22 @@
 use std::collections::BTreeMap;
 
-use pesto_common::parse;
 use pesto_common::Db as _;
 use pesto_common::File;
 use pesto_common::FileId;
+use pesto_common::parse;
 use pesto_hir::Callable;
 use pesto_hir::Name;
 use pesto_hir::ScopeDef;
 use pesto_hir::Semantics;
+use pesto_syntax::T;
+use pesto_syntax::TextRange;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::{self};
-use pesto_syntax::TextRange;
-use pesto_syntax::T;
 
-use crate::document_symbols::SymbolKind;
-use crate::util::pick_best_token;
 use crate::Database;
 use crate::FilePosition;
+use crate::document_symbols::SymbolKind;
+use crate::util::pick_best_token;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallHierarchyItem {
@@ -78,7 +78,7 @@ fn module_item(db: &Database, file: File) -> CallHierarchyItem {
 
 fn def_stmt_for_callable(
     db: &Database,
-    sema: &Semantics,
+    sema: &Semantics<'_>,
     callable: &Callable,
 ) -> Option<(File, ast::DefStmt)> {
     if !callable.is_user_defined() {
@@ -99,14 +99,13 @@ fn def_stmt_for_callable(
     // Fallback: match by name at module level.
     let module = ast::Module::cast(root)?;
     for stmt in module.statements() {
-        if let ast::Statement::Def(def_stmt) = stmt {
-            if def_stmt
+        if let ast::Statement::Def(def_stmt) = stmt
+            && def_stmt
                 .name()
                 .and_then(|n| n.name())
                 .is_some_and(|t| t.text() == target_name.as_str())
-            {
-                return Some((file, def_stmt));
-            }
+        {
+            return Some((file, def_stmt));
         }
     }
     None
@@ -114,7 +113,7 @@ fn def_stmt_for_callable(
 
 fn resolve_target_callable(
     db: &Database,
-    sema: &Semantics,
+    sema: &Semantics<'_>,
     FilePosition { file_id, pos }: FilePosition,
 ) -> Option<(Callable, File, ast::DefStmt)> {
     let file = db.get_file(file_id)?;
@@ -191,8 +190,7 @@ pub(crate) fn incoming_calls(
             }
             let call_range = call
                 .callee()
-                .map(|c| c.syntax().text_range())
-                .unwrap_or_else(|| call.syntax().text_range());
+                .map_or_else(|| call.syntax().text_range(), |c| c.syntax().text_range());
             let caller_item = call
                 .syntax()
                 .ancestors()
@@ -248,8 +246,7 @@ pub(crate) fn outgoing_calls(
         };
         let call_range = call
             .callee()
-            .map(|c| c.syntax().text_range())
-            .unwrap_or_else(|| call.syntax().text_range());
+            .map_or_else(|| call.syntax().text_range(), |c| c.syntax().text_range());
         let key = (
             to_item.file_id,
             to_item.selection_range.start(),

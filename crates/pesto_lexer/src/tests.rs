@@ -1,13 +1,13 @@
 use std::fmt::Write;
 
-use expect_test::expect;
 use expect_test::Expect;
+use expect_test::expect;
 
 use super::*;
 
 fn check_lexing(input: &str, expect: Expect) {
     let actual = tokenize(input).fold(String::new(), |mut acc, token| {
-        writeln!(acc, "{:?}", token).unwrap();
+        writeln!(acc, "{token:?}").unwrap();
         acc
     });
     expect.assert_eq(&actual);
@@ -808,7 +808,7 @@ foo(3 + \
             Token { kind: CloseParen, len: 1 }
             Token { kind: Newline, len: 1 }
         "#]],
-    )
+    );
 }
 
 #[test]

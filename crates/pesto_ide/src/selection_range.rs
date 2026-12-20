@@ -1,17 +1,17 @@
-use pesto_common::parse;
 use pesto_common::Db as _;
 use pesto_common::FileId;
+use pesto_common::parse;
+use pesto_syntax::T;
 use pesto_syntax::TextRange;
 use pesto_syntax::TextSize;
-use pesto_syntax::T;
 
-use crate::util::pick_best_token;
 use crate::Database;
+use crate::util::pick_best_token;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectionRange {
     pub range: TextRange,
-    pub parent: Option<Box<SelectionRange>>,
+    pub parent: Option<Box<Self>>,
 }
 
 pub(crate) fn selection_ranges(

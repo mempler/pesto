@@ -2,8 +2,8 @@ use std::io::Write;
 use std::process::Command;
 use std::process::Stdio;
 
-use anyhow::anyhow;
 use anyhow::Ok;
+use anyhow::anyhow;
 use pesto_bazel::APIContext;
 use pesto_ide::CallHierarchyItem;
 use pesto_ide::CodeActionKind;
@@ -37,12 +37,11 @@ macro_rules! try_opt {
 pub(crate) fn show_hir(snapshot: &ServerSnapshot, params: ShowHirParams) -> anyhow::Result<String> {
     let document_manager = snapshot.document_manager.read();
     let path = path_buf_from_url(&params.text_document.uri)?;
-    let file_id = match document_manager.lookup_by_path_buf(&path) {
-        Some(file_id) => file_id,
-        None => return Ok("".to_string()),
+    let Some(file_id) = document_manager.lookup_by_path_buf(&path) else {
+        return Ok(String::new());
     };
     let rendered_hir = snapshot.analysis_snapshot.show_hir(file_id)?;
-    Ok(rendered_hir.unwrap_or_else(|| "".to_string()))
+    Ok(rendered_hir.unwrap_or_else(String::new))
 }
 
 pub(crate) fn show_syntax_tree(
@@ -50,12 +49,11 @@ pub(crate) fn show_syntax_tree(
     params: ShowSyntaxTreeParams,
 ) -> anyhow::Result<String> {
     let path = path_buf_from_url(&params.text_document.uri)?;
-    let file_id = match snapshot.document_manager.read().lookup_by_path_buf(&path) {
-        Some(file_id) => file_id,
-        None => return Ok("".to_string()),
+    let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
+        return Ok(String::new());
     };
     let rendered_syntax_tree = snapshot.analysis_snapshot.show_syntax_tree(file_id)?;
-    Ok(rendered_syntax_tree.unwrap_or_else(|| "".to_string()))
+    Ok(rendered_syntax_tree.unwrap_or_else(String::new))
 }
 
 pub(crate) fn goto_definition(
@@ -163,7 +161,7 @@ pub(crate) fn completion(
             )?
             .unwrap_or_else(Vec::new)
             .into_iter()
-            .flat_map(|item| {
+            .filter_map(|item| {
                 let sort_text = Some(item.sort_text());
                 let (insert_text, text_edit) = match item.mode {
                     Some(mode) => match mode {
@@ -196,7 +194,7 @@ pub(crate) fn completion(
                                         },
                                     )
                                 }
-                                _ => return None,
+                                Edit::InsertReplaceEdit(_) => return None,
                             }),
                         ),
                     },
@@ -373,9 +371,11 @@ pub(crate) fn prepare_rename(
         file_id,
         params.position,
     )?);
-    let (range, placeholder) = try_opt!(snapshot
-        .analysis_snapshot
-        .prepare_rename(FilePosition { file_id, pos })?);
+    let (range, placeholder) = try_opt!(
+        snapshot
+            .analysis_snapshot
+            .prepare_rename(FilePosition { file_id, pos })?
+    );
     let range = try_opt!(convert::lsp_range_from_text_range(range, line_index));
     Ok(Some(
         lsp_types::PrepareRenameResponse::RangeWithPlaceholder { range, placeholder },
@@ -397,9 +397,9 @@ pub(crate) fn rename(
         .analysis_snapshot
         .rename(FilePosition { file_id, pos }, &params.new_name)?
     {
-        std::result::Result::Ok(Some(edits)) => edits,
-        std::result::Result::Ok(None) => return Ok(None),
-        Err(msg) => return Err(anyhow!("{}", msg)),
+        Result::Ok(Some(edits)) => edits,
+        Result::Ok(None) => return Ok(None),
+        Err(msg) => return Err(anyhow!("{msg}")),
     };
     Ok(Some(convert::lsp_workspace_edit_from_native(
         snapshot, edits,
@@ -471,9 +471,11 @@ pub(crate) fn semantic_tokens_range(
         file_id,
         params.range,
     )?);
-    let tokens = try_opt!(snapshot
-        .analysis_snapshot
-        .semantic_tokens(file_id, Some(range))?);
+    let tokens = try_opt!(
+        snapshot
+            .analysis_snapshot
+            .semantic_tokens(file_id, Some(range))?
+    );
     Ok(Some(lsp_types::SemanticTokensRangeResult::Tokens(
         lsp_types::SemanticTokens {
             result_id: None,
@@ -514,17 +516,6 @@ pub(crate) fn selection_ranges(
     snapshot: &ServerSnapshot,
     params: lsp_types::SelectionRangeParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::SelectionRange>>> {
-    let path = path_buf_from_url(&params.text_document.uri)?;
-    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
-    let line_index = try_opt!(snapshot.analysis_snapshot.line_index(file_id)?);
-    let mut positions = Vec::with_capacity(params.positions.len());
-    for pos in params.positions {
-        let Some(offset) = convert::text_size_from_lsp_position(snapshot, file_id, pos)? else {
-            return Ok(None);
-        };
-        positions.push(offset);
-    }
-
     fn convert_sel(
         sel: SelectionRange,
         line_index: &line_index::LineIndex,
@@ -536,6 +527,17 @@ pub(crate) fn selection_ranges(
                 .and_then(|p| convert_sel(*p, line_index))
                 .map(Box::new),
         })
+    }
+
+    let path = path_buf_from_url(&params.text_document.uri)?;
+    let file_id = try_opt!(snapshot.document_manager.read().lookup_by_path_buf(&path));
+    let line_index = try_opt!(snapshot.analysis_snapshot.line_index(file_id)?);
+    let mut positions = Vec::with_capacity(params.positions.len());
+    for pos in params.positions {
+        let Some(offset) = convert::text_size_from_lsp_position(snapshot, file_id, pos)? else {
+            return Ok(None);
+        };
+        positions.push(offset);
     }
 
     Ok(snapshot
@@ -723,7 +725,7 @@ pub(crate) fn formatting(
         .stderr(Stdio::null())
         .spawn()
     {
-        std::result::Result::Ok(child) => child,
+        Result::Ok(child) => child,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
@@ -799,9 +801,11 @@ pub(crate) fn prepare_call_hierarchy(
         file_id,
         params.text_document_position_params.position,
     )?);
-    let items = try_opt!(snapshot
-        .analysis_snapshot
-        .prepare_call_hierarchy(FilePosition { file_id, pos })?);
+    let items = try_opt!(
+        snapshot
+            .analysis_snapshot
+            .prepare_call_hierarchy(FilePosition { file_id, pos })?
+    );
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         if let Some(lsp_item) = lsp_call_hierarchy_item_from_native(snapshot, item)? {
@@ -822,9 +826,11 @@ pub(crate) fn incoming_calls(
         file_id,
         params.item.selection_range.start,
     )?);
-    let calls = try_opt!(snapshot
-        .analysis_snapshot
-        .incoming_calls(FilePosition { file_id, pos })?);
+    let calls = try_opt!(
+        snapshot
+            .analysis_snapshot
+            .incoming_calls(FilePosition { file_id, pos })?
+    );
     let mut out = Vec::with_capacity(calls.len());
     for call in calls {
         let from_file_id = call.from.file_id;
@@ -856,9 +862,11 @@ pub(crate) fn outgoing_calls(
         file_id,
         params.item.selection_range.start,
     )?);
-    let calls = try_opt!(snapshot
-        .analysis_snapshot
-        .outgoing_calls(FilePosition { file_id, pos })?);
+    let calls = try_opt!(
+        snapshot
+            .analysis_snapshot
+            .outgoing_calls(FilePosition { file_id, pos })?
+    );
     let mut out = Vec::with_capacity(calls.len());
     for call in calls {
         let Some(to) = lsp_call_hierarchy_item_from_native(snapshot, call.to)? else {
@@ -919,9 +927,11 @@ pub(crate) fn linked_editing_range(
         file_id,
         params.text_document_position_params.position,
     )?);
-    let ranges = try_opt!(snapshot
-        .analysis_snapshot
-        .linked_editing_ranges(FilePosition { file_id, pos })?);
+    let ranges = try_opt!(
+        snapshot
+            .analysis_snapshot
+            .linked_editing_ranges(FilePosition { file_id, pos })?
+    );
     let lsp_ranges = ranges
         .into_iter()
         .filter_map(|r| convert::lsp_range_from_text_range(r, line_index))
@@ -939,13 +949,13 @@ pub(crate) fn will_rename_files(
     let dm = snapshot.document_manager.read();
     let mut renames = Vec::new();
     for file_rename in params.files {
-        let std::result::Result::Ok(old_uri) = file_rename.old_uri.parse::<lsp_types::Uri>() else {
+        let Result::Ok(old_uri) = file_rename.old_uri.parse::<lsp_types::Uri>() else {
             continue;
         };
-        let std::result::Result::Ok(new_uri) = file_rename.new_uri.parse::<lsp_types::Uri>() else {
+        let Result::Ok(new_uri) = file_rename.new_uri.parse::<lsp_types::Uri>() else {
             continue;
         };
-        let (std::result::Result::Ok(old_path), std::result::Result::Ok(new_path)) =
+        let (Result::Ok(old_path), Result::Ok(new_path)) =
             (path_buf_from_url(&old_uri), path_buf_from_url(&new_uri))
         else {
             continue;
@@ -1027,13 +1037,13 @@ pub(crate) fn find_bazel_rules_for_file(
                         .replace(std::path::MAIN_SEPARATOR, "/");
                     same_pkg_candidates.insert(rel_str.clone());
                     same_pkg_candidates.insert(format!(":{rel_str}"));
-                    if let Ok(Some((ws_root, _))) = pesto_bazel::resolve_workspace(ancestor) {
-                        if let Ok(pkg_rel) = ancestor.strip_prefix(&ws_root) {
-                            let pkg_str = pkg_rel
-                                .to_string_lossy()
-                                .replace(std::path::MAIN_SEPARATOR, "/");
-                            global_candidates.insert(format!("//{pkg_str}:{rel_str}"));
-                        }
+                    if let Ok(Some((ws_root, _))) = pesto_bazel::resolve_workspace(ancestor)
+                        && let Ok(pkg_rel) = ancestor.strip_prefix(&ws_root)
+                    {
+                        let pkg_str = pkg_rel
+                            .to_string_lossy()
+                            .replace(std::path::MAIN_SEPARATOR, "/");
+                        global_candidates.insert(format!("//{pkg_str}:{rel_str}"));
                     }
                 }
                 break;
@@ -1050,12 +1060,11 @@ pub(crate) fn find_bazel_rules_for_file(
             build_files.push((path, contents, is_same_pkg));
         }
     }
-    if let Some(path) = pkg_build_path {
-        if seen_paths.insert(path.clone()) {
-            if let Ok(contents) = std::fs::read_to_string(&path) {
-                build_files.push((path, contents, true));
-            }
-        }
+    if let Some(path) = pkg_build_path
+        && seen_paths.insert(path.clone())
+        && let Ok(contents) = std::fs::read_to_string(&path)
+    {
+        build_files.push((path, contents, true));
     }
 
     let mut locations = Vec::new();
@@ -1080,7 +1089,7 @@ pub(crate) fn find_bazel_rules_for_file(
             let matches_ref = args
                 .syntax()
                 .descendants_with_tokens()
-                .filter_map(|el| el.into_token())
+                .filter_map(pesto_syntax::SyntaxElement::into_token)
                 .filter_map(ast::String::cast)
                 .filter_map(|s| s.value())
                 .any(|val| {
@@ -1091,8 +1100,7 @@ pub(crate) fn find_bazel_rules_for_file(
             if matches_ref {
                 let target_range = call
                     .callee()
-                    .map(|c| c.syntax().text_range())
-                    .unwrap_or_else(|| call.syntax().text_range());
+                    .map_or_else(|| call.syntax().text_range(), |c| c.syntax().text_range());
                 if let Some(range) = convert::lsp_range_from_text_range(target_range, &line_index) {
                     let key = (build_path.clone(), range.start.line, range.start.character);
                     if seen_locs.insert(key) {

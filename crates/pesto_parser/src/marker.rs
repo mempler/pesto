@@ -1,8 +1,8 @@
 use drop_bomb::DropBomb;
 
-use crate::step::StepEvent;
 use crate::Parser;
 use crate::SyntaxKind;
+use crate::step::StepEvent;
 
 pub(crate) struct Marker {
     pos: u32,
@@ -10,14 +10,14 @@ pub(crate) struct Marker {
 }
 
 impl Marker {
-    pub(crate) fn new(pos: u32) -> Marker {
-        Marker {
+    pub(crate) fn new(pos: u32) -> Self {
+        Self {
             pos,
             bomb: DropBomb::new("marker must either be completed or abandoned"),
         }
     }
 
-    pub(crate) fn complete(mut self, p: &mut Parser, kind: SyntaxKind) -> CompletedMarker {
+    pub(crate) fn complete(mut self, p: &mut Parser<'_>, kind: SyntaxKind) -> CompletedMarker {
         self.bomb.defuse();
         p.events[self.pos as usize] = StepEvent::Start {
             kind,
@@ -27,7 +27,7 @@ impl Marker {
         CompletedMarker::new(self.pos)
     }
 
-    pub(crate) fn abandon(mut self, p: &mut Parser) {
+    pub(crate) fn abandon(mut self, p: &mut Parser<'_>) {
         self.bomb.defuse();
 
         // Optimization: If this marker corresponds to the most recent event, we can actually
@@ -50,7 +50,7 @@ impl CompletedMarker {
         Self { pos }
     }
 
-    pub(crate) fn precede(&mut self, p: &mut Parser) -> Marker {
+    pub(crate) fn precede(&mut self, p: &mut Parser<'_>) -> Marker {
         let m = p.start();
         match &mut p.events[self.pos as usize] {
             StepEvent::Start { forward_parent, .. } => *forward_parent = Some(m.pos),

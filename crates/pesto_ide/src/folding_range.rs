@@ -1,10 +1,10 @@
-use pesto_common::line_index;
-use pesto_common::parse;
 use pesto_common::Db as _;
 use pesto_common::FileId;
+use pesto_common::line_index;
+use pesto_common::parse;
+use pesto_syntax::SyntaxNode;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::{self};
-use pesto_syntax::SyntaxNode;
 
 use crate::Database;
 
@@ -25,14 +25,14 @@ pub struct FoldingRange {
 fn node_end_line(node: &SyntaxNode, line_index: &pesto_syntax::LineIndex) -> Option<u32> {
     let last_token = node
         .descendants_with_tokens()
-        .filter_map(|el| el.into_token())
+        .filter_map(pesto_syntax::SyntaxElement::into_token)
         .filter(|tok| !tok.kind().is_trivia_token())
         .last()?;
     let end = last_token
         .text_range()
         .end()
         .checked_sub(1.into())
-        .unwrap_or(last_token.text_range().start());
+        .unwrap_or_else(|| last_token.text_range().start());
     Some(line_index.line_col(end).line)
 }
 
@@ -80,7 +80,7 @@ pub(crate) fn folding_ranges(db: &Database, file_id: FileId) -> Option<Vec<Foldi
     }
 
     // 2. Contiguous top-level load statement blocks (2+ consecutive loads).
-    if let Some(module) = ast::Module::cast(root.clone()) {
+    if let Some(module) = ast::Module::cast(root) {
         let mut block_start: Option<u32> = None;
         let mut block_end: Option<u32> = None;
         let mut block_count: usize = 0;
@@ -89,14 +89,15 @@ pub(crate) fn folding_ranges(db: &Database, file_id: FileId) -> Option<Vec<Foldi
                      start: &mut Option<u32>,
                      end: &mut Option<u32>,
                      count: &mut usize| {
-            if let (Some(s), Some(e)) = (*start, *end) {
-                if *count >= 2 && e > s {
-                    ranges.push(FoldingRange {
-                        start_line: s,
-                        end_line: e,
-                        kind: Some(FoldingRangeKind::Imports),
-                    });
-                }
+            if let (Some(s), Some(e)) = (*start, *end)
+                && *count >= 2
+                && e > s
+            {
+                ranges.push(FoldingRange {
+                    start_line: s,
+                    end_line: e,
+                    kind: Some(FoldingRangeKind::Imports),
+                });
             }
             *start = None;
             *end = None;
@@ -143,27 +144,27 @@ pub(crate) fn folding_ranges(db: &Database, file_id: FileId) -> Option<Vec<Foldi
             }
             comment_end = Some(line_no);
         } else {
-            if let (Some(s), Some(e)) = (comment_start, comment_end) {
-                if e > s {
-                    ranges.push(FoldingRange {
-                        start_line: s,
-                        end_line: e,
-                        kind: Some(FoldingRangeKind::Comment),
-                    });
-                }
+            if let (Some(s), Some(e)) = (comment_start, comment_end)
+                && e > s
+            {
+                ranges.push(FoldingRange {
+                    start_line: s,
+                    end_line: e,
+                    kind: Some(FoldingRangeKind::Comment),
+                });
             }
             comment_start = None;
             comment_end = None;
         }
     }
-    if let (Some(s), Some(e)) = (comment_start, comment_end) {
-        if e > s {
-            ranges.push(FoldingRange {
-                start_line: s,
-                end_line: e,
-                kind: Some(FoldingRangeKind::Comment),
-            });
-        }
+    if let (Some(s), Some(e)) = (comment_start, comment_end)
+        && e > s
+    {
+        ranges.push(FoldingRange {
+            start_line: s,
+            end_line: e,
+            kind: Some(FoldingRangeKind::Comment),
+        });
     }
 
     ranges.sort_by_key(|r| (r.start_line, r.end_line));

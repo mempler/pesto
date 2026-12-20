@@ -1,7 +1,7 @@
-use crate::cursor::Cursor;
-use crate::cursor::CursorState;
 use crate::LiteralKind::*;
 use crate::TokenKind::*;
+use crate::cursor::Cursor;
+use crate::cursor::CursorState;
 
 mod cursor;
 
@@ -18,8 +18,8 @@ pub struct Token {
 }
 
 impl Token {
-    fn new(kind: TokenKind, len: u32) -> Token {
-        Token { kind, len }
+    fn new(kind: TokenKind, len: u32) -> Self {
+        Self { kind, len }
     }
 }
 
@@ -265,11 +265,7 @@ pub fn tokenize(input: &str) -> impl Iterator<Item = Token> + '_ {
     let mut cursor = Cursor::new(input);
     std::iter::from_fn(move || {
         let token = cursor.advance_token();
-        if token.kind != Eof {
-            Some(token)
-        } else {
-            None
-        }
+        if token.kind == Eof { None } else { Some(token) }
     })
 }
 
@@ -277,11 +273,7 @@ pub fn tokenize_type_comment(input: &str) -> impl Iterator<Item = Token> + '_ {
     let mut cursor = Cursor::new_for_type_comment(input);
     std::iter::from_fn(move || {
         let token = cursor.advance_token();
-        if token.kind != Eof {
-            Some(token)
-        } else {
-            None
-        }
+        if token.kind == Eof { None } else { Some(token) }
     })
 }
 
@@ -294,7 +286,7 @@ pub fn is_non_newline_whitespace(c: char) -> bool {
 }
 
 impl Cursor<'_> {
-    pub fn advance_token(&mut self) -> Token {
+    pub(crate) fn advance_token(&mut self) -> Token {
         macro_rules! augmented_assign {
             ($assign_tok:ident, $op_tok:ident) => {
                 if self.first() == '=' {
@@ -328,7 +320,7 @@ impl Cursor<'_> {
                         true
                     });
 
-                    let last_indent = self.indents.last().cloned().unwrap_or(0);
+                    let last_indent = self.indents.last().copied().unwrap_or(0);
 
                     // If we are at an equal indentation level, or are currently at a newline or EOF, we can just
                     // emit the whitespace that we consumed.
@@ -344,21 +336,20 @@ impl Cursor<'_> {
                         self.indents.push(indent);
                         self.state = CursorState::AfterLeadingSpaces;
                         return Token::new(Indent, self.reset_pos_within_token());
-                    } else {
-                        // If we are at a lower indentation level, pop levels off the stack until the top
-                        // level is less than or equal to the current indentation level.
-                        let mut num_remaining = 0;
-                        loop {
-                            self.indents.pop();
-                            num_remaining += 1;
-                            let last_indent = self.indents.last().cloned().unwrap_or(0);
-                            if last_indent <= indent {
-                                self.state = CursorState::Dedenting {
-                                    num_remaining,
-                                    consistent: last_indent == indent,
-                                };
-                                break;
-                            }
+                    }
+                    // If we are at a lower indentation level, pop levels off the stack until the top
+                    // level is less than or equal to the current indentation level.
+                    let mut num_remaining = 0;
+                    loop {
+                        self.indents.pop();
+                        num_remaining += 1;
+                        let last_indent = self.indents.last().copied().unwrap_or(0);
+                        if last_indent <= indent {
+                            self.state = CursorState::Dedenting {
+                                num_remaining,
+                                consistent: last_indent == indent,
+                            };
+                            break;
                         }
                     }
                 }
@@ -379,17 +370,14 @@ impl Cursor<'_> {
             }
         }
 
-        let first_char = match self.bump() {
-            Some(c) => c,
-            None => {
-                let token = if self.indents.is_empty() {
-                    Token::new(Eof, 0)
-                } else {
-                    self.indents.pop();
-                    Token::new(Dedent { consistent: true }, 0)
-                };
-                return token;
-            }
+        let Some(first_char) = self.bump() else {
+            let token = if self.indents.is_empty() {
+                Token::new(Eof, 0)
+            } else {
+                self.indents.pop();
+                Token::new(Dedent { consistent: true }, 0)
+            };
+            return token;
         };
 
         let token_kind = match first_char {
@@ -618,18 +606,19 @@ impl Cursor<'_> {
             // Numerical literal starting with a digit.
             c @ '0'..='9' => {
                 let literal_kind = self.number(c);
-                TokenKind::Literal { kind: literal_kind }
+                Literal { kind: literal_kind }
             }
 
             // Float literals can start with a dot.
             '.' => {
                 if self.eat_decimal_digits() {
-                    let mut empty_exponent = false;
-                    if matches!(self.first(), 'e' | 'E') {
+                    let empty_exponent = if matches!(self.first(), 'e' | 'E') {
                         self.bump();
-                        empty_exponent = !self.eat_exponent();
-                    }
-                    TokenKind::Literal {
+                        !self.eat_exponent()
+                    } else {
+                        false
+                    };
+                    Literal {
                         kind: Float { empty_exponent },
                     }
                 } else if self.type_comment_tokens && self.first() == '.' && self.second() == '.' {
@@ -718,7 +707,7 @@ impl Cursor<'_> {
                     return Int {
                         base,
                         empty_int: false,
-                    }
+                    };
                 }
             }
         }

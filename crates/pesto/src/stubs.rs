@@ -3,11 +3,11 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use log::warn;
+use pesto_bazel::Builtins;
 use pesto_bazel::builtin::ApiContext;
 use pesto_bazel::builtin::Callable;
 use pesto_bazel::builtin::Param;
 use pesto_bazel::builtin::Value;
-use pesto_bazel::Builtins;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::{self};
 
@@ -23,7 +23,7 @@ pub(crate) fn load_stub_builtins(paths: &[PathBuf]) -> Builtins {
         } else if path.is_file() {
             load_stub_file(path, &mut builtins);
         } else {
-            warn!("stub path does not exist: {:?}", path);
+            warn!("stub path does not exist: {}", path.display());
         }
     }
     builtins
@@ -45,7 +45,7 @@ fn load_stub_file(path: &Path, builtins: &mut Builtins) {
     let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(err) => {
-            warn!("failed to read stub file {:?}: {}", path, err);
+            warn!("failed to read stub file {}: {err}", path.display());
             return;
         }
     };
@@ -79,28 +79,25 @@ fn value_from_def(def_stmt: &ast::DefStmt) -> Option<Value> {
     let doc = def_stmt
         .doc()
         .and_then(|s| s.value())
-        .map(|s| s.to_string())
-        .unwrap_or_default();
+        .map_or_default(|s| s.to_string());
     let spec = def_stmt.spec();
     let spec_params: Vec<String> = spec
         .as_ref()
-        .and_then(|s| s.parameter_types())
-        .map(|pt| {
+        .and_then(ast::FunctionType::parameter_types)
+        .map_or_default(|pt| {
             pt.types()
                 .map(|p| {
                     p.type_()
-                        .map(|t| t.syntax().text().to_string().trim().to_string())
-                        .unwrap_or_default()
+                        .map_or_default(|t| t.syntax().text().to_string().trim().to_string())
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     let return_type = def_stmt
         .return_type_annotation()
         .map(|t| t.syntax().text().to_string().trim().to_string())
         .or_else(|| {
             spec.as_ref()
-                .and_then(|s| s.ret_type())
+                .and_then(ast::FunctionType::ret_type)
                 .map(|t| t.syntax().text().to_string().trim().to_string())
         })
         .unwrap_or_default();
@@ -144,8 +141,7 @@ fn value_from_def(def_stmt: &ast::DefStmt) -> Option<Value> {
                 };
                 let default_value = p
                     .default()
-                    .map(|d| d.syntax().text().to_string().trim().to_string())
-                    .unwrap_or_default();
+                    .map_or_default(|d| d.syntax().text().to_string().trim().to_string());
                 let is_mandatory = default_value.is_empty();
                 params.push(Param {
                     name: pname,
@@ -161,8 +157,7 @@ fn value_from_def(def_stmt: &ast::DefStmt) -> Option<Value> {
                 let pname = p
                     .name()
                     .and_then(|n| n.name())
-                    .map(|t| t.text().to_string())
-                    .unwrap_or_default();
+                    .map_or_default(|t| t.text().to_string());
                 params.push(Param {
                     name: pname,
                     r#type: ty,
@@ -177,8 +172,7 @@ fn value_from_def(def_stmt: &ast::DefStmt) -> Option<Value> {
                 let pname = p
                     .name()
                     .and_then(|n| n.name())
-                    .map(|t| t.text().to_string())
-                    .unwrap_or_default();
+                    .map_or_default(|t| t.text().to_string());
                 params.push(Param {
                     name: pname,
                     r#type: ty,

@@ -1,17 +1,17 @@
 use std::collections::BTreeMap;
 
-use pesto_common::parse;
 use pesto_common::Db as _;
 use pesto_common::FileId;
+use pesto_common::parse;
+use pesto_syntax::TextRange;
+use pesto_syntax::TextSize;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstToken;
 use pesto_syntax::ast::{self};
-use pesto_syntax::TextRange;
-use pesto_syntax::TextSize;
 
-use crate::completions::TextEdit;
 use crate::Database;
 use crate::FileEdits;
+use crate::completions::TextEdit;
 
 fn split_label(label: &str) -> Option<(&str, &str)> {
     label.strip_prefix("//")?.split_once(':')
@@ -34,14 +34,14 @@ fn rewrite_label(
         }
         if let (Some(cur_pkg), Some((old_pkg, old_target)), Some((new_pkg, new_target))) =
             (current_pkg, split_label(old_label), split_label(new_label))
+            && cur_pkg == old_pkg
+            && raw == format!(":{old_target}")
         {
-            if cur_pkg == old_pkg && raw == format!(":{}", old_target) {
-                return Some(if new_pkg == cur_pkg {
-                    format!(":{}", new_target)
-                } else {
-                    new_label.clone()
-                });
-            }
+            return Some(if new_pkg == cur_pkg {
+                format!(":{new_target}")
+            } else {
+                new_label.clone()
+            });
         }
     }
     None
@@ -67,7 +67,7 @@ fn is_first_arg_of_bzl_load_call(lit: &ast::LiteralExpr) -> bool {
         return false;
     };
     matches!(
-        callee.name().as_ref().map(|t| t.text()),
+        callee.name().as_ref().map(pesto_syntax::SyntaxToken::text),
         Some("use_extension" | "use_repo_rule" | "include")
     )
 }

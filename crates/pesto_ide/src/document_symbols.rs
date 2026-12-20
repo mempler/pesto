@@ -1,14 +1,14 @@
 use pesto_bazel::APIContext;
-use pesto_common::parse;
 use pesto_common::Db;
 use pesto_common::File;
 use pesto_common::FileId;
 use pesto_common::InFile;
+use pesto_common::parse;
 use pesto_hir::ScopeDef;
 use pesto_hir::Semantics;
+use pesto_syntax::TextRange;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::{self};
-use pesto_syntax::TextRange;
 
 use crate::Database;
 
@@ -55,7 +55,7 @@ pub struct DocumentSymbol {
     pub tags: Option<Vec<SymbolTag>>,
     pub range: TextRange,
     pub selection_range: TextRange,
-    pub children: Option<Vec<DocumentSymbol>>,
+    pub children: Option<Vec<Self>>,
 }
 
 pub(crate) fn document_symbols(db: &Database, file_id: FileId) -> Option<Vec<DocumentSymbol>> {
@@ -111,9 +111,8 @@ fn add_target_symbols(db: &Database, file: File, acc: &mut Vec<DocumentSymbol>) 
                     if arg.name()?.name()?.text() != "name" {
                         return None;
                     }
-                    let lit = match arg.expr()? {
-                        ast::Expression::Literal(lit) => lit,
-                        _ => return None,
+                    let ast::Expression::Literal(lit) = arg.expr()? else {
+                        return None;
                     };
                     match lit.kind() {
                         ast::LiteralKind::String(s) => s.value(),
@@ -123,7 +122,7 @@ fn add_target_symbols(db: &Database, file: File, acc: &mut Vec<DocumentSymbol>) 
                 _ => None,
             })?;
         Some(DocumentSymbol {
-            name: format!(":{}", name),
+            name: format!(":{name}"),
             detail: None,
             kind: SymbolKind::Variable,
             tags: None,
@@ -137,8 +136,10 @@ fn add_target_symbols(db: &Database, file: File, acc: &mut Vec<DocumentSymbol>) 
 
 #[cfg(test)]
 mod tests {
-    use expect_test::expect;
+    use std::fmt::Write as _;
+
     use expect_test::Expect;
+    use expect_test::expect;
     use pesto_bazel::APIContext;
     use pesto_common::FileInfo;
     use pesto_hir::Fixture;
@@ -166,8 +167,7 @@ mod tests {
             .unwrap();
         let mut actual = String::new();
         for symbol in symbols {
-            actual.push_str(&format!("{:?}", symbol));
-            actual.push('\n');
+            let _ = writeln!(actual, "{symbol:?}");
         }
         expect.assert_eq(&actual);
     }
@@ -218,7 +218,7 @@ bar = 1
             expect![[r#"
                 DocumentSymbol { name: "bar", detail: None, kind: Variable, tags: None, range: 26..29, selection_range: 26..29, children: None }
             "#]],
-        )
+        );
     }
 
     #[test]
@@ -242,6 +242,6 @@ rust_library_test(
                 DocumentSymbol { name: ":pesto_ide", detail: None, kind: Variable, tags: None, range: 19..92, selection_range: 19..92, children: None }
                 DocumentSymbol { name: ":pesto_ide_test", detail: None, kind: Variable, tags: None, range: 94..170, selection_range: 94..170, children: None }
             "#]],
-        )
+        );
     }
 }

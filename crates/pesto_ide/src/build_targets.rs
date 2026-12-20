@@ -1,18 +1,18 @@
 use pesto_bazel::APIContext;
-use pesto_common::parse;
 use pesto_common::Db as _;
 use pesto_common::FileId;
 use pesto_common::FileInfo;
+use pesto_common::parse;
+use pesto_syntax::T;
+use pesto_syntax::TextRange;
+use pesto_syntax::TextSize;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstToken;
 use pesto_syntax::ast::{self};
-use pesto_syntax::TextRange;
-use pesto_syntax::TextSize;
-use pesto_syntax::T;
 
-use crate::util::pick_best_token;
 use crate::Database;
 use crate::FilePosition;
+use crate::util::pick_best_token;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BuildTargetInfo {
@@ -141,18 +141,15 @@ pub(crate) fn targets_in_build_file(db: &Database, file_id: FileId) -> Option<Bu
 
         if rule_kind == "package" {
             for arg in args.arguments() {
-                if let ast::Argument::Keyword(kw) = arg {
-                    if kw
+                if let ast::Argument::Keyword(kw) = arg
+                    && kw
                         .name()
                         .and_then(|n| n.name())
                         .is_some_and(|t| t.text() == "default_visibility")
-                    {
-                        if let Some(expr) = kw.expr() {
-                            if let Some(vis) = string_list_values(&expr) {
-                                result.default_visibility = vis;
-                            }
-                        }
-                    }
+                    && let Some(expr) = kw.expr()
+                    && let Some(vis) = string_list_values(&expr)
+                {
+                    result.default_visibility = vis;
                 }
             }
             continue;
@@ -165,10 +162,10 @@ pub(crate) fn targets_in_build_file(db: &Database, file_id: FileId) -> Option<Bu
             for arg in args.arguments() {
                 match arg {
                     ast::Argument::Simple(s) => {
-                        if pos_idx == 0 {
-                            if let Some(ast::Expression::List(list)) = s.expr() {
-                                files_list = Some(list);
-                            }
+                        if pos_idx == 0
+                            && let Some(ast::Expression::List(list)) = s.expr()
+                        {
+                            files_list = Some(list);
                         }
                         pos_idx += 1;
                     }
@@ -180,10 +177,10 @@ pub(crate) fn targets_in_build_file(db: &Database, file_id: FileId) -> Option<Bu
                             if let Some(expr) = kw.expr() {
                                 visibility = string_list_values(&expr);
                             }
-                        } else if kw_name.text() == "srcs" {
-                            if let Some(ast::Expression::List(list)) = kw.expr() {
-                                files_list = Some(list);
-                            }
+                        } else if kw_name.text() == "srcs"
+                            && let Some(ast::Expression::List(list)) = kw.expr()
+                        {
+                            files_list = Some(list);
                         }
                     }
                     _ => {}
@@ -192,24 +189,23 @@ pub(crate) fn targets_in_build_file(db: &Database, file_id: FileId) -> Option<Bu
             if let Some(list) = files_list {
                 let doc = leading_comment_doc(source, call.syntax().text_range().start());
                 for elem in list.elements() {
-                    if let ast::Expression::Literal(lit) = elem {
-                        if let ast::LiteralKind::String(s) = lit.kind() {
-                            if let Some((val, offset)) = s.value_and_offset() {
-                                result.targets.push(BuildTargetInfo {
-                                    file_id,
-                                    package: package.clone(),
-                                    name: val.to_string(),
-                                    rule_kind: "exports_files".to_string(),
-                                    call_range: call.syntax().text_range(),
-                                    name_range: inner_string_range(&s, &val, offset),
-                                    name_literal_range: s.syntax().text_range(),
-                                    visibility: visibility.clone(),
-                                    leading_doc: doc.clone(),
-                                    srcs_count: None,
-                                    deps_count: None,
-                                });
-                            }
-                        }
+                    if let ast::Expression::Literal(lit) = elem
+                        && let ast::LiteralKind::String(s) = lit.kind()
+                        && let Some((val, offset)) = s.value_and_offset()
+                    {
+                        result.targets.push(BuildTargetInfo {
+                            file_id,
+                            package: package.clone(),
+                            name: val.to_string(),
+                            rule_kind: "exports_files".to_string(),
+                            call_range: call.syntax().text_range(),
+                            name_range: inner_string_range(&s, &val, offset),
+                            name_literal_range: s.syntax().text_range(),
+                            visibility: visibility.clone(),
+                            leading_doc: doc.clone(),
+                            srcs_count: None,
+                            deps_count: None,
+                        });
                     }
                 }
             }
@@ -233,16 +229,15 @@ pub(crate) fn targets_in_build_file(db: &Database, file_id: FileId) -> Option<Bu
             };
             match kw_name_tok.text() {
                 "name" => {
-                    if let ast::Expression::Literal(lit) = expr {
-                        if let ast::LiteralKind::String(s) = lit.kind() {
-                            if let Some((val, offset)) = s.value_and_offset() {
-                                target_name = Some((
-                                    val.to_string(),
-                                    inner_string_range(&s, &val, offset),
-                                    s.syntax().text_range(),
-                                ));
-                            }
-                        }
+                    if let ast::Expression::Literal(lit) = expr
+                        && let ast::LiteralKind::String(s) = lit.kind()
+                        && let Some((val, offset)) = s.value_and_offset()
+                    {
+                        target_name = Some((
+                            val.to_string(),
+                            inner_string_range(&s, &val, offset),
+                            s.syntax().text_range(),
+                        ));
                     }
                 }
                 "visibility" => {
@@ -342,9 +337,7 @@ pub(crate) fn is_visible_to(target_pkg: &str, visibility: &[String], consumer_pk
             .strip_prefix("//")
             .and_then(|s| s.strip_suffix(":__subpackages__"))
         {
-            if pkg.is_empty()
-                || consumer_pkg == pkg
-                || consumer_pkg.starts_with(&format!("{}/", pkg))
+            if pkg.is_empty() || consumer_pkg == pkg || consumer_pkg.starts_with(&format!("{pkg}/"))
             {
                 return true;
             }
@@ -420,23 +413,20 @@ pub(crate) fn target_at_position(
     let current_pkg = db.resolve_build_file(file_id).unwrap_or_default();
 
     // Case 1: cursor is on `name = "<target>"` in a top-level BUILD target call.
-    if let Some(kw) = lit.syntax().parent().and_then(ast::KeywordArgument::cast) {
-        if kw
+    if let Some(kw) = lit.syntax().parent().and_then(ast::KeywordArgument::cast)
+        && kw
             .name()
             .and_then(|n| n.name())
             .is_some_and(|t| t.text() == "name")
-            && file.info(db)
-                == (FileInfo {
-                    api_context: APIContext::Build,
-                    is_external: false,
-                })
-        {
-            if let Some(bf) = targets_in_build_file(db, file_id) {
-                if bf.targets.iter().any(|t| t.name == value.as_ref()) {
-                    return Some((current_pkg, value.to_string(), inner_range));
-                }
-            }
-        }
+        && file.info(db)
+            == (FileInfo {
+                api_context: APIContext::Build,
+                is_external: false,
+            })
+        && let Some(bf) = targets_in_build_file(db, file_id)
+        && bf.targets.iter().any(|t| t.name == value.as_ref())
+    {
+        return Some((current_pkg, value.to_string(), inner_range));
     }
 
     // Case 2: cursor is on a workspace label string literal referencing an indexed target.
@@ -474,16 +464,17 @@ pub(crate) fn find_target_references(
             String::new()
         };
 
-        if is_build && current_pkg == target_pkg {
-            if let Some(bf) = targets_in_build_file(db, fid) {
-                for t in bf.targets {
-                    if t.name == target_name {
-                        refs.push(TargetReference {
-                            file_id: fid,
-                            range: t.name_range,
-                            kind: TargetRefKind::DeclarationName,
-                        });
-                    }
+        if is_build
+            && current_pkg == target_pkg
+            && let Some(bf) = targets_in_build_file(db, fid)
+        {
+            for t in bf.targets {
+                if t.name == target_name {
+                    refs.push(TargetReference {
+                        file_id: fid,
+                        range: t.name_range,
+                        kind: TargetRefKind::DeclarationName,
+                    });
                 }
             }
         }
@@ -530,8 +521,6 @@ pub(crate) fn find_target_references(
 
 #[cfg(test)]
 mod tests {
-    use pesto_bazel::APIContext;
-    use pesto_common::FileInfo;
     use pesto_hir::Fixture;
 
     use super::*;
@@ -549,7 +538,7 @@ mod tests {
         );
         assert_eq!(
             parse_workspace_label("//:root", "other"),
-            Some(("".to_string(), "root".to_string()))
+            Some((String::new(), "root".to_string()))
         );
         assert_eq!(
             parse_workspace_label("//pkg/sub", "other"),
@@ -639,9 +628,10 @@ rust_binary(
 
         let refs = find_target_references(&analysis.db, "lib", "lib");
         assert_eq!(refs.len(), 3);
-        assert!(refs
-            .iter()
-            .any(|r| r.file_id == lib_id && r.kind == TargetRefKind::DeclarationName));
+        assert!(
+            refs.iter()
+                .any(|r| r.file_id == lib_id && r.kind == TargetRefKind::DeclarationName)
+        );
         assert!(refs.iter().any(|r| r.file_id == app_id
             && r.kind
                 == TargetRefKind::ImplicitPackage {

@@ -1,24 +1,24 @@
 //! A module providing facilities for validating arguments to function calls.
-//! The routine implemented here is based on PEP 3102 (https://peps.python.org/pep-3102),
+//! The routine implemented here is based on PEP 3102 (<https://peps.python.org/pep-3102>),
 //! but with a couple of modifications for handling "*args" and "**kwargs" arguments.
 use std::iter;
 
-use smallvec::smallvec;
 use smallvec::SmallVec;
+use smallvec::smallvec;
 
+use crate::Db;
+use crate::ExprId;
+use crate::Name;
 use crate::def::Argument;
 use crate::def::Param;
 use crate::module;
-use crate::typeck::builtins::BuiltinFunctionParam;
-use crate::typeck::intrinsics::IntrinsicFunctionParam;
 use crate::typeck::Macro;
 use crate::typeck::Provider;
 use crate::typeck::Rule;
 use crate::typeck::Subrule;
 use crate::typeck::TagClass;
-use crate::Db;
-use crate::ExprId;
-use crate::Name;
+use crate::typeck::builtins::BuiltinFunctionParam;
+use crate::typeck::intrinsics::IntrinsicFunctionParam;
 
 pub(crate) struct ArgError {
     pub(crate) expr: ExprId,
@@ -87,7 +87,7 @@ impl Slots {
                 Argument::UnpackedList { expr } => {
                     // Mark all unfilled positional slots as well as the "*args" slot as being
                     // provided by this argument.
-                    for slot in self.slots.iter_mut() {
+                    for slot in &mut self.slots {
                         match slot {
                             Slot::Positional {
                                 provider: provider @ SlotProvider::Missing,
@@ -116,7 +116,7 @@ impl Slots {
         'outer: for (arg_index, arg) in args.iter().enumerate() {
             match arg {
                 Argument::Keyword {
-                    name: ref arg_name,
+                    name: arg_name,
                     expr,
                 } => {
                     // Look for either a keyword parameter matching this argument's
@@ -160,13 +160,13 @@ impl Slots {
                 Argument::UnpackedDict { expr } => {
                     // Mark all keyword slots as well as the "**kwargs" slot as being provided by
                     // this argument.
-                    for slot in self.slots.iter_mut() {
+                    for slot in &mut self.slots {
                         match slot {
                             Slot::Keyword { provider, .. } => {
-                                *provider = SlotProvider::KwargsDict(*expr, arg_index)
+                                *provider = SlotProvider::KwargsDict(*expr, arg_index);
                             }
                             Slot::KwargsDict { providers } => {
-                                providers.push(SlotProvider::KwargsDict(*expr, arg_index))
+                                providers.push(SlotProvider::KwargsDict(*expr, arg_index));
                             }
                             _ => {}
                         }
@@ -244,10 +244,10 @@ impl Slots {
             .skip(1)
             .filter_map(|param| {
                 let p = &mod_info[*param];
-                if let Param::Simple { name, .. } = p {
-                    if subrule.has_attr(name) {
-                        return None;
-                    }
+                if let Param::Simple { name, .. } = p
+                    && subrule.has_attr(name)
+                {
+                    return None;
                 }
                 Some(p.clone())
             })
@@ -350,7 +350,7 @@ impl From<&[Param]> for Slots {
 
         // Derive slots only from the valid formal parameters.
         // For example, don't match a second `**kwargs` parameter.
-        for param in params.iter() {
+        for param in params {
             let slot = match param {
                 Param::Simple { name, .. } => Slot::Keyword {
                     name: name.clone(),
@@ -395,7 +395,7 @@ impl From<&[IntrinsicFunctionParam]> for Slots {
 
         // Derive slots only from the valid formal parameters.
         // For example, don't match a second `**kwargs` parameter.
-        for param in params.iter() {
+        for param in params {
             let slot = match param {
                 IntrinsicFunctionParam::Positional { .. } => {
                     if saw_vararg {
@@ -449,7 +449,7 @@ impl From<&[BuiltinFunctionParam]> for Slots {
 
         // Derive slots only from the valid formal parameters.
         // For example, don't match a second `**kwargs` parameter.
-        for param in params.iter() {
+        for param in params {
             let slot = match param {
                 BuiltinFunctionParam::Simple {
                     name, positional, ..

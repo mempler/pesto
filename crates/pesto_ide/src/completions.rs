@@ -1,6 +1,7 @@
 //! Partially replicates the "completions" API in the LSP specification.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 use pesto_bazel::APIContext;
 use pesto_common::Db as _;
@@ -13,21 +14,21 @@ use pesto_hir::Param;
 use pesto_hir::ScopeDef;
 use pesto_hir::Semantics;
 use pesto_hir::Type;
-use pesto_syntax::ast::AstNode;
-use pesto_syntax::ast::AstToken;
-use pesto_syntax::ast::{self};
-use pesto_syntax::parse_module;
 use pesto_syntax::SyntaxKind::*;
 use pesto_syntax::SyntaxNode;
 use pesto_syntax::TextRange;
 use pesto_syntax::TextSize;
+use pesto_syntax::ast::AstNode;
+use pesto_syntax::ast::AstToken;
+use pesto_syntax::ast::{self};
+use pesto_syntax::parse_module;
 use rustc_hash::FxHashMap;
 
+use crate::Database;
+use crate::FilePosition;
 use crate::build_targets;
 use crate::bzlmod;
 use crate::util::unindent_doc;
-use crate::Database;
-use crate::FilePosition;
 
 const COMPLETION_MARKER: &str = "__PESTO_COMPLETION_MARKER";
 
@@ -120,11 +121,11 @@ enum CompletionRelevance {
 impl CompletionRelevance {
     fn sort_prefix(self) -> String {
         match self {
-            CompletionRelevance::Ranked(rank) => format!("0-{:05}", rank),
-            CompletionRelevance::Parameter => "1".to_string(),
-            CompletionRelevance::VariableOrKeyword => "2".to_string(),
-            CompletionRelevance::Builtin => "3".to_string(),
-            CompletionRelevance::AutoImport => "4".to_string(),
+            Self::Ranked(rank) => format!("0-{rank:05}"),
+            Self::Parameter => "1".to_string(),
+            Self::VariableOrKeyword => "2".to_string(),
+            Self::Builtin => "3".to_string(),
+            Self::AutoImport => "4".to_string(),
         }
     }
 }
@@ -306,15 +307,14 @@ pub(crate) fn completions(
             if !is_loop_variable {
                 add_globals(&mut items);
                 for (name, def) in names {
-                    let (detail, documentation) = match &def {
-                        ScopeDef::Callable(c) => (
+                    let (detail, documentation) = if let ScopeDef::Callable(c) = &def {
+                        (
                             Some(c.ty(db).display(db).to_string()),
                             format_doc(c.doc(db)),
-                        ),
-                        _ => {
-                            let ty = def.ty(db);
-                            (Some(ty.display(db).to_string()), format_doc(ty.doc(db)))
-                        }
+                        )
+                    } else {
+                        let ty = def.ty(db);
+                        (Some(ty.display(db).to_string()), format_doc(ty.doc(db)))
                     };
                     let mut detail = detail;
                     let mut relevance = if def.is_user_defined() {
@@ -356,19 +356,13 @@ pub(crate) fn completions(
                                 if mandatory.is_empty() {
                                     (None, false)
                                 } else {
-                                    let mut snippet = format!("{}(\n", name);
+                                    let mut snippet = format!("{name}(\n");
                                     for (idx, attr) in mandatory.iter().enumerate() {
                                         let tab = idx + 1;
                                         if attr == "name" {
-                                            snippet.push_str(&format!(
-                                                "    name = \"${{{}}}\",\n",
-                                                tab
-                                            ));
+                                            let _ = writeln!(snippet, "    name = \"${{{tab}}}\",");
                                         } else {
-                                            snippet.push_str(&format!(
-                                                "    {} = ${{{}}},\n",
-                                                attr, tab
-                                            ));
+                                            let _ = writeln!(snippet, "    {attr} = ${{{tab}}},");
                                         }
                                     }
                                     snippet.push_str(")$0");
@@ -425,12 +419,12 @@ pub(crate) fn completions(
                     filter_text: None,
                     is_snippet: false,
                     additional_text_edits: Vec::new(),
-                })
+                });
             }
         }
         CompletionAnalysis::Type { file_id, pos } => {
             let mut seen = HashSet::new();
-            for name in BUILTIN_TYPE_NAMES.iter() {
+            for name in BUILTIN_TYPE_NAMES {
                 if seen.insert((*name).to_string()) {
                     items.push(CompletionItem {
                         label: name.to_string(),
@@ -484,18 +478,13 @@ pub(crate) fn completions(
             let (value, offset) = text.value_and_offset()?;
             let token_start = text.syntax().text_range().start() + TextSize::from(offset);
             for candidate in db.list_load_candidates(&value, file_id).ok()?? {
-                let start = TextSize::from(
-                    value
-                        .rfind(['/', ':', '@'])
-                        .map(|start| {
-                            if candidate.replace_trailing_slash {
-                                start
-                            } else {
-                                start + 1
-                            }
-                        })
-                        .unwrap_or(0) as u32,
-                );
+                let start = TextSize::from(value.rfind(['/', ':', '@']).map_or(0, |start| {
+                    if candidate.replace_trailing_slash {
+                        start
+                    } else {
+                        start + 1
+                    }
+                }) as u32);
                 let end = TextSize::from(value.len() as u32);
                 let (edit, filter_text) = if candidate.replace_trailing_slash {
                     (
@@ -549,15 +538,14 @@ pub(crate) fn completions(
                     }
                     _ => continue,
                 };
-                let (detail, documentation) = match &def {
-                    ScopeDef::Callable(c) => (
+                let (detail, documentation) = if let ScopeDef::Callable(c) = &def {
+                    (
                         Some(c.ty(db).display(db).to_string()),
                         format_doc(c.doc(db)),
-                    ),
-                    _ => {
-                        let ty = def.ty(db);
-                        (Some(ty.display(db).to_string()), format_doc(ty.doc(db)))
-                    }
+                    )
+                } else {
+                    let ty = def.ty(db);
+                    (Some(ty.display(db).to_string()), format_doc(ty.doc(db)))
                 };
                 items.push(CompletionItem {
                     label: name.to_string(),
@@ -577,7 +565,7 @@ pub(crate) fn completions(
             let file = db.get_file(file_id)?;
             let ty = sema.type_of_expr(file, &lhs)?;
 
-            for key in ty.known_keys(db)?.into_iter() {
+            for key in ty.known_keys(db)? {
                 items.push(CompletionItem {
                     label: key,
                     kind: CompletionItemKind::Constant,
@@ -598,7 +586,7 @@ pub(crate) fn completions(
             declared_modules,
         }) => {
             let edit_range = bzlmod::inner_string_range(&text);
-            let declared_set: HashSet<&str> = declared_modules.iter().map(|s| s.as_str()).collect();
+            let declared_set: HashSet<&str> = declared_modules.iter().map(String::as_str).collect();
             let mut modules = db.module_registry.list_modules();
             if prefer_declared {
                 for m in &declared_modules {
@@ -610,7 +598,7 @@ pub(crate) fn completions(
             for name in modules {
                 let is_declared = declared_set.contains(name.as_str());
                 let relevance = if prefer_declared {
-                    CompletionRelevance::Ranked(if is_declared { 0 } else { 1 })
+                    CompletionRelevance::Ranked(u16::from(!is_declared))
                 } else {
                     CompletionRelevance::Ranked(0)
                 };
@@ -645,7 +633,7 @@ pub(crate) fn completions(
             let latest = meta
                 .as_ref()
                 .and_then(|m| m.latest_non_yanked_version())
-                .map(|s| s.to_string());
+                .map(ToString::to_string);
 
             let doc = meta.as_ref().map(|m| {
                 let mut parts = Vec::new();
@@ -896,7 +884,7 @@ pub(crate) fn completions(
                     documentation: doc,
                     is_snippet: false,
                     additional_text_edits: Vec::new(),
-                    relevance: CompletionRelevance::Ranked(if is_match { 0 } else { 1 }),
+                    relevance: CompletionRelevance::Ranked(u16::from(!is_match)),
                 });
             }
         }
@@ -1006,7 +994,7 @@ pub(crate) fn completions(
             } else {
                 let edit_range = bzlmod::inner_string_range(&text);
                 for (repo, src) in visible_repos {
-                    let rank = if src == "use_repo" { 0 } else { 1 };
+                    let rank = u16::from(src != "use_repo");
                     let label = format!("@{repo}//:all");
                     items.push(CompletionItem {
                         label: label.clone(),
@@ -1161,7 +1149,7 @@ fn add_auto_import_completions(db: &Database, file_id: FileId, items: &mut Vec<C
                 kind,
                 mode: None,
                 filter_text: None,
-                detail: Some(format!("Auto-import from {}", label)),
+                detail: Some(format!("Auto-import from {label}")),
                 documentation: match &def {
                     ScopeDef::Callable(c) => format_doc(c.doc(db)),
                     _ => format_doc(def.ty(db).doc(db)),
@@ -1219,13 +1207,14 @@ fn collect_package_files(
             if !dir_contains_build_file(&path) {
                 collect_package_files(root, &path, depth + 1, out);
             }
-        } else if ft.is_file() && !pesto_bazel::is_build_file_name(name) {
-            if let Ok(rel) = path.strip_prefix(root) {
-                out.push(
-                    rel.to_string_lossy()
-                        .replace(std::path::MAIN_SEPARATOR, "/"),
-                );
-            }
+        } else if ft.is_file()
+            && !pesto_bazel::is_build_file_name(name)
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(
+                rel.to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/"),
+            );
         }
     }
 }
@@ -1244,18 +1233,13 @@ fn add_load_module_completions(
         return;
     };
     for candidate in candidates {
-        let start = TextSize::from(
-            value
-                .rfind(['/', ':', '@'])
-                .map(|start| {
-                    if candidate.replace_trailing_slash {
-                        start
-                    } else {
-                        start + 1
-                    }
-                })
-                .unwrap_or(0) as u32,
-        );
+        let start = TextSize::from(value.rfind(['/', ':', '@']).map_or(0, |start| {
+            if candidate.replace_trailing_slash {
+                start
+            } else {
+                start + 1
+            }
+        }) as u32);
         let end = TextSize::from(value.len() as u32);
         let (edit, filter_text) = if candidate.replace_trailing_slash {
             (
@@ -1312,17 +1296,16 @@ fn add_label_completions(
     let mut sorted_targets: Vec<String> = all_targets.into_iter().collect();
     sorted_targets.sort();
 
-    for target in sorted_targets.iter() {
-        let remaining = match if is_relative {
+    for target in &sorted_targets {
+        let Some(remaining) = (if is_relative {
             target
                 .strip_prefix("//")
                 .and_then(|res| res.strip_prefix(&package))
                 .and_then(|res| res.strip_prefix(prefix))
         } else {
             target.strip_prefix(prefix)
-        } {
-            Some(remaining) => remaining,
-            None => continue,
+        }) else {
+            continue;
         };
 
         if has_target {
@@ -1369,7 +1352,7 @@ pub(crate) fn add_globals(items: &mut Vec<CompletionItem>) {
             relevance: CompletionRelevance::VariableOrKeyword,
             filter_text: None,
             additional_text_edits: Vec::new(),
-        })
+        });
     };
     add_global("True");
     add_global("False");
@@ -1388,7 +1371,7 @@ fn add_keywords(items: &mut Vec<CompletionItem>, is_in_def: bool, is_in_for: boo
             relevance: CompletionRelevance::VariableOrKeyword,
             filter_text: None,
             additional_text_edits: Vec::new(),
-        })
+        });
     };
     add_keyword("def");
     add_keyword("if");
@@ -1447,84 +1430,83 @@ fn maybe_str_context(
         let load_stmt = ast::LoadStmt::cast(parent.parent()?)?;
         return Some(StringContext::LoadItem { file_id, load_stmt });
     } else if let Some(expr) = ast::LiteralExpr::cast(parent) {
-        if let Some(index_expr) = ast::IndexExpr::cast(expr.syntax().parent()?) {
-            if index_expr.index() == Some(ast::Expression::Literal(expr.clone())) {
-                return Some(StringContext::DictKey {
-                    file_id,
-                    lhs: index_expr.lhs()?,
-                });
-            }
+        if let Some(index_expr) = ast::IndexExpr::cast(expr.syntax().parent()?)
+            && index_expr.index() == Some(ast::Expression::Literal(expr.clone()))
+        {
+            return Some(StringContext::DictKey {
+                file_id,
+                lhs: index_expr.lhs()?,
+            });
         }
 
         if db
             .get_file(file_id)
             .is_some_and(|f| f.api_context(db) == APIContext::Module)
+            && let Some(kind) = bzlmod::classify_module_string(root, &expr, text.clone())
         {
-            if let Some(kind) = bzlmod::classify_module_string(root, &expr, text.clone()) {
-                return Some(match kind {
-                    bzlmod::ModuleStringKind::BazelDepName { text } => StringContext::ModuleName {
+            return Some(match kind {
+                bzlmod::ModuleStringKind::BazelDepName { text } => StringContext::ModuleName {
+                    text,
+                    prefer_declared: false,
+                    declared_modules: Vec::new(),
+                },
+                bzlmod::ModuleStringKind::OverrideModuleName { text } => {
+                    StringContext::ModuleName {
                         text,
-                        prefer_declared: false,
-                        declared_modules: Vec::new(),
-                    },
-                    bzlmod::ModuleStringKind::OverrideModuleName { text } => {
-                        StringContext::ModuleName {
-                            text,
-                            prefer_declared: true,
-                            declared_modules: bzlmod::extract_declared_module_names(root),
-                        }
+                        prefer_declared: true,
+                        declared_modules: bzlmod::extract_declared_module_names(root),
                     }
-                    bzlmod::ModuleStringKind::ModuleVersion { module_name, text } => {
-                        StringContext::ModuleVersion { module_name, text }
-                    }
-                    bzlmod::ModuleStringKind::ExtensionBzlFile { is_include, text } => {
-                        StringContext::ModuleFileLabel {
-                            file_id,
-                            is_include,
-                            visible_repos: bzlmod::extract_visible_repos(root),
-                            text,
-                        }
-                    }
-                    bzlmod::ModuleStringKind::ExtensionSymbolName {
-                        bzl_file,
-                        is_repo_rule,
-                        text,
-                    } => StringContext::ModuleExtensionSymbol {
+                }
+                bzlmod::ModuleStringKind::ModuleVersion { module_name, text } => {
+                    StringContext::ModuleVersion { module_name, text }
+                }
+                bzlmod::ModuleStringKind::ExtensionBzlFile { is_include, text } => {
+                    StringContext::ModuleFileLabel {
                         file_id,
-                        bzl_file,
-                        is_repo_rule,
-                        text,
-                    },
-                    bzlmod::ModuleStringKind::UseRepoName {
-                        directive,
-                        proxy_name,
-                        bzl_file,
-                        ext_name,
-                        is_kw_value,
-                        already_imported,
-                        text,
-                    } => StringContext::UseRepoName {
-                        directive,
-                        tag_declared_repos: bzlmod::extract_tag_declared_repos(root, &proxy_name)
-                            .into_iter()
-                            .map(|(name, _)| name)
-                            .collect(),
-                        bzl_file,
-                        ext_name,
-                        is_kw_value,
-                        already_imported,
+                        is_include,
                         visible_repos: bzlmod::extract_visible_repos(root),
                         text,
-                    },
-                    bzlmod::ModuleStringKind::ToolchainOrPlatformLabel { text } => {
-                        StringContext::ModuleToolchainLabel {
-                            file_id,
-                            visible_repos: bzlmod::extract_visible_repos(root),
-                            text,
-                        }
                     }
-                });
-            }
+                }
+                bzlmod::ModuleStringKind::ExtensionSymbolName {
+                    bzl_file,
+                    is_repo_rule,
+                    text,
+                } => StringContext::ModuleExtensionSymbol {
+                    file_id,
+                    bzl_file,
+                    is_repo_rule,
+                    text,
+                },
+                bzlmod::ModuleStringKind::UseRepoName {
+                    directive,
+                    proxy_name,
+                    bzl_file,
+                    ext_name,
+                    is_kw_value,
+                    already_imported,
+                    text,
+                } => StringContext::UseRepoName {
+                    directive,
+                    tag_declared_repos: bzlmod::extract_tag_declared_repos(root, &proxy_name)
+                        .into_iter()
+                        .map(|(name, _)| name)
+                        .collect(),
+                    bzl_file,
+                    ext_name,
+                    is_kw_value,
+                    already_imported,
+                    visible_repos: bzlmod::extract_visible_repos(root),
+                    text,
+                },
+                bzlmod::ModuleStringKind::ToolchainOrPlatformLabel { text } => {
+                    StringContext::ModuleToolchainLabel {
+                        file_id,
+                        visible_repos: bzlmod::extract_visible_repos(root),
+                        text,
+                    }
+                }
+            });
         }
 
         // Check if the current text is potentially a label.
@@ -1575,7 +1557,7 @@ impl CompletionContext {
         let parse = sema.parse(file);
 
         if let Some(cx) = maybe_str_context(db, file_id, &parse.syntax(db), pos) {
-            return Some(CompletionContext {
+            return Some(Self {
                 analysis: CompletionAnalysis::String(cx),
             });
         }
@@ -1608,27 +1590,24 @@ impl CompletionContext {
                 .and_then(|arg| arg.syntax().parent())
                 .and_then(ast::Arguments::cast);
 
-            let keyword_args = args
-                .as_ref()
-                .map(|args| {
-                    args.arguments()
-                        .filter_map(|arg| match arg {
-                            ast::Argument::Keyword(kwarg) => kwarg
-                                .name()
-                                .and_then(|name| name.name())
-                                .map(|name| name.text().to_string()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_else(Vec::new);
+            let keyword_args = args.as_ref().map_or_else(Vec::new, |args| {
+                args.arguments()
+                    .filter_map(|arg| match arg {
+                        ast::Argument::Keyword(kwarg) => kwarg
+                            .name()
+                            .and_then(|name| name.name())
+                            .map(|name| name.text().to_string()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            });
 
             let params = args
                 .and_then(|arg| arg.syntax().parent())
                 .and_then(ast::CallExpr::cast)
                 .and_then(|expr| expr.callee())
                 .and_then(|expr| sema.type_of_expr(file, &expr))
-                .map(|ty| {
+                .map_or_else(Vec::new, |ty| {
                     ty.params(db)
                         .into_iter()
                         .filter_map(|(param, param_ty)| match param.name(db) {
@@ -1640,8 +1619,7 @@ impl CompletionContext {
                             _ => None,
                         })
                         .collect()
-                })
-                .unwrap_or_else(std::vec::Vec::new);
+                });
 
             let scope = sema.scope_for_offset(file, pos);
 
@@ -1659,8 +1637,7 @@ impl CompletionContext {
 
             let is_lone_expr = parent
                 .parent()
-                .map(|node| matches!(node.kind(), MODULE | SUITE))
-                .unwrap_or(true);
+                .is_none_or(|node| matches!(node.kind(), MODULE | SUITE));
             let extension_proxy_bindings = if file.api_context(db) == APIContext::Module {
                 let is_proxy_arg = name_ref
                     .syntax()
@@ -1674,10 +1651,10 @@ impl CompletionContext {
                             }
                             args.syntax().parent().and_then(ast::CallExpr::cast)
                         } else if let Some(kw) = ast::KeywordArgument::cast(arg_node) {
-                            if !kw
+                            if kw
                                 .name()
                                 .and_then(|n| n.name())
-                                .is_some_and(|n| n.text() == "extension_proxy")
+                                .is_none_or(|n| n.text() != "extension_proxy")
                             {
                                 return None;
                             }
@@ -1742,7 +1719,7 @@ impl CompletionContext {
 
 fn strip_last_package_or_target(label: &str) -> &str {
     if let Some(index) = label.rfind([':', '/']) {
-        &label[..index + 1]
+        &label[..=index]
     } else {
         label
     }
@@ -1752,14 +1729,14 @@ fn strip_last_package_or_target(label: &str) -> &str {
 mod tests {
     use std::fmt::Write;
 
-    use expect_test::expect;
     use expect_test::Expect;
+    use expect_test::expect;
     use pesto_hir::Db;
 
-    use crate::completions::CompletionRelevance;
     use crate::Analysis;
     use crate::CompletionItemKind;
     use crate::FilePosition;
+    use crate::completions::CompletionRelevance;
 
     fn check_completions(fixture: &str, expect: Expect) {
         check_completions_with_options(fixture, false, expect);
@@ -1792,7 +1769,7 @@ mod tests {
                     .cursor_pos
                     .map(|(file_id, pos)| FilePosition { file_id, pos })
                     .unwrap(),
-                Some("".to_string()),
+                Some(String::new()),
                 false,
             )
             .unwrap()
@@ -1811,7 +1788,7 @@ mod tests {
         let expected = completions
             .into_iter()
             .fold(String::new(), |mut acc, item| {
-                writeln!(acc, "{:?}", item).unwrap();
+                writeln!(acc, "{item:?}").unwrap();
                 acc
             });
 
@@ -2400,11 +2377,13 @@ use_repo(r)
             .unwrap()
             .unwrap();
         let rust_item = proxy_items.iter().find(|i| i.label == "rust").unwrap();
-        assert!(rust_item
-            .detail
-            .as_deref()
-            .unwrap()
-            .contains("module_extension_proxy"));
+        assert!(
+            rust_item
+                .detail
+                .as_deref()
+                .unwrap()
+                .contains("module_extension_proxy")
+        );
 
         // register_toolchains suggests @repo//:all for visible repos.
         let tc_code = r#"
@@ -2474,17 +2453,6 @@ def f(a: $0):
 
     #[test]
     fn test_build_package_file_completions() {
-        let tmp = std::env::temp_dir().join(format!("pesto_pkg_file_comp_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(tmp.join("sub")).unwrap();
-        std::fs::create_dir_all(tmp.join("subpkg")).unwrap();
-        std::fs::write(tmp.join("BUILD.bazel"), "").unwrap();
-        std::fs::write(tmp.join("foo.cc"), "").unwrap();
-        std::fs::write(tmp.join("sub/bar.h"), "").unwrap();
-        std::fs::write(tmp.join(".hidden"), "").unwrap();
-        std::fs::write(tmp.join("subpkg/BUILD"), "").unwrap();
-        std::fs::write(tmp.join("subpkg/ignored.cc"), "").unwrap();
-
         struct PkgDirLoader(std::path::PathBuf);
         impl crate::FileLoader for PkgDirLoader {
             fn load_file(
@@ -2509,7 +2477,7 @@ def f(a: $0):
                 Ok(None)
             }
             fn resolve_build_file(&self, _file_id: crate::FileId) -> Option<String> {
-                Some("".to_string())
+                Some(String::new())
             }
             fn resolve_file_label(&self, _file_id: crate::FileId) -> Option<String> {
                 None
@@ -2518,6 +2486,17 @@ def f(a: $0):
                 Some(self.0.clone())
             }
         }
+
+        let tmp = std::env::temp_dir().join(format!("pesto_pkg_file_comp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("sub")).unwrap();
+        std::fs::create_dir_all(tmp.join("subpkg")).unwrap();
+        std::fs::write(tmp.join("BUILD.bazel"), "").unwrap();
+        std::fs::write(tmp.join("foo.cc"), "").unwrap();
+        std::fs::write(tmp.join("sub/bar.h"), "").unwrap();
+        std::fs::write(tmp.join(".hidden"), "").unwrap();
+        std::fs::write(tmp.join("subpkg/BUILD"), "").unwrap();
+        std::fs::write(tmp.join("subpkg/ignored.cc"), "").unwrap();
 
         let mut analysis = Analysis::new(
             std::sync::Arc::new(PkgDirLoader(tmp.clone())),
@@ -2618,9 +2597,11 @@ def f(a: $0):
             .find(|i| i.label == "my_helper")
             .expect("expected my_helper auto-import");
         assert!(!helper.additional_text_edits.is_empty());
-        assert!(helper.additional_text_edits[0]
-            .new_text
-            .contains("load(\"//:defs.bzl\", \"my_helper\")"));
+        assert!(
+            helper.additional_text_edits[0]
+                .new_text
+                .contains("load(\"//:defs.bzl\", \"my_helper\")")
+        );
         assert!(!items.iter().any(|i| i.label == "_private_helper"));
     }
 }

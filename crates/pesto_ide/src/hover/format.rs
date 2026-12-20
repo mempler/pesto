@@ -172,18 +172,16 @@ pub(crate) fn format_doc_markdown(raw: &str) -> String {
                         out.push_str(": ");
                         out.push_str(desc);
                     }
-                    out.push('\n');
                 } else if entry_indent.is_some_and(|ei| indent > ei) {
                     if out.ends_with('\n') {
                         out.pop();
                     }
                     out.push(' ');
                     out.push_str(trimmed);
-                    out.push('\n');
                 } else {
                     out.push_str(trimmed);
-                    out.push('\n');
                 }
+                out.push('\n');
             }
             Some(SectionKind::Returns) => {
                 if !returns_started {
@@ -339,12 +337,12 @@ pub(crate) fn enclosing_stmt_for_def(node: &SyntaxNode) -> Option<SyntaxNode> {
 
 /// Produces a concise single-line summary for compact attribute/field lists.
 pub(crate) fn first_doc_line(doc: &str) -> String {
+    const MAX_LEN: usize = 100;
     let line = doc
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or_default();
-    const MAX_LEN: usize = 100;
     if line.chars().count() <= MAX_LEN {
         line.to_string()
     } else {

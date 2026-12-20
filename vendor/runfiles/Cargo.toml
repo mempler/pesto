@@ -2,3 +2,5 @@
 name = "runfiles"
 version = "0.38.0"
 edition = "2021"
+
+[lints]

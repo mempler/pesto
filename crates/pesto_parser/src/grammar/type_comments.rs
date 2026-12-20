@@ -1,7 +1,6 @@
+use crate::SyntaxKind;
 use crate::grammar::*;
 use crate::marker::CompletedMarker;
-use crate::syntax_kind::SyntaxKindSet;
-use crate::SyntaxKind;
 
 const TYPE_START: SyntaxKindSet = SyntaxKindSet::new(&[T![ident], T![None], T!['('], ELLIPSIS]);
 
@@ -9,12 +8,12 @@ const PARAMETER_TYPE_START: SyntaxKindSet = TYPE_START.union(SyntaxKindSet::new(
 
 const EMPTY: SyntaxKindSet = SyntaxKindSet::new(&[]);
 
-fn at_ellipsis(p: &Parser) -> bool {
+fn at_ellipsis(p: &Parser<'_>) -> bool {
     p.at(ELLIPSIS) || (p.at(T![.]) && p.nth(1) == T![.] && p.nth(2) == T![.])
 }
 
-pub(crate) fn types(p: &mut Parser, stop: Option<SyntaxKind>) {
-    let cond = |p: &mut Parser| match stop {
+pub(crate) fn types(p: &mut Parser<'_>, stop: Option<SyntaxKind>) {
+    let cond = |p: &mut Parser<'_>| match stop {
         Some(stop) => !p.at(EOF) && !p.at(stop),
         None => !p.at(EOF),
     };
@@ -35,7 +34,7 @@ pub(crate) fn types(p: &mut Parser, stop: Option<SyntaxKind>) {
     }
 }
 
-pub(crate) fn parameter_types(p: &mut Parser) {
+pub(crate) fn parameter_types(p: &mut Parser<'_>) {
     parameter_type(p);
     while p.at(T![,]) && PARAMETER_TYPE_START.contains(p.nth(1)) {
         p.bump(T![,]);
@@ -43,7 +42,7 @@ pub(crate) fn parameter_types(p: &mut Parser) {
     }
 }
 
-pub(crate) fn parameter_type(p: &mut Parser) {
+pub(crate) fn parameter_type(p: &mut Parser<'_>) {
     let m = p.start();
     match p.current() {
         T![ident] | T![None] | T!['('] => {
@@ -74,10 +73,9 @@ pub(crate) fn parameter_type(p: &mut Parser) {
     }
 }
 
-pub(crate) fn union_type(p: &mut Parser) {
-    let mut m = match type_(p) {
-        Some(m) => m,
-        None => return,
+pub(crate) fn union_type(p: &mut Parser<'_>) {
+    let Some(mut m) = type_(p) else {
+        return;
     };
     let union_marker = if p.at(T![|]) {
         m.precede(p)
@@ -91,7 +89,7 @@ pub(crate) fn union_type(p: &mut Parser) {
     union_marker.complete(p, UNION_TYPE);
 }
 
-pub(crate) fn type_(p: &mut Parser) -> Option<CompletedMarker> {
+pub(crate) fn type_(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     Some(match p.current() {
         T![None] => {
             let m = p.start();
@@ -137,7 +135,7 @@ pub(crate) fn type_(p: &mut Parser) -> Option<CompletedMarker> {
     })
 }
 
-pub(crate) fn function_type(p: &mut Parser) -> CompletedMarker {
+pub(crate) fn function_type(p: &mut Parser<'_>) -> CompletedMarker {
     let m = p.start();
     p.bump(T!['(']);
     if p.at_kinds(PARAMETER_TYPE_START) || at_ellipsis(p) {
@@ -162,7 +160,7 @@ pub(crate) fn function_type(p: &mut Parser) -> CompletedMarker {
     m.complete(p, FUNCTION_TYPE)
 }
 
-pub(crate) fn path_segment(p: &mut Parser) {
+pub(crate) fn path_segment(p: &mut Parser<'_>) {
     let m = p.start();
     p.bump(T![ident]);
     m.complete(p, PATH_SEGMENT);

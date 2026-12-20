@@ -3,13 +3,13 @@ use std::collections::BTreeMap;
 use pesto_common::FileId;
 use pesto_syntax::TextRange;
 
-use crate::build_targets;
-use crate::completions::TextEdit;
-use crate::find_references::find_symbol_occurrences;
-use crate::find_references::OccurrenceKind;
 use crate::Database;
 use crate::FileEdits;
 use crate::FilePosition;
+use crate::build_targets;
+use crate::completions::TextEdit;
+use crate::find_references::OccurrenceKind;
+use crate::find_references::find_symbol_occurrences;
 
 const STARLARK_KEYWORDS: &[&str] = &[
     "and", "break", "continue", "def", "elif", "else", "for", "if", "in", "lambda", "load", "not",
@@ -52,10 +52,7 @@ pub(crate) fn rename(
 ) -> Result<Option<FileEdits>, String> {
     if let Some(local_res) = find_symbol_occurrences(db, pos, false, false) {
         if !is_valid_starlark_ident(new_name) {
-            return Err(format!(
-                "\"{}\" is not a valid Starlark identifier",
-                new_name
-            ));
+            return Err(format!("\"{new_name}\" is not a valid Starlark identifier"));
         }
         let res = if local_res.is_local_load_rename {
             local_res
@@ -71,10 +68,10 @@ pub(crate) fn rename(
                     if res.is_local_load_rename {
                         format!("{} = \"{}\"", new_name, original_name.as_str())
                     } else {
-                        format!("\"{}\"", new_name)
+                        format!("\"{new_name}\"")
                     }
                 }
-                OccurrenceKind::AliasedLoadItemString { .. } => format!("\"{}\"", new_name),
+                OccurrenceKind::AliasedLoadItemString { .. } => format!("\"{new_name}\""),
             };
             let edits = by_file.entry(occ.file_id).or_default();
             if !edits.iter().any(|e| e.range == occ.range) {
@@ -90,17 +87,17 @@ pub(crate) fn rename(
 
     if let Some((pkg, name, _)) = build_targets::target_at_position(db, pos) {
         if !is_valid_bazel_target_name(new_name) {
-            return Err(format!("\"{}\" is not a valid Bazel target name", new_name));
+            return Err(format!("\"{new_name}\" is not a valid Bazel target name"));
         }
         let refs = build_targets::find_target_references(db, &pkg, &name);
         let mut by_file: BTreeMap<FileId, Vec<TextEdit>> = BTreeMap::new();
         for r in refs {
             let new_text = match r.kind {
                 build_targets::TargetRefKind::DeclarationName => new_name.to_string(),
-                build_targets::TargetRefKind::ColonRelative => format!(":{}", new_name),
+                build_targets::TargetRefKind::ColonRelative => format!(":{new_name}"),
                 build_targets::TargetRefKind::ExplicitPackage { pkg }
                 | build_targets::TargetRefKind::ImplicitPackage { pkg } => {
-                    format!("//{}:{}", pkg, new_name)
+                    format!("//{pkg}:{new_name}")
                 }
             };
             let edits = by_file.entry(r.file_id).or_default();
@@ -115,10 +112,7 @@ pub(crate) fn rename(
     }
 
     if !is_valid_starlark_ident(new_name) {
-        return Err(format!(
-            "\"{}\" is not a valid Starlark identifier",
-            new_name
-        ));
+        return Err(format!("\"{new_name}\" is not a valid Starlark identifier"));
     }
     Ok(None)
 }

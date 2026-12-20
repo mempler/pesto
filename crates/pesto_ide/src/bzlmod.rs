@@ -5,12 +5,12 @@ use pesto_bazel::APIContext;
 use pesto_common::Db as _;
 use pesto_common::FileId;
 use pesto_common::FileInfo;
-use pesto_syntax::ast::AstNode;
-use pesto_syntax::ast::AstToken;
-use pesto_syntax::ast::{self};
 use pesto_syntax::SyntaxNode;
 use pesto_syntax::TextRange;
 use pesto_syntax::TextSize;
+use pesto_syntax::ast::AstNode;
+use pesto_syntax::ast::AstToken;
+use pesto_syntax::ast::{self};
 
 use crate::Database;
 
@@ -161,12 +161,11 @@ fn string_arg_from_call(
     for arg in args.arguments() {
         match arg {
             ast::Argument::Simple(simple) => {
-                if pos_idx == pos {
-                    if let Some(tok) = simple.expr().as_ref().and_then(string_literal_token) {
-                        if let Some(val) = tok.value() {
-                            return Some((val.to_string(), tok));
-                        }
-                    }
+                if pos_idx == pos
+                    && let Some(tok) = simple.expr().as_ref().and_then(string_literal_token)
+                    && let Some(val) = tok.value()
+                {
+                    return Some((val.to_string(), tok));
                 }
                 pos_idx += 1;
             }
@@ -176,10 +175,10 @@ fn string_arg_from_call(
                     .and_then(|n| n.name())
                     .is_some_and(|n| n.text() == kw_name) =>
             {
-                if let Some(tok) = kw.expr().as_ref().and_then(string_literal_token) {
-                    if let Some(val) = tok.value() {
-                        return Some((val.to_string(), tok));
-                    }
+                if let Some(tok) = kw.expr().as_ref().and_then(string_literal_token)
+                    && let Some(val) = tok.value()
+                {
+                    return Some((val.to_string(), tok));
                 }
             }
             _ => {}
@@ -265,10 +264,10 @@ pub(crate) fn extract_bazel_deps(root: &SyntaxNode) -> Vec<BazelDepCall> {
     };
     let mut deps = Vec::new();
     for stmt in module.statements() {
-        if let ast::Statement::Expr(ast::Expression::Call(call)) = stmt {
-            if let Some(dep) = parse_bazel_dep_call(&call) {
-                deps.push(dep);
-            }
+        if let ast::Statement::Expr(ast::Expression::Call(call)) = stmt
+            && let Some(dep) = parse_bazel_dep_call(&call)
+        {
+            deps.push(dep);
         }
     }
     deps
@@ -280,10 +279,10 @@ pub(crate) fn extract_overrides(root: &SyntaxNode) -> Vec<OverrideCall> {
     };
     let mut overrides = Vec::new();
     for stmt in module.statements() {
-        if let ast::Statement::Expr(ast::Expression::Call(call)) = stmt {
-            if let Some(ov) = parse_override_call(&call) {
-                overrides.push(ov);
-            }
+        if let ast::Statement::Expr(ast::Expression::Call(call)) = stmt
+            && let Some(ov) = parse_override_call(&call)
+        {
+            overrides.push(ov);
         }
     }
     overrides
@@ -313,10 +312,10 @@ pub(crate) fn extract_use_extension_bindings(
 ) -> HashMap<String, (String, String)> {
     let mut map = HashMap::new();
     for call in extract_use_extension_calls(root) {
-        if !call.is_repo_rule {
-            if let Some(binding) = call.binding_name {
-                map.insert(binding, (call.bzl_file, call.ext_name));
-            }
+        if !call.is_repo_rule
+            && let Some(binding) = call.binding_name
+        {
+            map.insert(binding, (call.bzl_file, call.ext_name));
         }
     }
     map
@@ -419,14 +418,14 @@ pub(crate) fn extract_use_repo_calls(root: &SyntaxNode) -> Vec<UseRepoCall> {
         for (idx, arg) in args.arguments().enumerate() {
             match arg {
                 ast::Argument::Simple(s) if idx > 0 => {
-                    if let Some(tok) = s.expr().as_ref().and_then(string_literal_token) {
-                        if let Some(val) = tok.value() {
-                            repos.push(UseRepoEntry {
-                                local_name: val.to_string(),
-                                original_name: val.to_string(),
-                                range: tok.syntax().text_range(),
-                            });
-                        }
+                    if let Some(tok) = s.expr().as_ref().and_then(string_literal_token)
+                        && let Some(val) = tok.value()
+                    {
+                        repos.push(UseRepoEntry {
+                            local_name: val.to_string(),
+                            original_name: val.to_string(),
+                            range: tok.syntax().text_range(),
+                        });
                     }
                 }
                 ast::Argument::Keyword(kw) => {
@@ -436,14 +435,14 @@ pub(crate) fn extract_use_repo_calls(root: &SyntaxNode) -> Vec<UseRepoCall> {
                     if kw_name.text() == "extension_proxy" {
                         continue;
                     }
-                    if let Some(tok) = kw.expr().as_ref().and_then(string_literal_token) {
-                        if let Some(val) = tok.value() {
-                            repos.push(UseRepoEntry {
-                                local_name: kw_name.text().to_string(),
-                                original_name: val.to_string(),
-                                range: tok.syntax().text_range(),
-                            });
-                        }
+                    if let Some(tok) = kw.expr().as_ref().and_then(string_literal_token)
+                        && let Some(val) = tok.value()
+                    {
+                        repos.push(UseRepoEntry {
+                            local_name: kw_name.text().to_string(),
+                            original_name: val.to_string(),
+                            range: tok.syntax().text_range(),
+                        });
                     }
                 }
                 _ => {}
@@ -476,17 +475,17 @@ pub(crate) fn extract_tag_declared_repos(
         let Some(ast::Expression::Name(recv)) = dot.expr() else {
             continue;
         };
-        if !recv.name().is_some_and(|n| n.text() == proxy_name) {
+        if recv.name().is_none_or(|n| n.text() != proxy_name) {
             continue;
         }
         let Some(args) = call.arguments() else {
             continue;
         };
         for kw_name in ["name", "hub_name"] {
-            if let Some((repo, _)) = string_arg_from_call(&args, usize::MAX, kw_name) {
-                if !repo.is_empty() {
-                    out.push((repo, call.syntax().text_range()));
-                }
+            if let Some((repo, _)) = string_arg_from_call(&args, usize::MAX, kw_name)
+                && !repo.is_empty()
+            {
+                out.push((repo, call.syntax().text_range()));
             }
         }
     }
@@ -529,10 +528,10 @@ pub(crate) fn extract_visible_repos(root: &SyntaxNode) -> Vec<(String, &'static 
             if !repo_rule_bindings.contains(&callee) {
                 continue;
             }
-            if let Some(args) = call.arguments() {
-                if let Some((repo, _)) = string_arg_from_call(&args, usize::MAX, "name") {
-                    push(repo, "use_repo_rule");
-                }
+            if let Some(args) = call.arguments()
+                && let Some((repo, _)) = string_arg_from_call(&args, usize::MAX, "name")
+            {
+                push(repo, "use_repo_rule");
             }
         }
     }

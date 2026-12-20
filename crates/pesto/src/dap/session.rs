@@ -7,31 +7,31 @@ use std::net::TcpListener;
 use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
 use anyhow::anyhow;
 use anyhow::bail;
-use crossbeam_channel::unbounded;
 use crossbeam_channel::Sender;
+use crossbeam_channel::unbounded;
 use log::debug;
 use pesto_bazel::debug_client::DebugServerEvent;
 use pesto_bazel::debug_client::StarlarkDebugClient;
-use pesto_bazel::starlark_debugging::breakpoint;
-use pesto_bazel::starlark_debugging::debug_event;
 use pesto_bazel::starlark_debugging::Breakpoint;
 use pesto_bazel::starlark_debugging::Frame;
 use pesto_bazel::starlark_debugging::Location;
 use pesto_bazel::starlark_debugging::PauseReason;
 use pesto_bazel::starlark_debugging::Stepping;
 use pesto_bazel::starlark_debugging::Value as StarlarkValue;
-use serde_json::json;
+use pesto_bazel::starlark_debugging::breakpoint;
+use pesto_bazel::starlark_debugging::debug_event;
 use serde_json::Value;
+use serde_json::json;
 
 use crate::dap::protocol;
 use crate::dap::protocol::AttachArgs;
@@ -221,10 +221,10 @@ impl DapSession {
                     "threadId": thread.id,
                     "allThreadsStopped": false,
                 });
-                if let Some(err) = thread.conditional_breakpoint_error {
-                    if !err.message.is_empty() {
-                        body["text"] = Value::String(err.message);
-                    }
+                if let Some(err) = thread.conditional_breakpoint_error
+                    && !err.message.is_empty()
+                {
+                    body["text"] = Value::String(err.message);
                 }
                 self.sender.send_event("stopped", body);
             }
@@ -247,7 +247,7 @@ impl DapSession {
         if msg.get("type").and_then(|t| t.as_str()) != Some("request") {
             return;
         }
-        let seq = msg.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+        let seq = msg.get("seq").and_then(Value::as_i64).unwrap_or(0);
         let command = msg
             .get("command")
             .and_then(|v| v.as_str())
@@ -285,7 +285,7 @@ impl DapSession {
             "disconnect" => {
                 let terminate = args
                     .get("terminateDebuggee")
-                    .and_then(|v| v.as_bool())
+                    .and_then(Value::as_bool)
                     .unwrap_or(true);
                 self.shutdown_target(terminate);
                 self.should_exit = true;
@@ -337,10 +337,11 @@ impl DapSession {
     fn handle_launch(&mut self, raw_args: Value) -> anyhow::Result<Value> {
         let args: LaunchArgs = serde_json::from_value(raw_args)?;
         let mut targets = args.targets;
-        if let Some(t) = args.target {
-            if !t.is_empty() && !targets.contains(&t) {
-                targets.push(t);
-            }
+        if let Some(t) = args.target
+            && !t.is_empty()
+            && !targets.contains(&t)
+        {
+            targets.push(t);
         }
         if targets.is_empty() {
             bail!("launch configuration requires at least one target in `targets` or `target`");
@@ -359,10 +360,10 @@ impl DapSession {
             .as_deref()
             .unwrap_or(&self.default_bazel_path);
         let mut cmd = Command::new(bazel_bin);
-        if let Some(cwd) = &args.cwd {
-            if !cwd.is_empty() {
-                cmd.current_dir(cwd);
-            }
+        if let Some(cwd) = &args.cwd
+            && !cwd.is_empty()
+        {
+            cmd.current_dir(cwd);
         }
         cmd.args(&args.startup_args);
         cmd.arg(&args.bazel_command);
@@ -439,25 +440,27 @@ impl DapSession {
         let tx = self.event_tx.clone();
         thread::Builder::new()
             .name("pesto-dap-bazel-wait".to_string())
-            .spawn(move || loop {
-                let poll = {
-                    let mut guard = child_arc.lock().unwrap();
-                    let Some(child) = guard.as_mut() else {
-                        return;
+            .spawn(move || {
+                loop {
+                    let poll = {
+                        let mut guard = child_arc.lock().unwrap();
+                        let Some(child) = guard.as_mut() else {
+                            return;
+                        };
+                        child.try_wait()
                     };
-                    child.try_wait()
-                };
-                match poll {
-                    Ok(Some(status)) => {
-                        exited_flag.store(true, Ordering::SeqCst);
-                        let _ = tx.send(SessionEvent::BazelExited(status.code()));
-                        return;
-                    }
-                    Ok(None) => thread::sleep(Duration::from_millis(50)),
-                    Err(_) => {
-                        exited_flag.store(true, Ordering::SeqCst);
-                        let _ = tx.send(SessionEvent::BazelExited(None));
-                        return;
+                    match poll {
+                        Ok(Some(status)) => {
+                            exited_flag.store(true, Ordering::SeqCst);
+                            let _ = tx.send(SessionEvent::BazelExited(status.code()));
+                            return;
+                        }
+                        Ok(None) => thread::sleep(Duration::from_millis(50)),
+                        Err(_) => {
+                            exited_flag.store(true, Ordering::SeqCst);
+                            let _ = tx.send(SessionEvent::BazelExited(None));
+                            return;
+                        }
                     }
                 }
             })
@@ -509,19 +512,18 @@ impl DapSession {
             .unwrap_or_default();
 
         let mut paths = vec![path.to_string()];
-        if let Ok(canon) = fs::canonicalize(path) {
-            if let Some(canon_str) = canon.to_str() {
-                if canon_str != path {
-                    paths.push(canon_str.to_string());
-                }
-            }
+        if let Ok(canon) = fs::canonicalize(path)
+            && let Some(canon_str) = canon.to_str()
+            && canon_str != path
+        {
+            paths.push(canon_str.to_string());
         }
 
         let mut bazel_bps = Vec::new();
         let mut dap_bps = Vec::new();
 
         for bp in requested {
-            let line = bp.get("line").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let line = bp.get("line").and_then(Value::as_u64).unwrap_or(0) as u32;
             let expression = bp
                 .get("condition")
                 .and_then(|v| v.as_str())
@@ -572,19 +574,19 @@ impl DapSession {
     fn handle_stack_trace(&mut self, args: &Value) -> anyhow::Result<Value> {
         let thread_id = args
             .get("threadId")
-            .and_then(|v| v.as_i64())
+            .and_then(Value::as_i64)
             .ok_or_else(|| anyhow!("missing threadId"))?;
-        let start_frame = args.get("startFrame").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let start_frame = args.get("startFrame").and_then(Value::as_u64).unwrap_or(0) as usize;
         let levels = args
             .get("levels")
-            .and_then(|v| v.as_u64())
+            .and_then(Value::as_u64)
             .map(|v| v as usize);
 
-        let client = self
-            .debug_client
-            .as_ref()
-            .ok_or_else(|| anyhow!("not connected to Bazel debug server"))?
-            .clone();
+        let client = Arc::clone(
+            self.debug_client
+                .as_ref()
+                .ok_or_else(|| anyhow!("not connected to Bazel debug server"))?,
+        );
         let frames = client.list_frames(thread_id)?;
         let total = frames.len();
         self.clear_thread_handles(thread_id);
@@ -635,7 +637,7 @@ impl DapSession {
     fn handle_scopes(&mut self, args: &Value) -> anyhow::Result<Value> {
         let frame_id = args
             .get("frameId")
-            .and_then(|v| v.as_i64())
+            .and_then(Value::as_i64)
             .ok_or_else(|| anyhow!("missing frameId"))?;
         let (thread_id, scopes) = self
             .frames
@@ -669,7 +671,7 @@ impl DapSession {
     fn handle_variables(&mut self, args: &Value) -> anyhow::Result<Value> {
         let var_ref_id = args
             .get("variablesReference")
-            .and_then(|v| v.as_i64())
+            .and_then(Value::as_i64)
             .ok_or_else(|| anyhow!("missing variablesReference"))?;
 
         let (thread_id, values) = match self.var_refs.get(&var_ref_id) {
@@ -738,7 +740,7 @@ impl DapSession {
             .to_string();
         let thread_id = args
             .get("frameId")
-            .and_then(|v| v.as_i64())
+            .and_then(Value::as_i64)
             .and_then(|fid| self.frames.get(&fid).map(|(tid, _)| *tid))
             .or_else(|| self.paused_threads.keys().next().copied())
             .ok_or_else(|| anyhow!("no paused thread available for evaluation"))?;
@@ -774,7 +776,7 @@ impl DapSession {
     }
 
     fn handle_continue(&mut self, args: &Value, stepping: Stepping) -> anyhow::Result<Value> {
-        let thread_id = args.get("threadId").and_then(|v| v.as_i64()).unwrap_or(0);
+        let thread_id = args.get("threadId").and_then(Value::as_i64).unwrap_or(0);
         let client = self
             .debug_client
             .as_ref()
@@ -791,7 +793,7 @@ impl DapSession {
     }
 
     fn handle_pause(&self, args: &Value) -> anyhow::Result<Value> {
-        let thread_id = args.get("threadId").and_then(|v| v.as_i64()).unwrap_or(0);
+        let thread_id = args.get("threadId").and_then(Value::as_i64).unwrap_or(0);
         let client = self
             .debug_client
             .as_ref()
@@ -807,13 +809,12 @@ impl DapSession {
             let _ = client.continue_execution(0, Stepping::None);
             client.close();
         }
-        if terminate_debuggee {
-            if let Some(child_arc) = self.bazel_child.take() {
-                if let Some(mut child) = child_arc.lock().unwrap().take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
+        if terminate_debuggee
+            && let Some(child_arc) = self.bazel_child.take()
+            && let Some(mut child) = child_arc.lock().unwrap().take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -829,14 +830,13 @@ pub(crate) fn run(
     let dap_tx = event_tx.clone();
     thread::Builder::new()
         .name("pesto-dap-stdin".to_string())
-        .spawn(move || loop {
-            match protocol::read_dap_message(&mut reader) {
-                Ok(Some(msg)) => {
+        .spawn(move || {
+            loop {
+                if let Ok(Some(msg)) = protocol::read_dap_message(&mut reader) {
                     if dap_tx.send(SessionEvent::DapMessage(Some(msg))).is_err() {
                         break;
                     }
-                }
-                Ok(None) | Err(_) => {
+                } else {
                     let _ = dap_tx.send(SessionEvent::DapMessage(None));
                     break;
                 }

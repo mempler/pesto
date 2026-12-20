@@ -114,12 +114,12 @@ pub enum ParseError {
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            ParseError::InvalidRepo => "invalid repo",
-            ParseError::InvalidPackage => "invalid package",
-            ParseError::InvalidPackageEndingSlash => "package ends with slash",
-            ParseError::InvalidTarget => "invalid target",
-            ParseError::EmptyPackage => "empty package",
-            ParseError::EmptyTarget => "empty target",
+            Self::InvalidRepo => "invalid repo",
+            Self::InvalidPackage => "invalid package",
+            Self::InvalidPackageEndingSlash => "package ends with slash",
+            Self::InvalidTarget => "invalid target",
+            Self::EmptyPackage => "empty package",
+            Self::EmptyTarget => "empty target",
         })
     }
 }
@@ -134,10 +134,10 @@ struct Parser<'a, 'b> {
     label: Label<'a>,
 }
 
-impl<'a, 'b> Parser<'a, 'b> {
+impl<'a> Parser<'a, '_> {
     fn parse(mut self) -> ParseResult<'a> {
         match self.parse_full() {
-            Ok(_) => Ok(self.label),
+            Ok(()) => Ok(self.label),
             Err(err) => Err(PartialParse {
                 partial: self.label,
                 err,
@@ -173,9 +173,8 @@ impl<'a, 'b> Parser<'a, 'b> {
             return if self.label.package_start == self.label.package_end {
                 Err(ParseError::EmptyPackage)
             } else {
-                self.label.target_start = last_slash
-                    .map(|pos| pos + 1)
-                    .unwrap_or(self.label.package_start);
+                self.label.target_start =
+                    last_slash.map_or(self.label.package_start, |pos| pos + 1);
                 self.label.target_end = self.label.package_end;
                 Ok(())
             };
@@ -190,9 +189,9 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     fn parse_repo(&mut self) -> Result<RepoKind, ParseError> {
-        Ok(if let Some('@') = self.first() {
+        Ok(if self.first() == Some('@') {
             self.bump();
-            let kind = if let Some('@') = self.first() {
+            let kind = if self.first() == Some('@') {
                 self.bump();
                 RepoKind::Canonical
             } else {
@@ -224,11 +223,11 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     fn parse_package(&mut self) -> Result<Option<u32>, ParseError> {
-        let (start, end, last_slash, has_target_only_chars) =
-            match self.parse_package_or_target(true) {
-                Ok(res) => res,
-                Err(_) => return Err(ParseError::InvalidPackage),
-            };
+        let Ok((start, end, last_slash, has_target_only_chars)) =
+            self.parse_package_or_target(true)
+        else {
+            return Err(ParseError::InvalidPackage);
+        };
         if has_target_only_chars {
             return Err(ParseError::InvalidPackage);
         }
@@ -241,9 +240,8 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     fn parse_target(&mut self) -> Result<(), ParseError> {
-        let (start, end, _, _) = match self.parse_package_or_target(false) {
-            Ok(res) => res,
-            Err(_) => return Err(ParseError::InvalidTarget),
+        let Ok((start, end, _, _)) = self.parse_package_or_target(false) else {
+            return Err(ParseError::InvalidTarget);
         };
         if start == end {
             return Err(ParseError::EmptyTarget);
@@ -316,32 +314,32 @@ mod tests {
         assert_eq!(
             Label::parse(input).expect_err("expected failed parse").err,
             err
-        )
+        );
     }
 
     #[test]
     fn test_apparent_root_target_only() {
-        check("@//:a", Apparent, false, "", "", "a")
+        check("@//:a", Apparent, false, "", "", "a");
     }
 
     #[test]
     fn test_apparent_package_target() {
-        check("@//a:b", Apparent, false, "", "a", "b")
+        check("@//a:b", Apparent, false, "", "a", "b");
     }
 
     #[test]
     fn test_relative_target_only() {
-        check(":a", Current, true, "", "", "a")
+        check(":a", Current, true, "", "", "a");
     }
 
     #[test]
     fn test_relative_target_only_no_colon() {
-        check("a", Current, true, "", "", "a")
+        check("a", Current, true, "", "", "a");
     }
 
     #[test]
     fn test_root_target() {
-        check("//:a", Current, false, "", "", "a")
+        check("//:a", Current, false, "", "", "a");
     }
 
     #[test]
@@ -354,42 +352,42 @@ mod tests {
             "",
             "crates/pesto_bazel",
             "pesto_bazel",
-        )
+        );
     }
 
     #[test]
     fn test_package_target() {
-        check("//a:b", Current, false, "", "a", "b")
+        check("//a:b", Current, false, "", "a", "b");
     }
 
     #[test]
     fn test_apparent_repo() {
-        check("@a", Apparent, false, "a", "", "a")
+        check("@a", Apparent, false, "a", "", "a");
     }
 
     #[test]
     fn test_apparent_repo_package() {
-        check("@a//b", Apparent, false, "a", "b", "b")
+        check("@a//b", Apparent, false, "a", "b", "b");
     }
 
     #[test]
     fn test_apparent_repo_package_target() {
-        check("@a//b:c", Apparent, false, "a", "b", "c")
+        check("@a//b:c", Apparent, false, "a", "b", "c");
     }
 
     #[test]
     fn test_apparent_repo_package_target_at_sign() {
-        check("@a//@b:c", Apparent, false, "a", "@b", "c")
+        check("@a//@b:c", Apparent, false, "a", "@b", "c");
     }
 
     #[test]
     fn test_apparent_repo_package_target_dots() {
-        check("@..//b:c", Apparent, false, "..", "b", "c")
+        check("@..//b:c", Apparent, false, "..", "b", "c");
     }
 
     #[test]
     fn test_apparent_repo_package_target_dashes() {
-        check("@--//b:c", Apparent, false, "--", "b", "c")
+        check("@--//b:c", Apparent, false, "--", "b", "c");
     }
 
     #[test]
@@ -401,7 +399,7 @@ mod tests {
             "",
             "api_proto",
             "api.gen.pb.go_checkshtest",
-        )
+        );
     }
 
     #[test]
@@ -413,7 +411,7 @@ mod tests {
             "go_sdk",
             "",
             "src/cmd/go/testdata/mod/rsc.io_!q!u!o!t!e_v1.5.2.txt",
-        )
+        );
     }
 
     #[test]
@@ -430,7 +428,7 @@ mod tests {
             "rules_python~0.0.0~pip~name_dep",
             "",
             "_pkg",
-        )
+        );
     }
 
     #[test]
@@ -442,7 +440,7 @@ mod tests {
             "rules_python~0.0.0~pip~name",
             "",
             "dep_pkg",
-        )
+        );
     }
 
     #[test]
@@ -454,7 +452,7 @@ mod tests {
             "rules_python~0.26.0~python~python_3_10_x86_64-unknown-linux-gnu",
             "",
             "python_runtimes",
-        )
+        );
     }
 
     #[test]

@@ -27,9 +27,8 @@ impl<'a> RequestDispatcher<'a> {
         R: lsp_types::request::Request + 'static,
         R::Params: serde::de::DeserializeOwned + Send + panic::UnwindSafe,
     {
-        let (req, params) = match self.parse::<R>() {
-            Some(res) => res,
-            None => return self,
+        let Some((req, params)) = self.parse::<R>() else {
+            return self;
         };
 
         let snapshot = self.server.snapshot();
@@ -70,9 +69,8 @@ impl<'a> RequestDispatcher<'a> {
     }
 
     pub(crate) fn finish(&mut self) {
-        let req = match self.req.take() {
-            Some(req) => req,
-            None => return,
+        let Some(req) = self.req.take() else {
+            return;
         };
 
         self.server.task_pool_handle.spawn(move || {

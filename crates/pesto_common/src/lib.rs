@@ -2,12 +2,12 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 
 use pesto_bazel::APIContext;
-use pesto_syntax::line_index as syntax_line_index;
-use pesto_syntax::parse_module;
 use pesto_syntax::LineIndex;
 use pesto_syntax::Module;
 use pesto_syntax::ParseTree;
 use pesto_syntax::SyntaxNode;
+use pesto_syntax::line_index as syntax_line_index;
+use pesto_syntax::parse_module;
 
 pub use crate::diagnostics::Diagnostic;
 pub use crate::diagnostics::DiagnosticTag;
@@ -130,7 +130,7 @@ impl Parse {
     }
 }
 
-#[allow(clippy::clone_on_copy)]
+#[allow(clippy::clone_on_copy, unreachable_pub)]
 #[salsa::tracked]
 pub fn parse(db: &dyn Db, file: File) -> Parse {
     let parse = parse_module(file.contents(db), &mut |err| {
@@ -145,7 +145,7 @@ pub fn parse(db: &dyn Db, file: File) -> Parse {
                 severity: Severity::Error,
                 tags: None,
             },
-        )
+        );
     });
     Parse::new(db, file, parse)
 }

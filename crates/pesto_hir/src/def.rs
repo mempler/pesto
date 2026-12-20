@@ -7,18 +7,18 @@ use id_arena::Arena;
 use id_arena::Id;
 use pesto_common::File;
 use pesto_common::InFile;
+use pesto_syntax::TextRange;
 use pesto_syntax::ast::AssignOp;
 use pesto_syntax::ast::AstPtr;
 use pesto_syntax::ast::BinaryOp;
 use pesto_syntax::ast::SyntaxNodePtr;
 use pesto_syntax::ast::UnaryOp;
 use pesto_syntax::ast::{self};
-use pesto_syntax::TextRange;
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 
-use crate::typeck::TypeRef;
 use crate::Db;
+use crate::typeck::TypeRef;
 
 pub(crate) mod codeflow;
 mod lower;
@@ -28,19 +28,19 @@ pub(crate) mod scope;
 #[cfg(test)]
 mod tests;
 
-pub type ModulePtr = AstPtr<ast::Module>;
+pub(crate) type ModulePtr = AstPtr<ast::Module>;
 
-pub type ExprId = Id<Expr>;
-pub type ExprPtr = AstPtr<ast::Expression>;
+pub(crate) type ExprId = Id<Expr>;
+pub(crate) type ExprPtr = AstPtr<ast::Expression>;
 
-pub type StmtId = Id<Stmt>;
-pub type StmtPtr = AstPtr<ast::Statement>;
+pub(crate) type StmtId = Id<Stmt>;
+pub(crate) type StmtPtr = AstPtr<ast::Statement>;
 
-pub type ParamId = Id<Param>;
-pub type ParamPtr = AstPtr<ast::Parameter>;
+pub(crate) type ParamId = Id<Param>;
+pub(crate) type ParamPtr = AstPtr<ast::Parameter>;
 
-pub type LoadItemId = Id<LoadItem>;
-pub type LoadItemPtr = AstPtr<ast::LoadItem>;
+pub(crate) type LoadItemId = Id<LoadItem>;
+pub(crate) type LoadItemPtr = AstPtr<ast::LoadItem>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Module {
@@ -73,7 +73,7 @@ impl Module {
         db: &dyn Db,
         file: File,
         syntax: ast::Module,
-    ) -> (Module, ModuleSourceMap) {
+    ) -> (Self, ModuleSourceMap) {
         lower::lower_module(db, file, syntax)
     }
 }
@@ -180,7 +180,7 @@ pub(crate) enum Expr {
 impl Expr {
     pub(crate) fn walk_child_exprs(&self, mut f: impl FnMut(ExprId)) {
         match self {
-            Expr::If {
+            Self::If {
                 if_expr,
                 test,
                 else_expr,
@@ -189,37 +189,37 @@ impl Expr {
                 f(*test);
                 f(*else_expr);
             }
-            Expr::Unary { expr, .. } => f(*expr),
-            Expr::Binary { lhs, rhs, .. } => {
+            Self::Unary { expr, .. } => f(*expr),
+            Self::Binary { lhs, rhs, .. } => {
                 f(*lhs);
                 f(*rhs);
             }
-            Expr::Lambda { body, .. } => f(*body),
-            Expr::List { exprs } => exprs.iter().copied().for_each(f),
-            Expr::ListComp { expr, comp_clauses } => {
-                self.walk_comp_clause_expressions(comp_clauses, &mut f);
+            Self::Lambda { body, .. } => f(*body),
+            Self::List { exprs } => exprs.iter().copied().for_each(f),
+            Self::ListComp { expr, comp_clauses } => {
+                Self::walk_comp_clause_expressions(comp_clauses, &mut f);
                 f(*expr);
             }
-            Expr::Dict { entries } => {
-                for entry in entries.iter() {
+            Self::Dict { entries } => {
+                for entry in entries {
                     f(entry.key);
                     f(entry.value);
                 }
             }
-            Expr::DictComp {
+            Self::DictComp {
                 entry,
                 comp_clauses,
             } => {
-                self.walk_comp_clause_expressions(comp_clauses, &mut f);
+                Self::walk_comp_clause_expressions(comp_clauses, &mut f);
                 f(entry.key);
                 f(entry.value);
             }
-            Expr::Tuple { exprs } => exprs.iter().copied().for_each(f),
-            Expr::Paren { expr } => f(*expr),
-            Expr::Dot { expr, .. } => f(*expr),
-            Expr::Call { callee, args } => {
+            Self::Tuple { exprs } => exprs.iter().copied().for_each(f),
+            Self::Paren { expr } => f(*expr),
+            Self::Dot { expr, .. } => f(*expr),
+            Self::Call { callee, args } => {
                 f(*callee);
-                for arg in args.iter() {
+                for arg in args {
                     match arg {
                         Argument::Simple { expr }
                         | Argument::Keyword { expr, .. }
@@ -228,11 +228,11 @@ impl Expr {
                     }
                 }
             }
-            Expr::Index { lhs, index } => {
+            Self::Index { lhs, index } => {
                 f(*lhs);
                 f(*index);
             }
-            Expr::Slice {
+            Self::Slice {
                 lhs,
                 start,
                 end,
@@ -247,8 +247,8 @@ impl Expr {
         }
     }
 
-    fn walk_comp_clause_expressions(&self, comp_clauses: &[CompClause], mut f: impl FnMut(ExprId)) {
-        for comp_clause in comp_clauses.iter() {
+    fn walk_comp_clause_expressions(comp_clauses: &[CompClause], mut f: impl FnMut(ExprId)) {
+        for comp_clause in comp_clauses {
             match comp_clause {
                 CompClause::For { iterable, targets } => {
                     f(*iterable);
@@ -329,7 +329,7 @@ pub(crate) enum Param {
 }
 
 impl Param {
-    pub fn is_optional(&self) -> bool {
+    pub(crate) fn is_optional(&self) -> bool {
         matches!(
             self,
             &Self::Simple {
@@ -340,27 +340,27 @@ impl Param {
         )
     }
 
-    pub fn name(&self) -> &Name {
+    pub(crate) fn name(&self) -> &Name {
         match self {
-            Param::Simple { name, .. }
-            | Param::ArgsList { name, .. }
-            | Param::KwargsDict { name, .. } => name,
+            Self::Simple { name, .. }
+            | Self::ArgsList { name, .. }
+            | Self::KwargsDict { name, .. } => name,
         }
     }
 
     pub(crate) fn type_ref(&self) -> Option<TypeRef> {
         match self {
-            Param::Simple { type_ref, .. }
-            | Param::ArgsList { type_ref, .. }
-            | Param::KwargsDict { type_ref, .. } => type_ref.clone(),
+            Self::Simple { type_ref, .. }
+            | Self::ArgsList { type_ref, .. }
+            | Self::KwargsDict { type_ref, .. } => type_ref.clone(),
         }
     }
 
-    pub fn doc(&self) -> Option<&str> {
+    pub(crate) fn doc(&self) -> Option<&str> {
         match self {
-            Param::Simple { doc, .. }
-            | Param::ArgsList { doc, .. }
-            | Param::KwargsDict { doc, .. } => doc.as_deref(),
+            Self::Simple { doc, .. }
+            | Self::ArgsList { doc, .. }
+            | Self::KwargsDict { doc, .. } => doc.as_deref(),
         }
     }
 }
@@ -415,14 +415,14 @@ pub(crate) enum Literal {
 impl Literal {
     fn from_ast_literal(db: &dyn Db, value: &ast::LiteralKind) -> Self {
         match value {
-            ast::LiteralKind::Int(lit) => Literal::Int(lit.value().unwrap_or(0)),
-            ast::LiteralKind::Float(_) => Literal::Float,
+            ast::LiteralKind::Int(lit) => Self::Int(lit.value().unwrap_or(0)),
+            ast::LiteralKind::Float(_) => Self::Float,
             ast::LiteralKind::String(lit) => {
-                Literal::String(InternedString::new(db, lit.value().unwrap_or_default()))
+                Self::String(InternedString::new(db, lit.value().unwrap_or_default()))
             }
-            ast::LiteralKind::Bytes(_) => Literal::Bytes,
-            ast::LiteralKind::Bool(lit) => Literal::Bool(*lit),
-            ast::LiteralKind::None => Literal::None,
+            ast::LiteralKind::Bytes(_) => Self::Bytes,
+            ast::LiteralKind::Bool(lit) => Self::Bool(*lit),
+            ast::LiteralKind::None => Self::None,
         }
     }
 }
@@ -489,7 +489,7 @@ pub(crate) struct Function {
 }
 
 impl Function {
-    pub(crate) fn syntax_node_ptr(&self, db: &dyn Db) -> InFile<SyntaxNodePtr> {
+    pub(crate) fn syntax_node_ptr(self, db: &dyn Db) -> InFile<SyntaxNodePtr> {
         InFile {
             file: self.file(db),
             value: self.ptr(db),

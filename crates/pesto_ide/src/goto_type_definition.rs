@@ -1,14 +1,14 @@
-use pesto_common::parse;
 use pesto_common::Db as _;
+use pesto_common::parse;
 use pesto_hir::Semantics;
+use pesto_syntax::T;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::{self};
-use pesto_syntax::T;
 
-use crate::util::pick_best_token;
 use crate::Database;
 use crate::FilePosition;
 use crate::Location;
+use crate::util::pick_best_token;
 
 pub(crate) fn goto_type_definition(
     db: &Database,

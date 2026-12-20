@@ -32,9 +32,9 @@ use lsp_types::request::SemanticTokensFullRequest;
 use lsp_types::request::Shutdown;
 use lsp_types::request::WillRenameFiles;
 use lsp_types::request::WorkspaceSymbolRequest;
+use pesto_bazel::Builtins;
 use pesto_bazel::client::BazelClient;
 use pesto_bazel::client::BazelInfo;
-use pesto_bazel::Builtins;
 
 use crate::bazel::BazelContext;
 use crate::config::ServerConfig;
@@ -106,9 +106,7 @@ struct TempWorkspace {
 
 impl TempWorkspace {
     fn new(name: &str) -> Self {
-        let base = std::env::var_os("TEST_TMPDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+        let base = std::env::var_os("TEST_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
         let root = base.join(format!("pesto_lsp_test_{}_{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
@@ -170,7 +168,7 @@ impl TestClient {
                     Ok(result) => return serde_json::from_value(result).unwrap(),
                     Err(err) => panic!("LSP request {} failed: {:?}", R::METHOD, err),
                 },
-                Message::Notification(_) | Message::Request(_) | Message::Response(_) => continue,
+                Message::Notification(_) | Message::Request(_) | Message::Response(_) => {}
             }
         }
     }
@@ -199,8 +197,7 @@ fn wait_for_workspace_symbol(client: &mut TestClient, query: &str) -> Vec<String
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for workspace symbol \"{}\"",
-            query
+            "timed out waiting for workspace symbol \"{query}\""
         );
         thread::sleep(Duration::from_millis(25));
     }
@@ -338,7 +335,7 @@ use_repo(rust, "")
             assert!(m.value.contains("Helpful docstring."), "{}", m.value);
             assert!(m.value.contains("Loaded from `//:defs.bzl`"), "{}", m.value);
         }
-        other => panic!("unexpected hover contents: {:?}", other),
+        other => panic!("unexpected hover contents: {other:?}"),
     }
 
     // 4. Completion with detail & documentation
@@ -380,7 +377,9 @@ use_repo(rust, "")
         lsp_types::DocumentSymbolResponse::Nested(syms) => {
             assert!(syms.iter().any(|s| s.name == "RESULT"));
         }
-        other => panic!("unexpected document symbols: {:?}", other),
+        lsp_types::DocumentSymbolResponse::Flat(_) => {
+            panic!("unexpected document symbols: {symbols:?}")
+        }
     }
 
     // 6. Document highlight
@@ -434,7 +433,9 @@ use_repo(rust, "")
         .expect("expected semantic tokens");
     match sem_tokens {
         lsp_types::SemanticTokensResult::Tokens(t) => assert!(!t.data.is_empty()),
-        other => panic!("unexpected semantic tokens: {:?}", other),
+        lsp_types::SemanticTokensResult::Partial(_) => {
+            panic!("unexpected semantic tokens: {sem_tokens:?}");
+        }
     }
 
     // 9. Folding ranges on defs.bzl (indexed from disk!)
@@ -480,7 +481,7 @@ use_repo(rust, "")
         lsp_types::PrepareRenameResponse::RangeWithPlaceholder { placeholder, .. } => {
             assert_eq!(placeholder, "RESULT");
         }
-        other => panic!("unexpected prepareRename: {:?}", other),
+        other => panic!("unexpected prepareRename: {other:?}"),
     }
     let edit = client
         .send_request::<Rename>(lsp_types::RenameParams {
@@ -529,7 +530,7 @@ use_repo(rust, "")
     );
 
     // 14. Auto-import code action after adding undefined `extra_util()` in main.bzl
-    let updated_main = format!("{}extra_util()\n", main_contents);
+    let updated_main = format!("{main_contents}extra_util()\n");
     client.send_notification::<DidChangeTextDocument>(lsp_types::DidChangeTextDocumentParams {
         text_document: lsp_types::VersionedTextDocumentIdentifier {
             uri: main_uri.clone(),
@@ -564,14 +565,13 @@ use_repo(rust, "")
             lsp_types::CodeActionOrCommand::CodeAction(ca) => {
                 ca.title == "Add \"extra_util\" to load(\"//:defs.bzl\")"
             }
-            _ => false,
+            lsp_types::CodeActionOrCommand::Command(_) => false,
         }),
-        "expected auto-import code action, got: {:?}",
-        actions
+        "expected auto-import code action, got: {actions:?}"
     );
 
     // 15. External file change via `workspace/didChangeWatchedFiles`
-    let new_defs = format!("{}\ndef newly_added_on_disk():\n    pass\n", defs_contents);
+    let new_defs = format!("{defs_contents}\ndef newly_added_on_disk():\n    pass\n");
     fs::write(&defs_path, new_defs).unwrap();
     client.send_notification::<DidChangeWatchedFiles>(lsp_types::DidChangeWatchedFilesParams {
         changes: vec![lsp_types::FileEvent {
@@ -705,7 +705,7 @@ use_repo(rust, "")
         .expect("expected MODULE.bazel inlay hints");
     assert!(mod_hints.iter().any(|h| match &h.label {
         lsp_types::InlayHintLabel::String(s) => s.contains("yanked"),
-        _ => false,
+        lsp_types::InlayHintLabel::LabelParts(_) => false,
     }));
 
     let mod_actions = client
@@ -730,12 +730,12 @@ use_repo(rust, "")
         lsp_types::CodeActionOrCommand::CodeAction(ca) => {
             ca.title == "Update \"rules_rust\" to \"0.76.0\""
         }
-        _ => false,
+        lsp_types::CodeActionOrCommand::Command(_) => false,
     }));
 
     // 18. Blank-file first-edit completion (#250)
     let blank_path = ws.write("blank.bzl", "");
-    let blank_uri = crate::convert::url_from_path_buf(blank_path).unwrap();
+    let blank_uri = url_from_path_buf(blank_path).unwrap();
     client.send_notification::<DidOpenTextDocument>(lsp_types::DidOpenTextDocumentParams {
         text_document: lsp_types::TextDocumentItem {
             uri: blank_uri.clone(),
@@ -786,7 +786,7 @@ use_repo(rust, "")
         "pkg/BUILD.bazel",
         "cc_library(\n    name = \"foo_lib\",\n    srcs = [\"foo.cc\"],\n)\n",
     );
-    let src_uri = crate::convert::url_from_path_buf(src_path).unwrap();
+    let src_uri = url_from_path_buf(src_path).unwrap();
     let cmd_res = client
         .send_request::<lsp_types::request::ExecuteCommand>(lsp_types::ExecuteCommandParams {
             command: "pesto.gotoBazelRules".to_string(),

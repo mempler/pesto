@@ -29,8 +29,8 @@ use crate::commands::InferenceOptions;
 use crate::document::DefaultFileLoader;
 use crate::document::PathInterner;
 use crate::document::{self};
-use crate::server::load_bazel_builtins;
 use crate::server::BcrModuleRegistry;
+use crate::server::load_bazel_builtins;
 
 #[derive(Args, Default)]
 pub(crate) struct CheckCommand {
@@ -57,7 +57,7 @@ impl CheckCommand {
     pub(crate) fn run(self) -> anyhow::Result<()> {
         let bazel_client = Arc::new(BazelCLI::default());
         let bazel_cx = BazelContext::new(&*bazel_client)
-            .map_err(|err| anyhow!("failed to initialize Bazel context: {}", err))?;
+            .map_err(|err| anyhow!("failed to initialize Bazel context: {err}"))?;
         let mut builtins = load_bazel_builtins();
         if !self.stub_paths.is_empty() {
             let extra = crate::stubs::load_stub_builtins(&self.stub_paths);
@@ -67,7 +67,7 @@ impl CheckCommand {
         let interner = Arc::new(PathInterner::default());
         let loader = DefaultFileLoader::new(
             bazel_client,
-            interner.clone(),
+            Arc::clone(&interner),
             bazel_cx.info.workspace.clone(),
             bazel_cx.info.workspace_name.clone(),
             bazel_cx.info.output_base.join("external"),
@@ -133,14 +133,10 @@ fn diagnostic_to_message<'a>(diagnostic: &'a Diagnostic, metadata: &'a FileMetad
 }
 
 fn is_hidden(entry: &DirEntry) -> bool {
-    entry
-        .file_name()
-        .to_str()
-        .map(|s| {
-            // Don't consider lone "." as a hidden entry.
-            s.starts_with('.') && s != "."
-        })
-        .unwrap_or(false)
+    entry.file_name().to_str().is_some_and(|s| {
+        // Don't consider lone "." as a hidden entry.
+        s.starts_with('.') && s != "."
+    })
 }
 
 impl Checker {
@@ -165,7 +161,7 @@ impl Checker {
                 !is_hidden(e)
                     && !ignore_patterns
                         .iter()
-                        .any(|pat| e.file_name().to_str().map(|s| s == pat).unwrap_or(false))
+                        .any(|pat| e.file_name().to_str().is_some_and(|s| s == pat))
             }) {
                 let entry = entry?;
                 if entry.file_type().is_file() {
@@ -220,7 +216,6 @@ impl Checker {
     }
 
     fn report_diagnostics_for_file(
-        &self,
         snapshot: &AnalysisSnapshot,
         file_id: FileId,
         metadata: &FileMetadata,
@@ -255,10 +250,9 @@ impl Checker {
         for path in ignored_files {
             anstream::print!(
                 "{}\n\n",
-                Renderer::styled().render(&[Group::with_title(
-                    Level::WARNING
-                        .primary_title(format!("non-Bazel Starlark file {:?} was ignored", path))
-                )])
+                Renderer::styled().render(&[Group::with_title(Level::WARNING.primary_title(
+                    format!("non-Bazel Starlark file {} was ignored", path.display())
+                ))])
             );
             num_warnings += 1;
         }
@@ -267,7 +261,7 @@ impl Checker {
         files.sort_by_key(|(file_id, _)| **file_id);
 
         for (file_id, metadata) in files {
-            self.report_diagnostics_for_file(
+            Self::report_diagnostics_for_file(
                 &snapshot,
                 *file_id,
                 metadata,
@@ -282,17 +276,14 @@ impl Checker {
                 anstream::println!(
                     "{}",
                     Renderer::styled().render(&[Group::with_title(Level::ERROR.primary_title(
-                        format!(
-                            "failed with {} errors and {} warnings",
-                            num_errors, num_warnings
-                        )
+                        format!("failed with {num_errors} errors and {num_warnings} warnings")
                     ))])
                 );
             } else {
                 anstream::println!(
                     "{}",
                     Renderer::styled().render(&[Group::with_title(
-                        Level::ERROR.primary_title(format!("failed with {} errors", num_errors))
+                        Level::ERROR.primary_title(format!("failed with {num_errors} errors"))
                     )])
                 );
             }
@@ -302,7 +293,7 @@ impl Checker {
             anstream::println!(
                 "{}",
                 Renderer::styled().render(&[Group::with_title(
-                    Level::WARNING.primary_title(format!("passed with {} warnings", num_warnings))
+                    Level::WARNING.primary_title(format!("passed with {num_warnings} warnings"))
                 )])
             );
         }

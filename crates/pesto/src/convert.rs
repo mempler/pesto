@@ -23,7 +23,7 @@ pub(crate) fn path_buf_from_url(uri: &lsp_types::Uri) -> anyhow::Result<PathBuf>
     url::Url::parse(uri.as_str())
         .map_err(|err| anyhow!("invalid url {}: {}", uri.as_str(), err))?
         .to_file_path()
-        .map_err(|_| anyhow!("url is not a file: {}", uri.as_str()))
+        .map_err(|()| anyhow!("url is not a file: {}", uri.as_str()))
 }
 
 pub(crate) fn url_from_path_buf(path: impl AsRef<Path>) -> Option<lsp_types::Uri> {
@@ -84,15 +84,14 @@ pub(crate) fn text_size_from_lsp_position(
     file_id: FileId,
     pos: lsp_types::Position,
 ) -> anyhow::Result<Option<TextSize>> {
-    let line_index = match snapshot.analysis_snapshot.line_index(file_id)? {
-        Some(line_index) => line_index,
-        None => return Ok(None),
+    let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
+        return Ok(None);
     };
-    let line_col =
-        match line_index.to_utf8(WideEncoding::Utf16, wide_line_col_from_lsp_position(pos)) {
-            Some(line_col) => line_col,
-            None => return Ok(None),
-        };
+    let Some(line_col) =
+        line_index.to_utf8(WideEncoding::Utf16, wide_line_col_from_lsp_position(pos))
+    else {
+        return Ok(None);
+    };
     Ok(line_index.offset(line_col))
 }
 
@@ -101,13 +100,11 @@ pub(crate) fn text_range_from_lsp_range(
     file_id: FileId,
     range: lsp_types::Range,
 ) -> anyhow::Result<Option<TextRange>> {
-    let start = match text_size_from_lsp_position(snapshot, file_id, range.start)? {
-        Some(start) => start,
-        None => return Ok(None),
+    let Some(start) = text_size_from_lsp_position(snapshot, file_id, range.start)? else {
+        return Ok(None);
     };
-    let end = match text_size_from_lsp_position(snapshot, file_id, range.end)? {
-        Some(end) => end,
-        None => return Ok(None),
+    let Some(end) = text_size_from_lsp_position(snapshot, file_id, range.end)? else {
+        return Ok(None);
     };
     Ok(Some(TextRange::new(start, end)))
 }

@@ -1,19 +1,21 @@
 use either::Either;
-use pesto_common::line_index;
 use pesto_common::Diagnostic;
 use pesto_common::Diagnostics;
 use pesto_common::File;
 use pesto_common::FileRange;
 use pesto_common::Severity;
+use pesto_common::line_index;
+use pesto_syntax::SyntaxNode;
+use pesto_syntax::SyntaxToken;
+use pesto_syntax::TextRange;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstPtr;
 use pesto_syntax::ast::AstToken;
 use pesto_syntax::ast::SyntaxNodePtr;
 use pesto_syntax::ast::{self};
-use pesto_syntax::SyntaxNode;
-use pesto_syntax::SyntaxToken;
-use pesto_syntax::TextRange;
 
+use crate::Db;
+use crate::TypeRef;
 use crate::def::Argument;
 use crate::def::CompClause;
 use crate::def::DictEntry;
@@ -36,8 +38,6 @@ use crate::def::Stmt;
 use crate::def::StmtId;
 use crate::def::StmtPtr;
 use crate::typeck::FunctionTypeRef;
-use crate::Db;
-use crate::TypeRef;
 
 pub(super) fn lower_module(
     db: &dyn Db,
@@ -71,7 +71,7 @@ struct LoweringContext<'a> {
     source_map: ModuleSourceMap,
 }
 
-impl<'a> LoweringContext<'a> {
+impl LoweringContext<'_> {
     fn lower(mut self, syntax: ast::Module) -> (Module, ModuleSourceMap) {
         let line_index = line_index(self.db, self.file);
         self.module.type_ignore_comment_lines = syntax
@@ -103,13 +103,13 @@ impl<'a> LoweringContext<'a> {
         let ptr = AstPtr::new(&stmt);
         let statement = match stmt {
             ast::Statement::Def(node) => {
-                let name = self.lower_name_opt(node.name());
-                let spec = self.lower_func_type_opt(node.spec());
+                let name = Self::lower_name_opt(node.name());
+                let spec = Self::lower_func_type_opt(node.spec());
                 let doc = node.doc().and_then(|doc| doc.value());
                 let params = self.lower_params_opt(
                     node.parameters(),
-                    spec.as_ref().map(|spec| &spec.0[..]).unwrap_or(&[]),
-                    &doc,
+                    spec.as_ref().map_or(&[][..], |spec| &spec.0[..]),
+                    doc.as_deref(),
                 );
                 let ret_type_ref = node
                     .return_type_annotation()
@@ -175,7 +175,7 @@ impl<'a> LoweringContext<'a> {
                         let range = ty.syntax().text_range();
                         (Self::lower_type(ty), range)
                     })
-                    .or_else(|| self.lower_type_comment_opt(stmt.type_comment()));
+                    .or_else(|| Self::lower_type_comment_opt(stmt.type_comment()));
                 Stmt::Assign {
                     lhs,
                     rhs,
@@ -185,7 +185,7 @@ impl<'a> LoweringContext<'a> {
             }
             ast::Statement::Load(stmt) => {
                 let ptr = SyntaxNodePtr::new(stmt.syntax());
-                let module = self.lower_string_opt(stmt.module().and_then(|module| module.name()));
+                let module = Self::lower_string_opt(stmt.module().and_then(|module| module.name()));
                 let load_stmt = LoadStmt::new(self.db, module, ptr);
                 let items = self.lower_load_items(load_stmt, stmt.items());
                 Stmt::Load { load_stmt, items }
@@ -217,7 +217,7 @@ impl<'a> LoweringContext<'a> {
         let ptr = AstPtr::new(&expr);
         let expr = match expr {
             ast::Expression::Name(node) => {
-                let name = self.lower_name_ref_opt(Some(node));
+                let name = Self::lower_name_ref_opt(Some(node));
                 Expr::Name { name }
             }
             ast::Expression::Literal(node) => {
@@ -246,7 +246,7 @@ impl<'a> LoweringContext<'a> {
                 Expr::Binary { lhs, rhs, op }
             }
             ast::Expression::Lambda(node) => {
-                let params = self.lower_params_opt(node.parameters(), &[], &None);
+                let params = self.lower_params_opt(node.parameters(), &[], None);
                 let func = Function::new(
                     self.db,
                     self.file,
@@ -258,7 +258,7 @@ impl<'a> LoweringContext<'a> {
                 );
                 let body = self.lower_expr_opt(node.body());
                 let expr = self.alloc_expr(Expr::Lambda { func, body }, ptr);
-                for param in func.params(self.db).iter() {
+                for param in func.params(self.db) {
                     self.module.param_to_lambda_expr.insert(*param, expr);
                 }
                 return expr;
@@ -281,18 +281,15 @@ impl<'a> LoweringContext<'a> {
                 Expr::Dict { entries }
             }
             ast::Expression::DictComp(node) => {
-                let entry = node
-                    .entry()
-                    .map(|entry| {
-                        let key = self.lower_expr_opt(entry.key());
-                        let value = self.lower_expr_opt(entry.value());
-                        DictEntry { key, value }
-                    })
-                    .unwrap_or_else(|| {
-                        let key = self.lower_expr_missing();
-                        let value = self.lower_expr_missing();
-                        DictEntry { key, value }
-                    });
+                let entry = if let Some(entry) = node.entry() {
+                    let key = self.lower_expr_opt(entry.key());
+                    let value = self.lower_expr_opt(entry.value());
+                    DictEntry { key, value }
+                } else {
+                    let key = self.lower_expr_missing();
+                    let value = self.lower_expr_missing();
+                    DictEntry { key, value }
+                };
                 let comp_clauses = self.lower_comp_clauses(node.comp_clauses());
                 Expr::DictComp {
                     entry,
@@ -312,7 +309,7 @@ impl<'a> LoweringContext<'a> {
                 Expr::Paren { expr }
             }
             ast::Expression::Dot(node) => {
-                let field = self.lower_name_opt(node.field());
+                let field = Self::lower_name_opt(node.field());
                 let expr = self.lower_expr_opt(node.expr());
                 Expr::Dot { expr, field }
             }
@@ -389,7 +386,7 @@ impl<'a> LoweringContext<'a> {
         &mut self,
         syntax: Option<ast::Parameters>,
         spec_type_refs: &[TypeRef],
-        doc: &Option<Box<str>>,
+        doc: Option<&str>,
     ) -> Box<[ParamId]> {
         let mut params = Vec::new();
 
@@ -399,12 +396,11 @@ impl<'a> LoweringContext<'a> {
         //     x: The first argument
         //     y (string): The second argument,
         //         spanning multiple lines.
-        let param_docs = doc.as_deref().map(parse_stardoc_args).unwrap_or_default();
+        let param_docs = doc.map_or_default(parse_stardoc_args);
         let find_doc = |name: &str| {
-            param_docs
-                .get(name)
-                .map(|(ty, desc)| (ty.clone(), Some(desc.clone().into_boxed_str())))
-                .unwrap_or((None, None))
+            param_docs.get(name).map_or((None, None), |(ty, desc)| {
+                (ty.clone(), Some(desc.clone().into_boxed_str()))
+            })
         };
 
         let mut saw_star_arg = false;
@@ -423,17 +419,14 @@ impl<'a> LoweringContext<'a> {
         // if one is present. A bare "*" parameter has no corresponding entry in the type
         // comment and thus doesn't advance this index.
         let mut spec_index = 0;
-        for param in syntax.iter().flat_map(|params| params.parameters()) {
+        for param in syntax.iter().flat_map(ast::Parameters::parameters) {
             let ptr = AstPtr::new(&param);
             let is_bare_star =
                 matches!(&param, ast::Parameter::ArgsList(param) if param.name().is_none());
             let type_ref = param
                 .type_annotation()
                 .map(Self::lower_type)
-                .or_else(|| {
-                    self.lower_type_comment_opt(param.type_comment())
-                        .map(|res| res.0)
-                })
+                .or_else(|| Self::lower_type_comment_opt(param.type_comment()).map(|res| res.0))
                 .or_else(|| {
                     if is_bare_star {
                         None
@@ -446,7 +439,7 @@ impl<'a> LoweringContext<'a> {
             }
             let param = match param {
                 ast::Parameter::Simple(param) => {
-                    let name = self.lower_name_opt(param.name());
+                    let name = Self::lower_name_opt(param.name());
                     let (doc_type_ref, doc) = find_doc(name.as_str());
                     let default = self.lower_expr_maybe(param.default());
 
@@ -476,7 +469,7 @@ impl<'a> LoweringContext<'a> {
                     }
                 }
                 ast::Parameter::ArgsList(param) => {
-                    let name = self.lower_name_opt(param.name());
+                    let name = Self::lower_name_opt(param.name());
                     let (doc_type_ref, doc) = find_doc(name.as_str());
 
                     check_duplicate_param(self, &name, param.syntax());
@@ -502,7 +495,7 @@ impl<'a> LoweringContext<'a> {
                     }
                 }
                 ast::Parameter::KwargsDict(param) => {
-                    let name = self.lower_name_opt(param.name());
+                    let name = Self::lower_name_opt(param.name());
                     let (doc_type_ref, doc) = find_doc(name.as_str());
 
                     check_duplicate_param(self, &name, param.syntax());
@@ -531,14 +524,14 @@ impl<'a> LoweringContext<'a> {
     fn lower_args_opt(&mut self, syntax: Option<ast::Arguments>) -> Box<[Argument]> {
         let args = syntax
             .iter()
-            .flat_map(|arguments| arguments.arguments())
+            .flat_map(ast::Arguments::arguments)
             .map(|argument| match argument {
                 ast::Argument::Simple(arg) => {
                     let expr = self.lower_expr_opt(arg.expr());
                     Argument::Simple { expr }
                 }
                 ast::Argument::Keyword(arg) => {
-                    let name = self.lower_name_opt(arg.name());
+                    let name = Self::lower_name_opt(arg.name());
                     let expr = self.lower_expr_opt(arg.expr());
                     Argument::Keyword { name, expr }
                 }
@@ -555,26 +548,26 @@ impl<'a> LoweringContext<'a> {
         args.into_boxed_slice()
     }
 
-    fn lower_name_opt(&mut self, syntax: Option<ast::Name>) -> Name {
+    fn lower_name_opt(syntax: Option<ast::Name>) -> Name {
         syntax
             .and_then(|name| name.name())
             .as_ref()
-            .map(|token| token.text())
+            .map(SyntaxToken::text)
             .map_or_else(Name::missing, Name::from_str)
     }
 
-    fn lower_name_ref_opt(&mut self, syntax: Option<ast::NameRef>) -> Name {
+    fn lower_name_ref_opt(syntax: Option<ast::NameRef>) -> Name {
         syntax
             .and_then(|name| name.name())
             .as_ref()
-            .map(|token| token.text())
+            .map(SyntaxToken::text)
             .map_or_else(Name::missing, Name::from_str)
     }
 
     fn lower_suite_opt(&mut self, syntax: Option<ast::Suite>) -> Box<[StmtId]> {
         syntax
             .iter()
-            .flat_map(|suite| suite.statements())
+            .flat_map(ast::Suite::statements)
             .map(|statement| self.lower_stmt(statement))
             .collect::<Vec<_>>()
             .into_boxed_slice()
@@ -606,7 +599,7 @@ impl<'a> LoweringContext<'a> {
     ) -> Box<[ExprId]> {
         loop_variables
             .iter()
-            .flat_map(|loop_variables| loop_variables.exprs())
+            .flat_map(ast::LoopVariables::exprs)
             .map(|expression| self.lower_expr(expression))
             .collect::<Vec<_>>()
             .into_boxed_slice()
@@ -633,14 +626,14 @@ impl<'a> LoweringContext<'a> {
                 let ptr = AstPtr::new(&load_item);
                 let load_item = match load_item {
                     ast::LoadItem::Direct(item) => LoadItem::Direct {
-                        name: self.lower_string_opt(item.name()),
+                        name: Self::lower_string_opt(item.name()),
                         load_stmt,
                     },
                     ast::LoadItem::Aliased(item) => {
-                        let alias = self.lower_name_opt(item.alias());
+                        let alias = Self::lower_name_opt(item.alias());
                         LoadItem::Aliased {
                             alias,
-                            name: self.lower_string_opt(item.name()),
+                            name: Self::lower_string_opt(item.name()),
                             load_stmt,
                         }
                     }
@@ -651,42 +644,37 @@ impl<'a> LoweringContext<'a> {
             .into_boxed_slice()
     }
 
-    fn lower_string_opt(&self, syntax: Option<SyntaxToken>) -> Box<str> {
+    fn lower_string_opt(syntax: Option<SyntaxToken>) -> Box<str> {
         syntax
             .and_then(ast::String::cast)
             .and_then(|name| name.value())
             .unwrap_or_else(|| String::new().into_boxed_str())
     }
 
-    fn lower_type_comment_opt(
-        &self,
-        node: Option<ast::TypeComment>,
-    ) -> Option<(TypeRef, TextRange)> {
+    fn lower_type_comment_opt(node: Option<ast::TypeComment>) -> Option<(TypeRef, TextRange)> {
         node.map(|node| {
             let range = node.syntax().text_range();
-            (self.lower_type_comment(node), range)
+            (Self::lower_type_comment(node), range)
         })
     }
 
-    fn lower_type_comment(&self, node: ast::TypeComment) -> TypeRef {
+    fn lower_type_comment(node: ast::TypeComment) -> TypeRef {
         node.type_()
-            .map(Self::lower_type)
-            .unwrap_or_else(|| TypeRef::Unknown)
+            .map_or_else(|| TypeRef::Unknown, Self::lower_type)
     }
 
-    fn lower_func_type_opt(&self, node: Option<ast::FunctionType>) -> Option<FunctionTypeRef> {
+    fn lower_func_type_opt(node: Option<ast::FunctionType>) -> Option<FunctionTypeRef> {
         node.map(|func_type| {
             let params = match func_type.parameter_types() {
                 Some(params) => params
                     .types()
-                    .map(|param| self.lower_type_opt(param.type_()))
+                    .map(|param| Self::lower_type_opt(param.type_()))
                     .collect(),
                 None => vec![],
             };
             let ret_type_ref = func_type
                 .ret_type()
-                .map(Self::lower_type)
-                .unwrap_or(TypeRef::Unknown);
+                .map_or(TypeRef::Unknown, Self::lower_type);
             FunctionTypeRef(params, ret_type_ref)
         })
     }
@@ -696,7 +684,7 @@ impl<'a> LoweringContext<'a> {
             ast::Type::PathType(node) => {
                 let segments = node
                     .segments()
-                    .flat_map(|segment| segment.value())
+                    .filter_map(|segment| segment.value())
                     .map(|token| Name::from_str(token.text()))
                     .collect();
                 Some(TypeRef::Path(
@@ -716,8 +704,8 @@ impl<'a> LoweringContext<'a> {
         .unwrap_or_else(|| TypeRef::Unknown)
     }
 
-    fn lower_type_opt(&self, node: Option<ast::Type>) -> TypeRef {
-        node.map(Self::lower_type).unwrap_or(TypeRef::Unknown)
+    fn lower_type_opt(node: Option<ast::Type>) -> TypeRef {
+        node.map_or(TypeRef::Unknown, Self::lower_type)
     }
 
     fn alloc_stmt(&mut self, stmt: Stmt, ptr: StmtPtr) -> StmtId {
@@ -737,14 +725,14 @@ impl<'a> LoweringContext<'a> {
     fn alloc_param(&mut self, param: Param, ptr: ParamPtr) -> ParamId {
         let id = self.module.params.alloc(param);
         self.source_map.param_map.insert(ptr.clone(), id);
-        self.source_map.param_map_back.insert(id, ptr.clone());
+        self.source_map.param_map_back.insert(id, ptr);
         id
     }
 
     fn alloc_load_item(&mut self, load_item: LoadItem, ptr: LoadItemPtr) -> LoadItemId {
         let id = self.module.load_items.alloc(load_item);
         self.source_map.load_item_map.insert(ptr.clone(), id);
-        self.source_map.load_item_map_back.insert(id, ptr.clone());
+        self.source_map.load_item_map_back.insert(id, ptr);
         id
     }
 
@@ -861,7 +849,7 @@ fn parse_stardoc_type_ref(raw: &str) -> Option<TypeRef> {
     let stripped_len = if let Some(prefix) = lower.strip_suffix(", optional") {
         Some(prefix.len())
     } else {
-        lower.strip_suffix(" optional").map(|prefix| prefix.len())
+        lower.strip_suffix(" optional").map(str::len)
     };
     if let Some(len) = stripped_len {
         s = s[..len].trim();
@@ -904,15 +892,14 @@ fn parse_stardoc_type_ref(raw: &str) -> Option<TypeRef> {
     if let Some(rest) = s
         .strip_prefix("dict of ")
         .or_else(|| s.strip_prefix("Dict of "))
+        && let Some((k, v)) = rest.split_once(" to ")
     {
-        if let Some((k, v)) = rest.split_once(" to ") {
-            let key_ty = parse_stardoc_type_ref(k)?;
-            let val_ty = parse_stardoc_type_ref(v)?;
-            return Some(TypeRef::Name(
-                Name::new_inline("dict"),
-                Some(vec![key_ty, val_ty].into_boxed_slice()),
-            ));
-        }
+        let key_ty = parse_stardoc_type_ref(k)?;
+        let val_ty = parse_stardoc_type_ref(v)?;
+        return Some(TypeRef::Name(
+            Name::new_inline("dict"),
+            Some(vec![key_ty, val_ty].into_boxed_slice()),
+        ));
     }
 
     // Handle generic syntax `Name[Arg1, ...]`.
@@ -972,12 +959,12 @@ fn parse_stardoc_args(doc: &str) -> rustc_hash::FxHashMap<String, (Option<TypeRe
         let indent = raw_line.chars().take_while(|c| c.is_whitespace()).count();
 
         if trimmed.is_empty() {
-            if let Some(ref name) = current_param {
-                if let Some((_, entry)) = map.get_mut(name) {
-                    if !entry.is_empty() && !entry.ends_with('\n') {
-                        entry.push('\n');
-                    }
-                }
+            if let Some(ref name) = current_param
+                && let Some((_, entry)) = map.get_mut(name)
+                && !entry.is_empty()
+                && !entry.ends_with('\n')
+            {
+                entry.push('\n');
             }
             continue;
         }
@@ -993,35 +980,33 @@ fn parse_stardoc_args(doc: &str) -> rustc_hash::FxHashMap<String, (Option<TypeRe
             continue;
         }
 
-        if in_args_section || !saw_args_header {
-            if let Some((name, type_text, desc)) = parse_stardoc_param_line(trimmed) {
-                let parsed_ty = type_text.and_then(parse_stardoc_type_ref);
-                if !in_args_section {
-                    // Outside explicit Args:, keep simple single-line fallback compatible.
-                    map.entry(name.to_string())
-                        .or_insert_with(|| (parsed_ty, desc.to_string()));
-                    current_param = None;
-                } else {
-                    map.insert(name.to_string(), (parsed_ty, desc.to_string()));
-                    current_param = Some(name.to_string());
-                    current_indent = indent;
-                }
-                continue;
+        if (in_args_section || !saw_args_header)
+            && let Some((name, type_text, desc)) = parse_stardoc_param_line(trimmed)
+        {
+            let parsed_ty = type_text.and_then(parse_stardoc_type_ref);
+            if in_args_section {
+                map.insert(name.to_string(), (parsed_ty, desc.to_string()));
+                current_param = Some(name.to_string());
+                current_indent = indent;
+            } else {
+                // Outside explicit Args:, keep simple single-line fallback compatible.
+                map.entry(name.to_string())
+                    .or_insert_with(|| (parsed_ty, desc.to_string()));
+                current_param = None;
             }
+            continue;
         }
 
-        if in_args_section {
-            if let Some(ref name) = current_param {
-                if indent > current_indent {
-                    if let Some((_, entry)) = map.get_mut(name) {
-                        if !entry.is_empty() && !entry.ends_with('\n') && !entry.ends_with(' ') {
-                            entry.push(' ');
-                        }
-                        entry.push_str(trimmed);
+        if in_args_section && let Some(ref name) = current_param {
+            if indent > current_indent {
+                if let Some((_, entry)) = map.get_mut(name) {
+                    if !entry.is_empty() && !entry.ends_with('\n') && !entry.ends_with(' ') {
+                        entry.push(' ');
                     }
-                } else {
-                    current_param = None;
+                    entry.push_str(trimmed);
                 }
+            } else {
+                current_param = None;
             }
         }
     }

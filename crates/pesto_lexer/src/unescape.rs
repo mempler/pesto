@@ -78,13 +78,12 @@ where
     // Iterate over the input character by character, processing escape sequences as we see them.
     while let Some(c) = chars.next() {
         let start = input.len() - chars.as_str().len() - c.len_utf8();
-        match c {
-            '\\' => scan_byte_string_escape(&mut chars, start, input.len(), callback),
-            _ => {
-                let end = input.len() - chars.as_str().len();
-                let mut b = [0; 4];
-                callback(start..end, Ok(c.encode_utf8(&mut b).as_bytes()));
-            }
+        if c == '\\' {
+            scan_byte_string_escape(&mut chars, start, input.len(), callback);
+        } else {
+            let end = input.len() - chars.as_str().len();
+            let mut b = [0; 4];
+            callback(start..end, Ok(c.encode_utf8(&mut b).as_bytes()));
         }
     }
 }
@@ -298,13 +297,13 @@ fn scan_unicode_escape(chars: &mut Chars<'_>) -> Result<char, EscapeError> {
                     EscapeError::TooShort32BitUnicodeEscape
                 } else {
                     EscapeError::TooLong32BitUnicodeEscape
-                })
+                });
             }
         }
     }
 
     char::from_u32(value).ok_or({
-        if value > 0x10FFFF {
+        if value > 0x0010_FFFF {
             EscapeError::OutOfRangeUnicodeEscape
         } else {
             EscapeError::LoneSurrogateUnicodeEscape

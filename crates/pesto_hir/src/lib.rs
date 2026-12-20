@@ -1,33 +1,28 @@
 use std::sync::Arc;
 
-use def::resolver::Resolver;
-use def::scope;
-use def::scope::module_scopes;
-use def::scope::FunctionDef;
-use def::scope::ParameterDef;
 use def::Function;
 use def::LoadItemId;
 use def::Stmt;
+use def::resolver::Resolver;
+use def::scope;
+use def::scope::FunctionDef;
+use def::scope::ParameterDef;
+use def::scope::module_scopes;
 use pesto_bazel::Builtins;
-use pesto_common::parse;
 use pesto_common::Diagnostic;
 use pesto_common::Diagnostics;
 use pesto_common::File;
 use pesto_common::FileId;
 use pesto_common::InFile;
 use pesto_common::Parse;
+use pesto_common::parse;
+use pesto_syntax::T;
+use pesto_syntax::TextSize;
 use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstPtr;
 use pesto_syntax::ast::SyntaxNodePtr;
-use pesto_syntax::TextSize;
-use pesto_syntax::T;
 use smallvec::SmallVec;
-use typeck::builtins::builtin_types;
-use typeck::builtins::BuiltinFunction;
-use typeck::intrinsics::IntrinsicFunction;
-use typeck::resolve_type_ref;
-use typeck::with_tcx;
 use typeck::Field;
 use typeck::FieldInner;
 use typeck::Macro;
@@ -39,6 +34,11 @@ use typeck::Substitution;
 use typeck::TagClass;
 use typeck::TagParam;
 use typeck::Tuple;
+use typeck::builtins::BuiltinFunction;
+use typeck::builtins::builtin_types;
+use typeck::intrinsics::IntrinsicFunction;
+use typeck::resolve_type_ref;
+use typeck::with_tcx;
 
 use crate::def::ExprId;
 use crate::def::Module;
@@ -47,7 +47,6 @@ pub use crate::def::Name;
 pub use crate::display::DisplayWithDb;
 pub use crate::display::DisplayWithDbWrapper;
 pub use crate::test_database::Fixture;
-pub use crate::typeck::builtins::BuiltinDefs;
 pub use crate::typeck::Cancelled;
 pub use crate::typeck::GlobalContext;
 pub use crate::typeck::InferenceOptions;
@@ -55,6 +54,7 @@ pub use crate::typeck::Ty;
 pub use crate::typeck::TyContext;
 use crate::typeck::TyKind;
 use crate::typeck::TypeRef;
+pub use crate::typeck::builtins::BuiltinDefs;
 
 mod def;
 mod display;
@@ -74,16 +74,16 @@ pub(crate) struct ModuleInfo {
 pub struct Jar(
     lower,
     ModuleInfo,
-    def::Function,
+    Function,
     def::LoadStmt,
     def::InternedString,
     def::codeflow::CodeFlowGraphResult,
     def::codeflow::code_flow_graph,
-    def::scope::ModuleScopes,
-    def::scope::module_scopes,
-    def::scope::module_scopes_query,
-    typeck::builtins::BuiltinDefs,
-    typeck::builtins::BuiltinFunction,
+    scope::ModuleScopes,
+    module_scopes,
+    scope::module_scopes_query,
+    BuiltinDefs,
+    BuiltinFunction,
     typeck::builtins::BuiltinGlobals,
     typeck::builtins::BuiltinProvider,
     typeck::builtins::BuiltinProviders,
@@ -98,7 +98,7 @@ pub struct Jar(
     typeck::intrinsics::Intrinsics,
     typeck::intrinsics::IntrinsicClass,
     typeck::intrinsics::IntrinsicFieldTypes,
-    typeck::intrinsics::IntrinsicFunction,
+    IntrinsicFunction,
     typeck::intrinsics::IntrinsicFunctions,
     typeck::intrinsics::intrinsic_types,
     typeck::intrinsics::intrinsic_field_types,
@@ -189,7 +189,7 @@ impl<'a> Semantics<'a> {
                         .syntax()
                         .siblings_with_tokens(ast::Direction::Prev)
                         .take_while(|el| !matches!(el.kind(), T!['\n'] | T![;]))
-                        .filter_map(|el| el.into_node())
+                        .filter_map(pesto_syntax::SyntaxElement::into_node)
                         .find_map(ast::AssignStmt::cast)?;
                     AstPtr::new(&ast::Statement::Assign(assign_stmt))
                 };
@@ -211,7 +211,7 @@ impl<'a> Semantics<'a> {
             });
         let segments = node
             .segments()
-            .flat_map(|segment| segment.value())
+            .filter_map(|segment| segment.value())
             .map(|token| Name::from_str(token.text()))
             .collect::<SmallVec<_>>();
         Some(
@@ -236,9 +236,9 @@ impl<'a> Semantics<'a> {
             TyKind::ProviderRawConstructor(name, provider) => Callable(
                 CallableInner::ProviderRawConstructor(name.clone(), provider.clone()),
             ),
-            TyKind::Tag(tag_class) => Callable(CallableInner::Tag(tag_class.clone())),
+            TyKind::Tag(tag_class) => Callable(CallableInner::Tag(Arc::clone(tag_class))),
             TyKind::Macro(makro) => Callable(CallableInner::Macro(makro.clone())),
-            TyKind::Subrule(subrule) => Callable(CallableInner::Subrule(subrule.clone())),
+            TyKind::Subrule(subrule) => Callable(CallableInner::Subrule(Arc::clone(subrule))),
             _ => return None,
         })
     }
@@ -287,9 +287,8 @@ impl<'a> Semantics<'a> {
     pub fn resolve_load_stmt(&self, file: File, load_stmt: &ast::LoadStmt) -> Option<File> {
         let ptr = AstPtr::new(&ast::Statement::Load(load_stmt.clone()));
         let stmt = source_map(self.db, file).stmt_map.get(&ptr)?;
-        let load_stmt = match module(self.db, file)[*stmt] {
-            Stmt::Load { load_stmt, .. } => load_stmt,
-            _ => return None,
+        let Stmt::Load { load_stmt, .. } = module(self.db, file)[*stmt] else {
+            return None;
         };
         with_tcx(self.db, |tcx| tcx.resolve_load_stmt(file, load_stmt))
     }
@@ -369,10 +368,10 @@ impl SemanticsScope<'_> {
             Some((_, defs)) => defs.map(|def| def.def.clone().into()).collect(),
             None => Vec::new(),
         };
-        if defs.is_empty() {
-            if let Some(def) = self.resolver.resolve_name_in_prelude_or_builtins(name) {
-                defs.push(def.into());
-            }
+        if defs.is_empty()
+            && let Some(def) = self.resolver.resolve_name_in_prelude_or_builtins(name)
+        {
+            defs.push(def.into());
         }
         defs
     }
@@ -413,7 +412,7 @@ impl Type {
         matches!(self.ty.kind(), TyKind::Function(_))
     }
 
-    pub fn params(&self, db: &dyn Db) -> Vec<(Param, Type)> {
+    pub fn params(&self, db: &dyn Db) -> Vec<(Param, Self)> {
         match self.ty.params(db) {
             Some(params) => params.map(|(param, ty)| (param, ty.into())).collect(),
             None => Vec::new(),
@@ -445,10 +444,9 @@ impl Type {
         }
     }
 
-    pub fn fields(&self, db: &dyn Db) -> Vec<(Field, Type)> {
-        let fields = match self.ty.fields(db) {
-            Some(fields) => fields,
-            None => return Vec::new(),
+    pub fn fields(&self, db: &dyn Db) -> Vec<(Field, Self)> {
+        let Some(fields) = self.ty.fields(db) else {
+            return Vec::new();
         };
 
         let mut fields = fields
@@ -545,14 +543,14 @@ impl Type {
         })
     }
 
-    pub fn dict_value_ty(&self) -> Option<Type> {
+    pub fn dict_value_ty(&self) -> Option<Self> {
         match self.ty.kind() {
             TyKind::Dict(_, value_ty, _) => Some(value_ty.clone().into()),
             _ => None,
         }
     }
 
-    pub fn variable_tuple_element_ty(&self) -> Option<Type> {
+    pub fn variable_tuple_element_ty(&self) -> Option<Self> {
         match self.ty.kind() {
             TyKind::Tuple(Tuple::Variable(ty)) => Some(ty.clone().into()),
             _ => None,
@@ -802,9 +800,9 @@ impl Callable {
             CallableInner::ProviderRawConstructor(ref name, ref provider) => {
                 TyKind::ProviderRawConstructor(name.clone(), provider.clone()).intern()
             }
-            CallableInner::Tag(ref tag_class) => TyKind::Tag(tag_class.clone()).intern(),
+            CallableInner::Tag(ref tag_class) => TyKind::Tag(Arc::clone(tag_class)).intern(),
             CallableInner::Macro(ref makro) => TyKind::Macro(makro.clone()).intern(),
-            CallableInner::Subrule(ref subrule) => TyKind::Subrule(subrule.clone()).intern(),
+            CallableInner::Subrule(ref subrule) => TyKind::Subrule(Arc::clone(subrule)).intern(),
         }
         .into()
     }
@@ -915,7 +913,7 @@ enum CallableInner {
     Provider(Provider),
 
     /// The raw constructor for a Bazel provider.
-    /// See: https://bazel.build/rules/lib/globals/bzl.html#provider
+    /// See: <https://bazel.build/rules/lib/globals/bzl.html#provider>
     ProviderRawConstructor(Name, Provider),
 
     /// A Bazel tag.
@@ -992,7 +990,7 @@ impl LoadItem {
     pub fn module_label(&self, db: &dyn Db) -> Option<String> {
         let load_stmt = self.load_stmt(db)?;
         let tok = load_stmt.module()?.name()?;
-        let s = pesto_syntax::ast::AstToken::cast(tok).and_then(|s: ast::String| s.value())?;
+        let s = ast::AstToken::cast(tok).and_then(|s: ast::String| s.value())?;
         Some(s.to_string())
     }
 }
@@ -1017,18 +1015,18 @@ pub enum ScopeDef {
 impl ScopeDef {
     pub fn syntax_node_ptr(&self, db: &dyn Db) -> Option<InFile<SyntaxNodePtr>> {
         match self {
-            ScopeDef::Callable(Callable(CallableInner::HirDef(def))) => {
+            Self::Callable(Callable(CallableInner::HirDef(def))) => {
                 Some(def.func().syntax_node_ptr(db))
             }
-            ScopeDef::Variable(Variable { expr: Some(expr) }) => source_map(db, expr.file)
+            Self::Variable(Variable { expr: Some(expr) }) => source_map(db, expr.file)
                 .expr_map_back
                 .get(&expr.value)
                 .map(|ptr| InFile {
                     file: expr.file,
                     value: ptr.syntax_node_ptr(),
                 }),
-            ScopeDef::Parameter(param) => param.syntax_node_ptr(db),
-            ScopeDef::LoadItem(LoadItem { id }) => source_map(db, id.file)
+            Self::Parameter(param) => param.syntax_node_ptr(db),
+            Self::LoadItem(LoadItem { id }) => source_map(db, id.file)
                 .load_item_map_back
                 .get(&id.value)
                 .map(|ptr| InFile {
@@ -1041,11 +1039,11 @@ impl ScopeDef {
 
     pub fn ty(&self, db: &dyn Db) -> Type {
         match self {
-            ScopeDef::Variable(Variable { expr: Some(expr) }) => {
+            Self::Variable(Variable { expr: Some(expr) }) => {
                 with_tcx(db, |tcx| tcx.infer_expr(expr.file, expr.value))
             }
-            ScopeDef::Callable(callable) => return callable.ty(db),
-            ScopeDef::LoadItem(LoadItem { id }) => {
+            Self::Callable(callable) => return callable.ty(db),
+            Self::LoadItem(LoadItem { id }) => {
                 with_tcx(db, |tcx| tcx.infer_load_item(id.file, id.value))
             }
             _ => Ty::unknown(),
@@ -1055,8 +1053,8 @@ impl ScopeDef {
 
     pub fn is_user_defined(&self) -> bool {
         match self {
-            ScopeDef::Callable(it) => it.is_user_defined(),
-            ScopeDef::Variable(it) => it.is_user_defined(),
+            Self::Callable(it) => it.is_user_defined(),
+            Self::Variable(it) => it.is_user_defined(),
             _ => true,
         }
     }
@@ -1065,27 +1063,27 @@ impl ScopeDef {
 impl From<scope::ScopeDef> for ScopeDef {
     fn from(value: scope::ScopeDef) -> Self {
         match value {
-            scope::ScopeDef::Function(it) => ScopeDef::Callable(it.into()),
+            scope::ScopeDef::Function(it) => Self::Callable(it.into()),
             scope::ScopeDef::IntrinsicFunction(it) => {
-                ScopeDef::Callable(Callable(CallableInner::IntrinsicFunction(it, None)))
+                Self::Callable(Callable(CallableInner::IntrinsicFunction(it, None)))
             }
-            scope::ScopeDef::BuiltinFunction(it) => ScopeDef::Callable(it.into()),
-            scope::ScopeDef::Variable(it) => ScopeDef::Variable(Variable {
+            scope::ScopeDef::BuiltinFunction(it) => Self::Callable(it.into()),
+            scope::ScopeDef::Variable(it) => Self::Variable(Variable {
                 expr: Some(InFile {
                     file: it.file,
                     value: it.expr,
                 }),
             }),
             scope::ScopeDef::BuiltinVariable(type_ref) => match type_ref {
-                TypeRef::Provider(provider) => ScopeDef::Callable(Callable(
-                    CallableInner::Provider(Provider::Builtin(provider)),
-                )),
-                _ => ScopeDef::Variable(Variable { expr: None }),
+                TypeRef::Provider(provider) => Self::Callable(Callable(CallableInner::Provider(
+                    Provider::Builtin(provider),
+                ))),
+                _ => Self::Variable(Variable { expr: None }),
             },
             scope::ScopeDef::Parameter(ParameterDef { func, index }) => {
-                ScopeDef::Parameter(Param(ParamInner::Param { func, index }))
+                Self::Parameter(Param(ParamInner::Param { func, index }))
             }
-            scope::ScopeDef::LoadItem(def) => ScopeDef::LoadItem(LoadItem {
+            scope::ScopeDef::LoadItem(def) => Self::LoadItem(LoadItem {
                 id: InFile {
                     file: def.file,
                     value: def.load_item,

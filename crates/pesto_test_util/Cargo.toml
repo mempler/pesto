@@ -1,10 +1,13 @@
 [package]
 name = "pesto_test_util"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
 pesto_bazel = { path = "../pesto_bazel" }
 pesto_syntax = { path = "../pesto_syntax" }
+
+[lints]
+workspace = true

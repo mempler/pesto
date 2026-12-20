@@ -12,9 +12,9 @@ use pesto_common::LoadItemCandidate;
 use pesto_common::ResolvedPath;
 use pesto_syntax::TextRange;
 use pesto_syntax::TextSize;
-use pesto_test_util::make_test_builtins;
 use pesto_test_util::FixtureFile;
 use pesto_test_util::FixtureType;
+use pesto_test_util::make_test_builtins;
 use rustc_hash::FxHashMap;
 
 use crate::BuiltinDefs;
@@ -29,6 +29,7 @@ pub(crate) struct TestDatabase {
     storage: salsa::Storage<Self>,
     files: Arc<DashMap<FileId, File>>,
     prelude_file: Option<FileId>,
+    #[allow(clippy::rc_buffer)]
     all_workspace_targets: Arc<Vec<String>>,
     pub(crate) gcx: Arc<GlobalContext>,
 }
@@ -89,7 +90,7 @@ impl pesto_common::Db for TestDatabase {
     }
 }
 
-impl crate::Db for TestDatabase {
+impl Db for TestDatabase {
     fn set_builtin_defs(&mut self, builtins: Builtins, rules: Builtins) {
         if let Some(defs) = self.builtin_defs {
             defs.set_builtins(self).to(builtins);
@@ -105,7 +106,7 @@ impl crate::Db for TestDatabase {
     }
 
     fn set_bazel_prelude_file(&mut self, file_id: FileId) {
-        self.prelude_file = Some(file_id)
+        self.prelude_file = Some(file_id);
     }
 
     fn get_bazel_prelude_file(&self) -> Option<FileId> {
@@ -117,7 +118,7 @@ impl crate::Db for TestDatabase {
     }
 
     fn set_all_workspace_targets(&mut self, targets: Vec<String>) {
-        self.all_workspace_targets = Arc::new(targets)
+        self.all_workspace_targets = Arc::new(targets);
     }
 
     fn get_all_workspace_targets(&self) -> Arc<Vec<String>> {
@@ -136,23 +137,23 @@ pub(crate) struct TestDatabaseBuilder {
 
 #[allow(unused)]
 impl TestDatabaseBuilder {
-    pub fn add_function(&mut self, name: impl Into<String>) {
+    pub(crate) fn add_function(&mut self, name: impl Into<String>) {
         self.functions.push(name.into());
     }
 
-    pub fn add_global(&mut self, name: impl Into<String>, ty: impl Into<String>) {
+    pub(crate) fn add_global(&mut self, name: impl Into<String>, ty: impl Into<String>) {
         self.globals.push((name.into(), ty.into()));
     }
 
-    pub fn add_type(&mut self, ty: FixtureType) {
+    pub(crate) fn add_type(&mut self, ty: FixtureType) {
         self.types.push(ty);
     }
 
-    pub fn set_inference_options(&mut self, options: InferenceOptions) {
+    pub(crate) fn set_inference_options(&mut self, options: InferenceOptions) {
         self.options = options;
     }
 
-    pub fn build(self) -> TestDatabase {
+    pub(crate) fn build(self) -> TestDatabase {
         let mut db = TestDatabase {
             gcx: Arc::new(GlobalContext::new(self.options)),
             ..Default::default()
@@ -243,9 +244,10 @@ impl Fixture {
         db.create_file(file_id, info, fixture.contents);
 
         if let Some(cursor_pos) = fixture.cursor_pos {
-            if self.cursor_pos.is_some() {
-                panic!("cannot have more than one cursor_pos");
-            }
+            assert!(
+                self.cursor_pos.is_none(),
+                "cannot have more than one cursor_pos"
+            );
             self.cursor_pos = Some((file_id, cursor_pos));
         }
         self.selected_ranges.extend(

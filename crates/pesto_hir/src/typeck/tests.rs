@@ -1,25 +1,25 @@
 use std::cmp::Ordering;
 use std::fmt::Write;
 
-use expect_test::expect;
 use expect_test::Expect;
+use expect_test::expect;
 use itertools::Itertools;
 use pesto_bazel::APIContext;
-use pesto_common::parse;
 use pesto_common::Db as _;
 use pesto_common::FileId;
 use pesto_common::FileInfo;
+use pesto_common::parse;
 use pesto_syntax::ast::AstNode;
 use pesto_test_util::FixtureType;
 
-use crate::source_map;
-use crate::test_database::TestDatabaseBuilder;
-use crate::typeck::assign_tys;
-use crate::typeck::Ty;
-use crate::typeck::TyKind;
 use crate::Db as _;
 use crate::DisplayWithDb;
 use crate::InferenceOptions;
+use crate::source_map;
+use crate::test_database::TestDatabaseBuilder;
+use crate::typeck::Ty;
+use crate::typeck::TyKind;
+use crate::typeck::assign_tys;
 
 fn check_infer(input: &str, expect: Expect) {
     check_infer_with_options(
@@ -29,7 +29,7 @@ fn check_infer(input: &str, expect: Expect) {
             allow_unused_definitions: true,
             ..Default::default()
         },
-    )
+    );
 }
 
 fn check_infer_with_code_flow_analysis(input: &str, expect: Expect) {
@@ -41,11 +41,11 @@ fn check_infer_with_code_flow_analysis(input: &str, expect: Expect) {
             allow_unused_definitions: true,
             ..Default::default()
         },
-    )
+    );
 }
 
 fn check_infer_with_unused_definitions(input: &str, expect: Expect) {
-    check_infer_with_options(input, expect, Default::default())
+    check_infer_with_options(input, expect, Default::default());
 }
 
 fn check_infer_with_options(input: &str, expect: Expect, options: InferenceOptions) {
@@ -343,7 +343,7 @@ greeting = 1 # type: string
 
             12..13 Expression of type "Literal[1]" cannot be assigned to variable of type "string"
         "#]],
-    )
+    );
 }
 
 #[test]
@@ -365,7 +365,7 @@ res2 = 2 + "y" # type: ignore
 
             8..15 Operator "+" not supported for types "Literal[1]" and "Literal["x"]"
         "#]],
-    )
+    );
 }
 
 #[test]
@@ -386,7 +386,7 @@ def frobnicate(
             9..20 Unknown type "foo"
             42..43 Unknown type "bar"
         "#]],
-    )
+    );
 }
 
 #[test]
@@ -437,7 +437,7 @@ bar(y)
 
             255..256 Argument of type "int | string | float | None" cannot be assigned to parameter of type "int | string | None"
         "#]],
-    )
+    );
 }
 
 #[test]
@@ -626,7 +626,7 @@ baz = dict()
             77..81 "dict": def dict(x0: dict[Unknown, Unknown] | Iterable[Iterable[Any]] = None, **kwargs) -> dict[Unknown, Unknown]
             77..83 "dict()": dict[Unknown, Unknown]
         "#]],
-    )
+    );
 }
 
 #[test]
@@ -654,7 +654,7 @@ z = x | y
             68..69 "y": dict[int, string]
             64..69 "x | y": dict[string | int, int | string]
         "#]],
-    )
+    );
 }
 
 #[test]
@@ -697,7 +697,7 @@ j = [i] + [""]
             97..101 "[\"\"]": list[string]
             91..101 "[i] + [\"\"]": list[int | string]
         "#]],
-    )
+    );
 }
 
 #[test]
@@ -759,7 +759,7 @@ y * 3
             165..166 "y": tuple[int | string, ...]
             161..166 "3 * y": tuple[int | string, ...]
         "#]],
-    )
+    );
 }
 
 #[test]
@@ -784,7 +784,7 @@ foo.c
             44..47 "foo": struct
             44..49 "foo.c": Unknown
         "#]],
-    )
+    );
 }
 
 #[test]
@@ -815,7 +815,7 @@ info = DataInfo(foo = "foo", bar = "bar")
             146..151 "\"bar\"": Literal["bar"]
             118..152 "DataInfo(foo = \"foo\", bar = \"bar\")": DataInfo
         "#]],
-    )
+    );
 }
 
 #[test]
@@ -843,7 +843,7 @@ info2 = DataInfo()
             122..130 "DataInfo": Provider[DataInfo]
             122..132 "DataInfo()": DataInfo
         "#]],
-    )
+    );
 }
 
 #[test]
@@ -886,7 +886,7 @@ info2 = providers.result[1]()
             167..186 "providers.result[1]": ProviderRawConstructor
             167..188 "providers.result[1]()": _
         "#]],
-    )
+    );
 }
 
 #[test]
@@ -923,7 +923,7 @@ def foo(foo, bar, baz):
             158..159 "0": Literal[0]
             154..160 "bar[0]": Unknown
         "#]],
-    )
+    );
 }
 
 #[test]
@@ -1158,7 +1158,7 @@ fn test_tuple_assignments() {
 
             73..83 Argument of type "tuple[Literal["abc"], Literal[1]]" cannot be assigned to parameter of type "string | tuple[string, ...]"
         "#]],
-    )
+    );
 }
 
 #[test]
@@ -1247,7 +1247,7 @@ def foo(*nums):
             59..60 `start`, `stop`, and `step` operands must be integers or `None`
             176..181 Cannot slice expression of type "dict[Unknown, Unknown]"
         "#]],
-    )
+    );
 }
 
 #[test]
@@ -2326,7 +2326,7 @@ def f():
 
             42..43 "x" is possibly unbound
         "#]],
-    )
+    );
 }
 
 #[test]
@@ -2663,17 +2663,23 @@ fn test_scl_and_vendor_api_context() {
     );
     let sema = crate::Semantics::new(&db);
     let scl_scope = sema.scope_for_module(scl_file);
-    assert!(!scl_scope
-        .resolve_name(&crate::Name::from_str("len"))
-        .is_empty());
-    assert!(scl_scope
-        .resolve_name(&crate::Name::from_str("rule"))
-        .is_empty());
+    assert!(
+        !scl_scope
+            .resolve_name(&crate::Name::from_str("len"))
+            .is_empty()
+    );
+    assert!(
+        scl_scope
+            .resolve_name(&crate::Name::from_str("rule"))
+            .is_empty()
+    );
 
     let vendor_scope = sema.scope_for_module(vendor_file);
-    assert!(vendor_scope
-        .resolve_name(&crate::Name::from_str("rule"))
-        .is_empty());
+    assert!(
+        vendor_scope
+            .resolve_name(&crate::Name::from_str("rule"))
+            .is_empty()
+    );
 }
 
 #[test]
@@ -3126,11 +3132,17 @@ def compound_and_alias(srcs = None, copts = [], deps = [], extra_srcs = [], cond
     };
 
     assert_eq!(
-        find_fn("kernel_cc_library").ty(&db).display(&db).to_string(),
+        find_fn("kernel_cc_library")
+            .ty(&db)
+            .display(&db)
+            .to_string(),
         "def kernel_cc_library(name: string, srcs: list[Label] = [], hdrs: list[Label] = [], copts: list[string] = [], deps: list[Label] = [], tags: list[string] = [], features: list[string] = [], **kwargs) -> None"
     );
     assert_eq!(
-        find_fn("compound_and_alias").ty(&db).display(&db).to_string(),
+        find_fn("compound_and_alias")
+            .ty(&db)
+            .display(&db)
+            .to_string(),
         "def compound_and_alias(srcs: list[Label] | None = None, copts: list[string] = [], deps: list[Label] = [], extra_srcs: list[Label] = [], cond: bool = False, unknown_base: list[string] | None = None) -> None"
     );
 }

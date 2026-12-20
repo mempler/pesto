@@ -83,12 +83,12 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn eat(&mut self, kind: SyntaxKind) -> bool {
-        if !self.at(kind) {
-            false
-        } else {
+        if self.at(kind) {
             self.push_event(StepEvent::Token { kind });
             self.pos += 1;
             true
+        } else {
+            false
         }
     }
 

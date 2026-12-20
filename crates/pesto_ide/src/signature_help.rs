@@ -3,15 +3,15 @@ use std::fmt::Write;
 use pesto_common::Db as _;
 use pesto_hir::DisplayWithDb;
 use pesto_hir::Semantics;
+use pesto_syntax::T;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::Direction;
 use pesto_syntax::ast::{self};
-use pesto_syntax::T;
 
-use crate::hover::format::format_doc_markdown;
-use crate::util::pick_best_token;
 use crate::Database;
 use crate::FilePosition;
+use crate::hover::format::format_doc_markdown;
+use crate::util::pick_best_token;
 
 const DEFAULT_ACTIVE_PARAMETER_INDEX: usize = 100;
 
@@ -126,7 +126,7 @@ pub(crate) fn signature_help(
     let active_arg = if ast::Arguments::can_cast(token.parent()?.kind()) {
         token
             .siblings_with_tokens(Direction::Prev)
-            .filter_map(|el| el.into_token())
+            .filter_map(pesto_syntax::SyntaxElement::into_token)
             .filter(|token| token.kind() == T![,])
             .count()
     } else {

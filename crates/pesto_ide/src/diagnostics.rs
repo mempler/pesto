@@ -3,14 +3,13 @@ use pesto_common::Diagnostic;
 use pesto_common::FileId;
 use pesto_hir::diagnostics_for_file;
 
+use crate::Database;
 use crate::build_diagnostics::build_diagnostics;
 use crate::module_diagnostics::module_diagnostics;
-use crate::Database;
 
 pub(crate) fn diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnostic> {
-    let file = match db.get_file(file_id) {
-        Some(file) => file,
-        None => return Vec::new(),
+    let Some(file) = db.get_file(file_id) else {
+        return Vec::new();
     };
 
     let diagnostics = db.gcx.with_tcx(db, |tcx| tcx.diagnostics_for_file(file));

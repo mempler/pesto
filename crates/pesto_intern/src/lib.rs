@@ -1,4 +1,4 @@
-//! Taken from https://github.com/rust-lang/rust-analyzer/blob/efc87092b3d9e350f12b87f5e3823bc44561ba9b/crates/intern/src/lib.rs
+//! Taken from <https://github.com/rust-lang/rust-analyzer/blob/efc87092b3d9e350f12b87f5e3823bc44561ba9b/crates/intern/src/lib.rs>
 //! Global `Arc`-based object interning infrastructure.
 //!
 //! Eventually this should probably be replaced with salsa-based interning.
@@ -139,7 +139,7 @@ impl Eq for Interned<str> {}
 impl<T: Internable + ?Sized> Hash for Interned<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         // NOTE: Cast disposes vtable pointer / slice/str length.
-        state.write_usize(Arc::as_ptr(&self.arc) as *const () as usize)
+        state.write_usize(Arc::as_ptr(&self.arc).cast::<()>() as usize);
     }
 }
 

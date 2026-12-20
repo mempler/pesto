@@ -1,8 +1,8 @@
 use std::fmt::Write;
 use std::str;
 
-use expect_test::expect;
 use expect_test::Expect;
+use expect_test::expect;
 
 use super::*;
 
@@ -11,13 +11,13 @@ fn test_unescape_string() {
     fn check(input: &str, raw: bool, expect: Expect) {
         let mut actual = String::new();
         unescape_string(input, raw, false, &mut |range, res| {
-            write!(&mut actual, "{:?} ", range).unwrap();
+            write!(&mut actual, "{range:?} ").unwrap();
             match res {
                 Ok(c) => {
-                    writeln!(&mut actual, "{:?}", c).unwrap();
+                    writeln!(&mut actual, "{c:?}").unwrap();
                 }
                 Err(err) => {
-                    writeln!(&mut actual, "{:?}", err).unwrap();
+                    writeln!(&mut actual, "{err:?}").unwrap();
                 }
             }
         });
@@ -68,17 +68,17 @@ fn test_unescape_byte_string() {
     fn check(input: &str, expect: Expect) {
         let mut actual = String::new();
         unescape_byte_string(input, &mut |range, res| {
-            write!(&mut actual, "{:?} ", range).unwrap();
+            write!(&mut actual, "{range:?} ").unwrap();
             match res {
                 Ok(b) => {
                     if let Ok(s) = str::from_utf8(b) {
-                        writeln!(&mut actual, "{:?}", s).unwrap();
+                        writeln!(&mut actual, "{s:?}").unwrap();
                     } else {
-                        writeln!(&mut actual, "{:x?}", b).unwrap();
+                        writeln!(&mut actual, "{b:x?}").unwrap();
                     }
                 }
                 Err(err) => {
-                    writeln!(&mut actual, "{:?}", err).unwrap();
+                    writeln!(&mut actual, "{err:?}").unwrap();
                 }
             }
         });

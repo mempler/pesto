@@ -1,9 +1,9 @@
 use anyhow::anyhow;
 use log::debug;
 use log::info;
+use pesto_bazel::Builtins;
 use pesto_bazel::client::BazelClient;
 use pesto_bazel::client::BazelInfo;
-use pesto_bazel::Builtins;
 
 use crate::server::load_bazel_build_language;
 
@@ -53,32 +53,32 @@ fn is_bzlmod_enabled(release: &str, starlark_semantics: &str) -> bool {
 }
 
 impl BazelContext {
-    pub(crate) fn new(client: &dyn BazelClient) -> anyhow::Result<BazelContext> {
+    pub(crate) fn new(client: &dyn BazelClient) -> anyhow::Result<Self> {
         let info = client
             .info()
-            .map_err(|err| anyhow!("failed to run `bazel info`: {}", err))?;
+            .map_err(|err| anyhow!("failed to run `bazel info`: {err}"))?;
 
-        info!("workspace root: {:?}", info.workspace);
+        info!("workspace root: {}", info.workspace.display());
         info!("workspace name: {:?}", info.workspace_name);
         info!("starlark-semantics: {:?}", info.starlark_semantics);
 
         // Check if bzlmod is enabled for the current workspace.
         let bzlmod_enabled = is_bzlmod_enabled(&info.release, &info.starlark_semantics);
-        info!("bzlmod_enabled = {}", bzlmod_enabled);
+        info!("bzlmod_enabled = {bzlmod_enabled}");
 
         // If bzlmod is enabled, we also need to check if the `bazel mod dump_repo_mapping` command is supported.
         if bzlmod_enabled {
             debug!("checking for `bazel mod dump_repo_mapping` capability");
             client
                 .dump_repo_mapping("")
-                .map_err(|err| anyhow!("failed to run `bazel mod dump_repo_mapping`: {}", err))?;
+                .map_err(|err| anyhow!("failed to run `bazel mod dump_repo_mapping`: {err}"))?;
         }
 
         debug!("fetching builtin rules via `bazel info build-language`");
         let rules = load_bazel_build_language(client)
-            .map_err(|err| anyhow!("failed to run `bazel info build-language`: {}", err))?;
+            .map_err(|err| anyhow!("failed to run `bazel info build-language`: {err}"))?;
 
-        Ok(BazelContext {
+        Ok(Self {
             info,
             rules,
             bzlmod_enabled,

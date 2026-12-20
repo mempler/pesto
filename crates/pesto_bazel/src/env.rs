@@ -3,10 +3,10 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::Builtins;
 use crate::builtin::Callable;
 use crate::builtin::Param;
 use crate::builtin::Value;
-use crate::Builtins;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct BuiltinsJson {
@@ -16,11 +16,7 @@ struct BuiltinsJson {
 impl From<BuiltinsJson> for Builtins {
     fn from(value: BuiltinsJson) -> Self {
         Self {
-            global: value
-                .builtins
-                .into_iter()
-                .map(|value| value.into())
-                .collect(),
+            global: value.builtins.into_iter().map(Into::into).collect(),
             ..Default::default()
         }
     }
@@ -35,7 +31,7 @@ struct ValueJson {
 
 impl From<ValueJson> for Value {
     fn from(val: ValueJson) -> Self {
-        Value {
+        Self {
             name: val.name,
             doc: val.doc,
             callable: val.callable.map(|callable| Callable {
@@ -125,6 +121,6 @@ pub fn make_missing_module_members() -> HashMap<String, Vec<Value>> {
     ))
     .expect("bug: invalid missingModuleFields.json")
     .into_iter()
-    .map(|(name, fields)| (name, fields.into_iter().map(|field| field.into()).collect()))
+    .map(|(name, fields)| (name, fields.into_iter().map(Into::into).collect()))
     .collect()
 }

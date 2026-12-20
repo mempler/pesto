@@ -20,11 +20,11 @@ const DEFAULT_BCR_URL: &str = "https://bcr.bazel.build";
 const BCR_GITHUB_TREE_URL: &str =
     "https://api.github.com/repos/bazelbuild/bazel-central-registry/git/trees/main:modules";
 
-const INDEX_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const INDEX_CACHE_TTL: Duration = Duration::from_hours(24);
 const INDEX_RETRY_BACKOFF: Duration = Duration::from_secs(60);
-const METADATA_MEM_OK_TTL: Duration = Duration::from_secs(15 * 60);
-const METADATA_MEM_MISS_TTL: Duration = Duration::from_secs(3 * 60);
-const METADATA_DISK_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const METADATA_MEM_OK_TTL: Duration = Duration::from_mins(15);
+const METADATA_MEM_MISS_TTL: Duration = Duration::from_mins(3);
+const METADATA_DISK_TTL: Duration = Duration::from_hours(6);
 
 pub const POPULAR_BCR_MODULES: &[&str] = &[
     "abseil-cpp",
@@ -128,7 +128,7 @@ fn compare_dotted(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Compares two Bzlmod versions according to Bazel's relaxed SemVer ordering.
+/// Compares two Bzlmod versions according to Bazel's relaxed `SemVer` ordering.
 pub fn compare_bzlmod_versions(a: &str, b: &str) -> Ordering {
     match (a.is_empty(), b.is_empty()) {
         (true, true) => return Ordering::Equal,
@@ -199,7 +199,7 @@ impl ModuleMetadata {
                     .iter()
                     .find(|v| !self.yanked_versions.contains_key(v.as_str()))
             })
-            .map(|s| s.as_str())
+            .map(String::as_str)
     }
 
     pub fn contains_version(&self, version: &str) -> bool {
@@ -207,7 +207,7 @@ impl ModuleMetadata {
     }
 
     pub fn yank_reason(&self, version: &str) -> Option<&str> {
-        self.yanked_versions.get(version).map(|s| s.as_str())
+        self.yanked_versions.get(version).map(String::as_str)
     }
 }
 
@@ -274,7 +274,7 @@ fn strip_repo_version_suffix(repo: &str) -> &str {
 pub fn normalize_extension_key(bzl_file: &str, ext_name: &str) -> String {
     if let Some((repo, rest)) = bzl_file.split_once("//") {
         let base = strip_repo_version_suffix(repo);
-        format!("{}//{rest}%{ext_name}", base)
+        format!("{base}//{rest}%{ext_name}")
     } else {
         format!("{bzl_file}%{ext_name}")
     }
@@ -296,7 +296,7 @@ fn index_extension_repo_specs(
         let insert_entry = |entry: &mut HashMap<String, Option<String>>| {
             let slot = entry.entry(name.clone()).or_insert_with(|| rule_id.clone());
             if slot.is_none() && rule_id.is_some() {
-                *slot = rule_id.clone();
+                slot.clone_from(&rule_id);
             }
         };
         insert_entry(map.entry(ext_key.to_string()).or_default());
@@ -333,20 +333,20 @@ pub fn parse_lockfile(contents: &str) -> anyhow::Result<LockfileInfo> {
                 let mut parts = rest.split('/');
                 if let (Some(name), Some(version), Some(file)) =
                     (parts.next(), parts.next(), parts.next())
+                    && !name.is_empty()
+                    && !version.is_empty()
                 {
-                    if !name.is_empty() && !version.is_empty() {
-                        known_modules_sets
-                            .entry(name.to_string())
-                            .or_default()
-                            .insert(version.to_string());
-                        if file == "source.json" {
-                            match resolved_versions.get(name) {
-                                Some(existing)
-                                    if compare_bzlmod_versions(existing, version)
-                                        != Ordering::Less => {}
-                                _ => {
-                                    resolved_versions.insert(name.to_string(), version.to_string());
-                                }
+                    known_modules_sets
+                        .entry(name.to_string())
+                        .or_default()
+                        .insert(version.to_string());
+                    if file == "source.json" {
+                        match resolved_versions.get(name) {
+                            Some(existing)
+                                if compare_bzlmod_versions(existing, version) != Ordering::Less => {
+                            }
+                            _ => {
+                                resolved_versions.insert(name.to_string(), version.to_string());
                             }
                         }
                     }
@@ -394,7 +394,7 @@ pub fn parse_lockfile(contents: &str) -> anyhow::Result<LockfileInfo> {
                                 let rule_id = spec
                                     .get("repoRuleId")
                                     .and_then(|v| v.as_str())
-                                    .map(|s| s.to_string());
+                                    .map(ToString::to_string);
                                 (name.clone(), rule_id)
                             }),
                         );
@@ -463,16 +463,17 @@ fn walk_mod_graph_node(
         if is_direct {
             entry.is_direct = true;
         }
-        if let Some(parent) = parent_key {
-            if parent != "<root>" && !entry.required_by.iter().any(|p| p == parent) {
-                entry.required_by.push(parent.to_string());
-            }
+        if let Some(parent) = parent_key
+            && parent != "<root>"
+            && !entry.required_by.iter().any(|p| p == parent)
+        {
+            entry.required_by.push(parent.to_string());
         }
     }
 
     let unexpanded = node
         .get("unexpanded")
-        .and_then(|v| v.as_bool())
+        .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     if unexpanded || (!is_root && !visited.insert(key.clone())) {
         return;
@@ -502,26 +503,26 @@ pub fn parse_mod_graph_json(
 }
 
 fn default_cache_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("pesto").join("bcr");
-        }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("pesto").join("bcr");
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            let home_path = PathBuf::from(home);
-            #[cfg(target_os = "macos")]
-            {
-                return home_path
-                    .join("Library")
-                    .join("Caches")
-                    .join("pesto")
-                    .join("bcr");
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                return home_path.join(".cache").join("pesto").join("bcr");
-            }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        let home_path = PathBuf::from(home);
+        #[cfg(target_os = "macos")]
+        {
+            return home_path
+                .join("Library")
+                .join("Caches")
+                .join("pesto")
+                .join("bcr");
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            return home_path.join(".cache").join("pesto").join("bcr");
         }
     }
     std::env::temp_dir().join("pesto-bcr-cache")
@@ -671,35 +672,33 @@ impl BcrClient {
         let Ok(contents) = fs::read_to_string(path) else {
             return;
         };
-        if let Ok(names) = serde_json::from_str::<Vec<String>>(&contents) {
-            if !names.is_empty() {
-                let mut state = self.module_index.write();
-                state.modules = names;
-                if is_fresh {
-                    state.remote_fetched_at = Some(Instant::now());
-                }
+        if let Ok(names) = serde_json::from_str::<Vec<String>>(&contents)
+            && !names.is_empty()
+        {
+            let mut state = self.module_index.write();
+            state.modules = names;
+            if is_fresh {
+                state.remote_fetched_at = Some(Instant::now());
             }
         }
     }
 
     fn save_disk_index(&self, names: &[String]) {
-        if fs::create_dir_all(&self.cache_dir).is_ok() {
-            if let Ok(json) = serde_json::to_string(names) {
-                let _ = fs::write(self.cache_dir.join("index.json"), json);
-            }
+        if fs::create_dir_all(&self.cache_dir).is_ok()
+            && let Ok(json) = serde_json::to_string(names)
+        {
+            let _ = fs::write(self.cache_dir.join("index.json"), json);
         }
     }
 
     pub fn refresh_local_state(&self, bazel_client: Option<&dyn BazelClient>) {
         self.reload_lockfile();
-        if let Some(client) = bazel_client {
-            if let Ok(bytes) = client.mod_graph() {
-                if let Ok(text) = std::str::from_utf8(&bytes) {
-                    if let Ok(graph) = parse_mod_graph_json(text) {
-                        *self.mod_graph.write() = graph;
-                    }
-                }
-            }
+        if let Some(client) = bazel_client
+            && let Ok(bytes) = client.mod_graph()
+            && let Ok(text) = std::str::from_utf8(&bytes)
+            && let Ok(graph) = parse_mod_graph_json(text)
+        {
+            *self.mod_graph.write() = graph;
         }
     }
 
@@ -733,14 +732,14 @@ impl BcrClient {
 
         // Scan any local file:// registries directly.
         for reg in &registries {
-            if let Some(dir) = reg.strip_prefix("file://") {
-                if let Ok(entries) = fs::read_dir(Path::new(dir).join("modules")) {
-                    for entry in entries.flatten() {
-                        if let Some(name) = entry.file_name().to_str() {
-                            if is_valid_module_name(name) {
-                                names.insert(name.to_string());
-                            }
-                        }
+            if let Some(dir) = reg.strip_prefix("file://")
+                && let Ok(entries) = fs::read_dir(Path::new(dir).join("modules"))
+            {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str()
+                        && is_valid_module_name(name)
+                    {
+                        names.insert(name.to_string());
                     }
                 }
             }
@@ -753,8 +752,8 @@ impl BcrClient {
         if need_fetch {
             // Check if another process already populated a fresh disk index.
             let disk_path = self.cache_dir.join("index.json");
-            let loaded_fresh_disk = if is_file_fresh(&disk_path, INDEX_CACHE_TTL) {
-                fs::read_to_string(&disk_path)
+            let loaded_fresh_disk = is_file_fresh(&disk_path, INDEX_CACHE_TTL)
+                && fs::read_to_string(&disk_path)
                     .ok()
                     .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
                     .filter(|v| !v.is_empty())
@@ -764,33 +763,28 @@ impl BcrClient {
                         }
                         remote_fetched_at = Some(Instant::now());
                     })
-                    .is_some()
-            } else {
-                false
-            };
+                    .is_some();
 
             if !loaded_fresh_disk {
                 last_attempt_at = Some(Instant::now());
-                if let Some(body) = fetch_url_curl(BCR_GITHUB_TREE_URL, 3, 10) {
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
-                        if let Some(tree) = val.get("tree").and_then(|v| v.as_array()) {
-                            let mut remote_names = Vec::new();
-                            for item in tree {
-                                if item.get("type").and_then(|v| v.as_str()) == Some("tree") {
-                                    if let Some(path) = item.get("path").and_then(|v| v.as_str()) {
-                                        if is_valid_module_name(path) {
-                                            names.insert(path.to_string());
-                                            remote_names.push(path.to_string());
-                                        }
-                                    }
-                                }
-                            }
-                            if !remote_names.is_empty() {
-                                remote_names.sort();
-                                self.save_disk_index(&remote_names);
-                                remote_fetched_at = Some(Instant::now());
-                            }
+                if let Some(body) = fetch_url_curl(BCR_GITHUB_TREE_URL, 3, 10)
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&body)
+                    && let Some(tree) = val.get("tree").and_then(|v| v.as_array())
+                {
+                    let mut remote_names = Vec::new();
+                    for item in tree {
+                        if item.get("type").and_then(|v| v.as_str()) == Some("tree")
+                            && let Some(path) = item.get("path").and_then(|v| v.as_str())
+                            && is_valid_module_name(path)
+                        {
+                            names.insert(path.to_string());
+                            remote_names.push(path.to_string());
                         }
+                    }
+                    if !remote_names.is_empty() {
+                        remote_names.sort();
+                        self.save_disk_index(&remote_names);
+                        remote_fetched_at = Some(Instant::now());
                     }
                 }
             }
@@ -799,7 +793,7 @@ impl BcrClient {
         let mut sorted: Vec<String> = names.into_iter().collect();
         sorted.sort();
         let mut state = self.module_index.write();
-        state.modules = sorted.clone();
+        state.modules.clone_from(&sorted);
         state.remote_fetched_at = remote_fetched_at;
         state.last_attempt_at = last_attempt_at;
         sorted
@@ -867,10 +861,10 @@ impl BcrClient {
 
     fn write_disk_metadata(&self, meta: &ModuleMetadata) {
         let dir = self.cache_dir.join("modules");
-        if fs::create_dir_all(&dir).is_ok() {
-            if let Ok(json) = serde_json::to_string(meta) {
-                let _ = fs::write(dir.join(format!("{}.json", meta.name)), json);
-            }
+        if fs::create_dir_all(&dir).is_ok()
+            && let Ok(json) = serde_json::to_string(meta)
+        {
+            let _ = fs::write(dir.join(format!("{}.json", meta.name)), json);
         }
     }
 
@@ -927,13 +921,13 @@ impl BcrClient {
                     .join("modules")
                     .join(name)
                     .join("metadata.json");
-                if let Ok(contents) = fs::read_to_string(meta_path) {
-                    if let Ok(meta) = parse_bcr_metadata_json(name, &contents) {
-                        self.metadata_cache
-                            .write()
-                            .insert(name.to_string(), (Instant::now(), Some(meta.clone())));
-                        return Some(self.merge_lockfile_yanked(name, meta));
-                    }
+                if let Ok(contents) = fs::read_to_string(meta_path)
+                    && let Ok(meta) = parse_bcr_metadata_json(name, &contents)
+                {
+                    self.metadata_cache
+                        .write()
+                        .insert(name.to_string(), (Instant::now(), Some(meta.clone())));
+                    return Some(self.merge_lockfile_yanked(name, meta));
                 }
             }
         }
@@ -944,14 +938,14 @@ impl BcrClient {
                     continue;
                 }
                 let url = format!("{}/modules/{name}/metadata.json", reg.trim_end_matches('/'));
-                if let Some(body) = fetch_url_curl(&url, 2, 4) {
-                    if let Ok(meta) = parse_bcr_metadata_json(name, &body) {
-                        self.write_disk_metadata(&meta);
-                        self.metadata_cache
-                            .write()
-                            .insert(name.to_string(), (Instant::now(), Some(meta.clone())));
-                        return Some(self.merge_lockfile_yanked(name, meta));
-                    }
+                if let Some(body) = fetch_url_curl(&url, 2, 4)
+                    && let Ok(meta) = parse_bcr_metadata_json(name, &body)
+                {
+                    self.write_disk_metadata(&meta);
+                    self.metadata_cache
+                        .write()
+                        .insert(name.to_string(), (Instant::now(), Some(meta.clone())));
+                    return Some(self.merge_lockfile_yanked(name, meta));
                 }
             }
             // Negative-cache only when network fetch was actually attempted.
@@ -1111,13 +1105,13 @@ mod tests {
         assert_eq!(
             info.resolved_versions
                 .get("bazel_skylib")
-                .map(|s| s.as_str()),
+                .map(String::as_str),
             Some("1.9.2")
         );
         assert_eq!(
             info.selected_yanked_versions
                 .get("bazel_skylib@1.8.2")
-                .map(|s| s.as_str()),
+                .map(String::as_str),
             Some("use 1.9.2")
         );
         assert_eq!(
@@ -1179,9 +1173,7 @@ mod tests {
 
     #[test]
     fn test_local_file_registry_fetch() {
-        let base = std::env::var_os("TEST_TMPDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+        let base = std::env::var_os("TEST_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
         let root = base.join(format!("pesto_bcr_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let ws = root.join("ws");
@@ -1213,9 +1205,7 @@ mod tests {
 
     #[test]
     fn test_refresh_module_index_preserves_disk_index() {
-        let base = std::env::var_os("TEST_TMPDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+        let base = std::env::var_os("TEST_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
         let root = base.join(format!("pesto_bcr_preserve_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let ws = root.join("ws");

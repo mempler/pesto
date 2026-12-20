@@ -6,8 +6,6 @@ use std::time::Duration;
 
 use pesto_bazel::debug_client::read_delimited_message;
 use pesto_bazel::debug_client::write_delimited_message;
-use pesto_bazel::starlark_debugging::debug_event;
-use pesto_bazel::starlark_debugging::debug_request;
 use pesto_bazel::starlark_debugging::ContinueExecutionResponse;
 use pesto_bazel::starlark_debugging::DebugEvent;
 use pesto_bazel::starlark_debugging::DebugRequest;
@@ -26,8 +24,10 @@ use pesto_bazel::starlark_debugging::Stepping;
 use pesto_bazel::starlark_debugging::ThreadContinuedEvent;
 use pesto_bazel::starlark_debugging::ThreadPausedEvent;
 use pesto_bazel::starlark_debugging::Value as StarlarkValue;
-use serde_json::json;
+use pesto_bazel::starlark_debugging::debug_event;
+use pesto_bazel::starlark_debugging::debug_request;
 use serde_json::Value;
+use serde_json::json;
 
 use crate::dap::protocol::read_dap_message;
 use crate::dap::protocol::write_dap_message;

@@ -79,7 +79,7 @@ pub(crate) enum Event {
     Task(Task),
 }
 
-pub fn process_connection(
+pub(crate) fn process_connection(
     connection: Connection,
     args: ServerCommand,
     initialize_params: InitializeParams,
@@ -96,10 +96,10 @@ pub fn process_connection(
 impl Server {
     pub(crate) fn run(mut self) -> anyhow::Result<()> {
         while let Some(event) = self.next_event() {
-            if let Event::Message(lsp_server::Message::Request(ref req)) = event {
-                if self.connection.handle_shutdown(req)? {
-                    return Ok(());
-                }
+            if let Event::Message(lsp_server::Message::Request(ref req)) = event
+                && self.connection.handle_shutdown(req)?
+            {
+                return Ok(());
             }
 
             self.handle_event(event)?;
@@ -133,7 +133,7 @@ impl Server {
                     self.handle_task(task);
                 }
             }
-        };
+        }
 
         if !self.pending_repos.is_empty() && !self.is_fetching_repos {
             self.fetch_bazel_external_repos();
@@ -163,12 +163,11 @@ impl Server {
         for file_id in changed_file_ids {
             let document_manager = self.document_manager.read();
             // Only send diagnostics for currently open editors.
-            let version = match document_manager
+            let Some(DocumentSource::Editor(version)) = document_manager
                 .get(file_id)
                 .map(|document| document.source)
-            {
-                Some(DocumentSource::Editor(version)) => version,
-                _ => continue,
+            else {
+                continue;
             };
             let diagnostics = self
                 .diagnostics_manager
@@ -199,9 +198,8 @@ impl Server {
 
             // Query the database for diagnostics for each file and convert them to an LSP-compatible format.
             for file_id in file_ids {
-                let diagnostics = match collect_diagnostics(&snapshot, file_id) {
-                    Some(diagnositcs) => diagnositcs,
-                    None => continue,
+                let Some(diagnostics) = collect_diagnostics(&snapshot, file_id) else {
+                    continue;
                 };
                 res.push((file_id, diagnostics));
             }
@@ -436,7 +434,7 @@ impl Server {
                         "Bazel configuration recovered".to_string()
                     }
                     Err(err) => {
-                        log::error!("failed to re-initialize Bazel context: {}", err);
+                        log::error!("failed to re-initialize Bazel context: {err}");
                         "Bazel re-initialization failed".to_string()
                     }
                 };
@@ -488,7 +486,7 @@ fn collect_diagnostics(
     // Convert the diagnostics. This includes translating text offsets into `(line, column)` format.
     let mut out = diagnostics
         .into_iter()
-        .flat_map(|diagnostic| convert::lsp_diagnostic_from_native(diagnostic, line_index))
+        .filter_map(|diagnostic| convert::lsp_diagnostic_from_native(diagnostic, line_index))
         .collect::<Vec<_>>();
     out.extend(collect_buildifier_diagnostics(snapshot, file_id));
     Some(out)
@@ -577,26 +575,26 @@ fn parse_buildifier_warnings(json: &str) -> Vec<lsp_types::Diagnostic> {
             let start_line = w
                 .get("start")
                 .and_then(|s| s.get("line"))
-                .and_then(|v| v.as_u64())
+                .and_then(serde_json::Value::as_u64)
                 .unwrap_or(1)
                 .saturating_sub(1) as u32;
             let start_col = w
                 .get("start")
                 .and_then(|s| s.get("column"))
-                .and_then(|v| v.as_u64())
+                .and_then(serde_json::Value::as_u64)
                 .unwrap_or(1)
                 .saturating_sub(1) as u32;
             let end_line = w
                 .get("end")
                 .and_then(|s| s.get("line"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or((start_line + 1) as u64)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_else(|| u64::from(start_line + 1))
                 .saturating_sub(1) as u32;
             let end_col = w
                 .get("end")
                 .and_then(|s| s.get("column"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or((start_col + 1) as u64)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_else(|| u64::from(start_col + 1))
                 .saturating_sub(1) as u32;
             let code = w
                 .get("category")

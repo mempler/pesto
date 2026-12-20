@@ -1,16 +1,16 @@
 use std::mem;
 
-use pesto_lexer::unescape::unescape_byte_string;
-use pesto_lexer::unescape::unescape_string;
-use pesto_lexer::unescape::EscapeError;
 use pesto_lexer::LiteralKind;
 use pesto_lexer::Token;
 use pesto_lexer::TokenKind;
+use pesto_lexer::unescape::EscapeError;
+use pesto_lexer::unescape::unescape_byte_string;
+use pesto_lexer::unescape::unescape_string;
 
-use crate::step::Step;
-use crate::syntax_kind::SyntaxKind;
 use crate::Input;
 use crate::Output;
+use crate::step::Step;
+use crate::syntax_kind::SyntaxKind;
 
 pub enum StrStep<'a> {
     Start {
@@ -87,7 +87,7 @@ impl<'a> StrWithTokens<'a> {
                 .token_kinds
                 .iter()
                 .filter(|kind| !kind.is_trivia_token())
-                .cloned()
+                .copied()
                 .collect(),
         }
     }
@@ -115,7 +115,7 @@ impl<'a> StrWithTokens<'a> {
         match builder.state {
             BuilderState::PendingFinish => {
                 builder.eat_trivia_tokens();
-                (builder.sink)(StrStep::Finish)
+                (builder.sink)(StrStep::Finish);
             }
             BuilderState::Init | BuilderState::Normal => unreachable!(),
         }
@@ -275,7 +275,7 @@ impl Builder<'_, '_> {
             BuilderState::PendingFinish => (self.sink)(StrStep::Finish),
         }
         self.eat_trivia_tokens();
-        (self.sink)(StrStep::Start { kind })
+        (self.sink)(StrStep::Start { kind });
     }
 
     fn finish(&mut self) {
@@ -293,14 +293,14 @@ impl Builder<'_, '_> {
             BuilderState::PendingFinish => (self.sink)(StrStep::Finish),
         }
         self.eat_trivia_tokens();
-        self.do_token(kind)
+        self.do_token(kind);
     }
 
     fn error(&mut self, message: String) {
         (self.sink)(StrStep::Error {
             message,
             pos: self.pos,
-        })
+        });
     }
 
     fn eat_trivia_tokens(&mut self) {

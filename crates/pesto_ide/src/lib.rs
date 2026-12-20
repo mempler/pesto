@@ -3,13 +3,13 @@ use std::panic;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
+use pesto_bazel::APIContext;
+use pesto_bazel::Builtins;
 use pesto_bazel::bzlmod::GeneratedRepoSpec;
 use pesto_bazel::bzlmod::ModuleMetadata;
 use pesto_bazel::bzlmod::ResolvedModuleVersion;
-use pesto_bazel::APIContext;
-use pesto_bazel::Builtins;
 use pesto_common::Db;
 use pesto_common::Diagnostic;
 use pesto_common::File;
@@ -55,9 +55,9 @@ pub use crate::hover::Markup;
 pub use crate::inlay_hints::InlayHint;
 pub use crate::inlay_hints::InlayHintKind;
 pub use crate::selection_range::SelectionRange;
-pub use crate::semantic_tokens::semantic_token_modifier;
 pub use crate::semantic_tokens::SemanticToken;
 pub use crate::semantic_tokens::SemanticTokenType;
+pub use crate::semantic_tokens::semantic_token_modifier;
 pub use crate::signature_help::ParameterInfo;
 pub use crate::signature_help::SignatureHelp;
 pub use crate::signature_help::SignatureInfo;
@@ -104,13 +104,14 @@ pub(crate) struct Database {
     loader: Arc<dyn FileLoader>,
     gcx: Arc<GlobalContext>,
     prelude_file: Option<FileId>,
+    #[allow(clippy::rc_buffer)]
     all_workspace_targets: Arc<Vec<String>>,
     module_registry: Arc<dyn ModuleRegistry>,
 }
 
 impl Database {
     fn apply_file_changes(&mut self, changes: Vec<(FileId, FileChange)>) {
-        let gcx = self.gcx.clone();
+        let gcx = Arc::clone(&self.gcx);
         let _guard = gcx.cancel();
         for (file_id, change) in changes {
             match change {
@@ -127,22 +128,22 @@ impl Database {
 
 impl salsa::Database for Database {}
 
-impl salsa::ParallelDatabase for Database {
+impl ParallelDatabase for Database {
     fn snapshot(&self) -> salsa::Snapshot<Self> {
-        salsa::Snapshot::new(Database {
+        salsa::Snapshot::new(Self {
             builtin_defs: self.builtin_defs,
-            files: self.files.clone(),
-            gcx: self.gcx.clone(),
-            loader: self.loader.clone(),
+            files: Arc::clone(&self.files),
+            gcx: Arc::clone(&self.gcx),
+            loader: Arc::clone(&self.loader),
             storage: self.storage.snapshot(),
             prelude_file: self.prelude_file,
-            all_workspace_targets: self.all_workspace_targets.clone(),
+            all_workspace_targets: Arc::clone(&self.all_workspace_targets),
             module_registry: Arc::clone(&self.module_registry),
         })
     }
 }
 
-impl pesto_common::Db for Database {
+impl Db for Database {
     fn create_file(&mut self, file_id: FileId, info: FileInfo, contents: String) -> File {
         let file = File::new(self, file_id, info, contents);
         self.files.insert(file_id, file);
@@ -156,9 +157,8 @@ impl pesto_common::Db for Database {
     }
 
     fn load_file(&self, path: &str, from: FileId) -> anyhow::Result<Option<File>> {
-        let res = match self.loader.load_file(path, from)? {
-            Some(res) => res,
-            None => return Ok(None),
+        let Some(res) = self.loader.load_file(path, from)? else {
+            return Ok(None);
         };
         Ok(Some(match self.files.entry(res.file_id) {
             Entry::Occupied(entry) => *entry.get(),
@@ -184,9 +184,8 @@ impl pesto_common::Db for Database {
     }
 
     fn resolve_path(&self, path: &str, from: FileId) -> anyhow::Result<Option<ResolvedPath>> {
-        let mut resolved_path = match self.loader.resolve_path(path, from)? {
-            Some(resolved_path) => resolved_path,
-            None => return Ok(None),
+        let Some(mut resolved_path) = self.loader.resolve_path(path, from)? else {
+            return Ok(None);
         };
 
         if let ResolvedPath::BuildTarget {
@@ -194,18 +193,17 @@ impl pesto_common::Db for Database {
             ref mut contents,
             ..
         } = resolved_path
+            && let Entry::Vacant(entry) = self.files.entry(build_file)
         {
-            if let Entry::Vacant(entry) = self.files.entry(build_file) {
-                entry.insert(File::new(
-                    self,
-                    build_file,
-                    FileInfo {
-                        api_context: APIContext::Build,
-                        is_external: false,
-                    },
-                    contents.take().unwrap_or_default(),
-                ));
-            }
+            entry.insert(File::new(
+                self,
+                build_file,
+                FileInfo {
+                    api_context: APIContext::Build,
+                    is_external: false,
+                },
+                contents.take().unwrap_or_default(),
+            ));
         }
 
         Ok(Some(resolved_path))
@@ -240,7 +238,7 @@ impl pesto_hir::Db for Database {
     }
 
     fn set_bazel_prelude_file(&mut self, file_id: FileId) {
-        self.prelude_file = Some(file_id)
+        self.prelude_file = Some(file_id);
     }
 
     fn get_bazel_prelude_file(&self) -> Option<FileId> {
@@ -248,7 +246,7 @@ impl pesto_hir::Db for Database {
     }
 
     fn set_all_workspace_targets(&mut self, targets: Vec<String>) {
-        self.all_workspace_targets = Arc::new(targets)
+        self.all_workspace_targets = Arc::new(targets);
     }
 
     fn get_all_workspace_targets(&self) -> Arc<Vec<String>> {
@@ -276,12 +274,12 @@ pub struct Change {
 impl Change {
     pub fn create_file(&mut self, file_id: FileId, info: FileInfo, contents: String) {
         self.changed_files
-            .push((file_id, FileChange::Create { info, contents }))
+            .push((file_id, FileChange::Create { info, contents }));
     }
 
     pub fn update_file(&mut self, file_id: FileId, contents: String) {
         self.changed_files
-            .push((file_id, FileChange::Update { contents }))
+            .push((file_id, FileChange::Update { contents }));
     }
 }
 
@@ -333,21 +331,22 @@ impl Analysis {
     }
 
     #[cfg(test)]
-    pub(crate) fn new_for_test() -> (Analysis, Arc<SimpleFileLoader>) {
+    pub(crate) fn new_for_test() -> (Self, Arc<SimpleFileLoader>) {
         Self::new_for_test_with_options(Default::default())
     }
 
     #[cfg(test)]
     pub(crate) fn new_for_test_with_options(
         options: InferenceOptions,
-    ) -> (Analysis, Arc<SimpleFileLoader>) {
+    ) -> (Self, Arc<SimpleFileLoader>) {
         let loader = Arc::new(SimpleFileLoader::default());
-        let analysis = Analysis::new(loader.clone(), options);
+        let loader_copy = Arc::clone(&loader);
+        let analysis = Self::new(loader_copy, options);
         (analysis, loader)
     }
 
     #[cfg(test)]
-    pub(crate) fn from_single_file_fixture(fixture: &str) -> (Analysis, Fixture) {
+    pub(crate) fn from_single_file_fixture(fixture: &str) -> (Self, Fixture) {
         let (mut analysis, loader) = Self::new_for_test();
         let (fixture, _) = Fixture::from_single_file(&mut analysis.db, fixture);
         loader.add_files_from_fixture(&analysis.db, &fixture);
@@ -518,7 +517,7 @@ impl AnalysisSnapshot {
     where
         F: FnOnce(&'a Database) -> T + panic::UnwindSafe,
     {
-        pesto_hir::Cancelled::catch(|| f(&self.db))
+        Cancelled::catch(|| f(&self.db))
     }
 }
 
@@ -653,7 +652,7 @@ impl ModuleRegistry for FakeModuleRegistry {
     }
 }
 
-/// Simple implementation of [`FileLoader`] backed by a HashMap.
+/// Simple implementation of [`FileLoader`] backed by a `HashMap`.
 /// Mainly used for tests.
 #[cfg(test)]
 #[derive(Default)]

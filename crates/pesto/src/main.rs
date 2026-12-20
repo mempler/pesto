@@ -61,18 +61,20 @@ fn main() -> anyhow::Result<()> {
         Some(Commands::Check(cmd)) => cmd.run(),
         Some(Commands::Server(cmd)) => cmd.run(),
         Some(Commands::Dap(cmd)) => cmd.run(),
-        Some(Commands::Version) => run_version(),
+        Some(Commands::Version) => {
+            run_version();
+            Ok(())
+        }
         None => ServerCommand::default().run(),
     }
 }
 
-fn run_version() -> anyhow::Result<()> {
+fn run_version() {
     println!("pesto version: v{}", get_version());
-    Ok(())
 }
 
 fn make_trigger_characters(chars: &[char]) -> Vec<String> {
-    chars.iter().map(|c| c.to_string()).collect()
+    chars.iter().map(ToString::to_string).collect()
 }
 
 fn get_version() -> &'static str {

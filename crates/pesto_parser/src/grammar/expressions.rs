@@ -1,10 +1,8 @@
+use crate::SyntaxKind;
+use crate::T;
 use crate::grammar::*;
 use crate::marker::CompletedMarker;
 use crate::marker::Marker;
-use crate::Parser;
-use crate::SyntaxKind;
-use crate::SyntaxKindSet;
-use crate::T;
 
 /// Set of all tokens that can start a primary expression.
 pub(crate) const PRIMARY_EXPR_START: SyntaxKindSet = SyntaxKindSet::new(&[
@@ -37,9 +35,9 @@ pub(crate) const EXPR_START: SyntaxKindSet = PRIMARY_EXPR_START.union(SyntaxKind
 
 /// Grammar: `BinaryExpr = Test {Binop Test} .`
 pub(crate) fn binary_expr(
-    p: &mut Parser,
+    p: &mut Parser<'_>,
     tokens: &[SyntaxKind],
-    next: fn(&mut Parser) -> Option<CompletedMarker>,
+    next: fn(&mut Parser<'_>) -> Option<CompletedMarker>,
 ) -> Option<CompletedMarker> {
     let mut m = next(p)?;
 
@@ -54,12 +52,12 @@ pub(crate) fn binary_expr(
 }
 
 /// Grammar: `Test = IfExpr | PrimaryExpr | UnaryExpr | BinaryExpr | LambdaExpr .`
-pub(crate) fn test(p: &mut Parser) -> Option<CompletedMarker> {
+pub(crate) fn test(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     if_expr(p)
 }
 
 /// Grammar: `IfExpr = Test 'if' Test 'else' Test .`
-fn if_expr(p: &mut Parser) -> Option<CompletedMarker> {
+fn if_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     let mut completed_marker = or_expr(p)?;
     if !p.at(T![if]) {
         return Some(completed_marker);
@@ -75,15 +73,15 @@ fn if_expr(p: &mut Parser) -> Option<CompletedMarker> {
     Some(m.complete(p, IF_EXPR))
 }
 
-fn or_expr(p: &mut Parser) -> Option<CompletedMarker> {
+fn or_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     binary_expr(p, &[T![or]], and_expr)
 }
 
-fn and_expr(p: &mut Parser) -> Option<CompletedMarker> {
+fn and_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     binary_expr(p, &[T![and]], comparison_expr)
 }
 
-fn comparison_expr(p: &mut Parser) -> Option<CompletedMarker> {
+fn comparison_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     const COMP_TOKENS: &[SyntaxKind] = &[T![==], T![!=], T![<], T![>], T![<=], T![>=], T![in]];
     let mut m = bitwise_or_expr(p)?;
 
@@ -107,32 +105,32 @@ fn comparison_expr(p: &mut Parser) -> Option<CompletedMarker> {
     Some(m)
 }
 
-fn bitwise_or_expr(p: &mut Parser) -> Option<CompletedMarker> {
+fn bitwise_or_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     binary_expr(p, &[T![|]], bitwise_xor_expr)
 }
 
-fn bitwise_xor_expr(p: &mut Parser) -> Option<CompletedMarker> {
+fn bitwise_xor_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     binary_expr(p, &[T![^]], bitwise_and_expr)
 }
 
-fn bitwise_and_expr(p: &mut Parser) -> Option<CompletedMarker> {
+fn bitwise_and_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     binary_expr(p, &[T![&]], shift_expr)
 }
 
-fn shift_expr(p: &mut Parser) -> Option<CompletedMarker> {
+fn shift_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     binary_expr(p, &[T![<<], T![>>]], term_expr)
 }
 
-fn term_expr(p: &mut Parser) -> Option<CompletedMarker> {
+fn term_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     binary_expr(p, &[T![+], T![-]], factor_expr)
 }
 
-fn factor_expr(p: &mut Parser) -> Option<CompletedMarker> {
+fn factor_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     binary_expr(p, &[T![*], T![/], T!["//"], T![%]], unary_expr)
 }
 
 /// Grammar: `UnaryExpr = '+' Test | '-' Test | '~' Test | 'not' Test .`
-fn unary_expr(p: &mut Parser) -> Option<CompletedMarker> {
+fn unary_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     if [T![+], T![-], T![~], T![not]].contains(&p.current()) {
         let m = p.start();
         p.bump_any();
@@ -143,7 +141,7 @@ fn unary_expr(p: &mut Parser) -> Option<CompletedMarker> {
 }
 
 /// Parses a function call, subscript expression, or member access.
-pub(crate) fn primary_expr(p: &mut Parser) -> Option<CompletedMarker> {
+pub(crate) fn primary_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     let mut m = operand_expr(p)?;
 
     loop {
@@ -154,12 +152,12 @@ pub(crate) fn primary_expr(p: &mut Parser) -> Option<CompletedMarker> {
             _ => return Some(m),
         };
         let pred = m.precede(p);
-        m = next(p, pred)
+        m = next(p, pred);
     }
 }
 
 /// Grammar: `CallSuffix  = '(' [Arguments [',']] ')' .`
-fn call_expr(p: &mut Parser, m: Marker) -> CompletedMarker {
+fn call_expr(p: &mut Parser<'_>, m: Marker) -> CompletedMarker {
     let arguments_marker = p.start();
     p.bump(T!['(']);
     if ARGUMENT_START.contains(p.current()) {
@@ -175,7 +173,7 @@ fn call_expr(p: &mut Parser, m: Marker) -> CompletedMarker {
 }
 
 /// Grammar: `DotSuffix = '.' identifier .`
-fn dot_expr(p: &mut Parser, m: Marker) -> CompletedMarker {
+fn dot_expr(p: &mut Parser<'_>, m: Marker) -> CompletedMarker {
     // test test_dot_expr_full
     // a.b
     p.bump(T![.]);
@@ -187,7 +185,7 @@ fn dot_expr(p: &mut Parser, m: Marker) -> CompletedMarker {
     m.complete(p, DOT_EXPR)
 }
 
-fn slice_or_index_expr(p: &mut Parser, m: Marker) -> CompletedMarker {
+fn slice_or_index_expr(p: &mut Parser<'_>, m: Marker) -> CompletedMarker {
     let mut kind = INDEX_EXPR;
     p.bump(T!['[']);
     if p.eat(T![']']) {
@@ -213,7 +211,7 @@ fn slice_or_index_expr(p: &mut Parser, m: Marker) -> CompletedMarker {
 }
 
 /// Grammar: `Operand = identifier | int | float | string | bytes | ListExpr | ListComp | DictExpr | DictComp | '(' [Expression [',']] ')' .`
-fn operand_expr(p: &mut Parser) -> Option<CompletedMarker> {
+fn operand_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     Some(match p.current() {
         INT | FLOAT | STRING | BYTES | T![True] | T![False] | T![None] => {
             let m = p.start();
@@ -236,7 +234,7 @@ fn operand_expr(p: &mut Parser) -> Option<CompletedMarker> {
 }
 
 /// Grammar: `LambdaExpr = 'lambda' [Parameters] ':' Test .`
-fn lambda_expr(p: &mut Parser) -> CompletedMarker {
+fn lambda_expr(p: &mut Parser<'_>) -> CompletedMarker {
     let m = p.start();
     p.bump(T![lambda]);
     if p.at_kinds(PARAMETER_START) {
@@ -253,7 +251,10 @@ fn lambda_expr(p: &mut Parser) -> CompletedMarker {
 }
 
 /// Grammar: `Expression = Test {',' Test} .`
-pub(crate) fn tuple_or_paren_expr(p: &mut Parser, is_enclosed_in_parens: bool) -> CompletedMarker {
+pub(crate) fn tuple_or_paren_expr(
+    p: &mut Parser<'_>,
+    is_enclosed_in_parens: bool,
+) -> CompletedMarker {
     let m = p.start();
 
     if is_enclosed_in_parens {
@@ -301,7 +302,7 @@ pub(crate) fn tuple_or_paren_expr(p: &mut Parser, is_enclosed_in_parens: bool) -
 }
 
 /// Grammar: `ListExpr = '[' [Expression [',']] ']' . ListComp = '[' Test {CompClause} ']'.`
-fn list_expr_or_comp(p: &mut Parser) -> CompletedMarker {
+fn list_expr_or_comp(p: &mut Parser<'_>) -> CompletedMarker {
     let m = p.start();
     let mut kind = LIST_EXPR;
     p.bump(T!['[']);
@@ -330,7 +331,7 @@ fn list_expr_or_comp(p: &mut Parser) -> CompletedMarker {
 }
 
 /// Grammar: `DictExpr = '{' [Entries [',']] '}' . DictComp = '{' Entry {CompClause} '}' .`
-fn dict_expr_or_comp(p: &mut Parser) -> CompletedMarker {
+fn dict_expr_or_comp(p: &mut Parser<'_>) -> CompletedMarker {
     let m = p.start();
     let mut kind = DICT_EXPR;
     p.bump(T!['{']);
@@ -358,7 +359,7 @@ fn dict_expr_or_comp(p: &mut Parser) -> CompletedMarker {
     m.complete(p, kind)
 }
 
-fn comp_clauses(p: &mut Parser) {
+fn comp_clauses(p: &mut Parser<'_>) {
     loop {
         match p.current() {
             T![for] => {
@@ -389,18 +390,18 @@ fn comp_clauses(p: &mut Parser) {
     }
 }
 
-fn entry(p: &mut Parser) {
+fn entry(p: &mut Parser<'_>) {
     let m = p.start();
     test(p);
-    if !p.eat(T![:]) {
-        p.error_recover_until("Expected \":\"", STMT_RECOVERY);
-    } else {
+    if p.eat(T![:]) {
         test(p);
+    } else {
+        p.error_recover_until("Expected \":\"", STMT_RECOVERY);
     }
     m.complete(p, DICT_ENTRY);
 }
 
-pub(crate) fn name_ref(p: &mut Parser) -> Option<CompletedMarker> {
+pub(crate) fn name_ref(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     if p.at(T![ident]) {
         let m = p.start();
         p.eat(T![ident]);
@@ -409,7 +410,7 @@ pub(crate) fn name_ref(p: &mut Parser) -> Option<CompletedMarker> {
     None
 }
 
-pub(crate) fn name(p: &mut Parser) -> Option<CompletedMarker> {
+pub(crate) fn name(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     if p.at(T![ident]) {
         let m = p.start();
         p.eat(T![ident]);

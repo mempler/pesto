@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 
 use pesto_bazel::APIContext;
-use pesto_common::parse;
 use pesto_common::Db as _;
 use pesto_common::Diagnostic;
 use pesto_common::DiagnosticTag;
@@ -9,12 +8,13 @@ use pesto_common::FileId;
 use pesto_common::FileInfo;
 use pesto_common::FileRange;
 use pesto_common::Severity;
+use pesto_common::parse;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstToken;
 use pesto_syntax::ast::{self};
 
-use crate::build_targets;
 use crate::Database;
+use crate::build_targets;
 
 const DEDUP_ATTRS: &[&str] = &[
     "deps",
@@ -111,7 +111,7 @@ pub(crate) fn build_diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnosti
 
                 if check_dedup && !seen_entries.insert(value.to_string()) {
                     diags.push(Diagnostic {
-                        message: format!("Duplicate entry \"{}\" in \"{}\"", value, attr_name),
+                        message: format!("Duplicate entry \"{value}\" in \"{attr_name}\""),
                         severity: Severity::Warning,
                         range: FileRange {
                             file_id,
@@ -121,21 +121,17 @@ pub(crate) fn build_diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnosti
                     });
                 }
 
-                if check_vis {
-                    if let Some((target_pkg, target_name)) =
+                if check_vis
+                    && let Some((target_pkg, target_name)) =
                         build_targets::parse_workspace_label(&value, &current_pkg)
-                    {
-                        if target_pkg != current_pkg {
-                            if let Some((_, vis)) = build_targets::find_target_in_workspace(
-                                db,
-                                &target_pkg,
-                                &target_name,
-                            ) {
-                                if !build_targets::is_visible_to(&target_pkg, &vis, &current_pkg) {
-                                    diags.push(Diagnostic {
+                    && target_pkg != current_pkg
+                    && let Some((_, vis)) =
+                        build_targets::find_target_in_workspace(db, &target_pkg, &target_name)
+                    && !build_targets::is_visible_to(&target_pkg, &vis, &current_pkg)
+                {
+                    diags.push(Diagnostic {
                                         message: format!(
-                                            "Target \"//{}:{}\" is not visible from package \"//{}\"",
-                                            target_pkg, target_name, current_pkg
+                                            "Target \"//{target_pkg}:{target_name}\" is not visible from package \"//{current_pkg}\""
                                         ),
                                         severity: Severity::Warning,
                                         range: FileRange {
@@ -144,10 +140,6 @@ pub(crate) fn build_diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnosti
                                         },
                                         tags: None,
                                     });
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -186,12 +178,16 @@ rust_binary(
         );
         loader.add_files_from_fixture(&analysis.db, &fixture);
         let diags = analysis.snapshot().diagnostics(build_id).unwrap();
-        assert!(diags
-            .iter()
-            .any(|d| d.message == "Duplicate target name \"dup\""));
-        assert!(diags
-            .iter()
-            .any(|d| d.message == "Duplicate entry \":dup\" in \"deps\""));
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message == "Duplicate target name \"dup\"")
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message == "Duplicate entry \":dup\" in \"deps\"")
+        );
     }
 
     #[test]

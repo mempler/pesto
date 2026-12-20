@@ -1,11 +1,11 @@
 use pesto_common::Db as _;
 use pesto_common::FileId;
 
-use crate::document_symbols::document_symbols;
-use crate::document_symbols::DocumentSymbol;
-use crate::document_symbols::SymbolKind;
 use crate::Database;
 use crate::Location;
+use crate::document_symbols::DocumentSymbol;
+use crate::document_symbols::SymbolKind;
+use crate::document_symbols::document_symbols;
 
 const MAX_WORKSPACE_SYMBOLS: usize = 256;
 

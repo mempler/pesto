@@ -4,9 +4,9 @@ use pesto_hir::Name;
 use pesto_hir::ScopeDef;
 use pesto_hir::Semantics;
 use pesto_hir::Type;
+use pesto_syntax::TextRange;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::{self};
-use pesto_syntax::TextRange;
 
 use crate::Database;
 
@@ -90,10 +90,10 @@ pub(crate) fn semantic_tokens(
 
     for node in root.descendants() {
         let node_range = node.text_range();
-        if let Some(filter) = range {
-            if node_range.end() < filter.start() || node_range.start() > filter.end() {
-                continue;
-            }
+        if let Some(filter) = range
+            && (node_range.end() < filter.start() || node_range.start() > filter.end())
+        {
+            continue;
         }
 
         if let Some(name) = ast::Name::cast(node.clone()) {
@@ -105,10 +105,10 @@ pub(crate) fn semantic_tokens(
             };
             let name_str = name_tok.text();
             let tok_range = name.syntax().text_range();
-            if let Some(filter) = range {
-                if tok_range.end() < filter.start() || tok_range.start() > filter.end() {
-                    continue;
-                }
+            if let Some(filter) = range
+                && (tok_range.end() < filter.start() || tok_range.start() > filter.end())
+            {
+                continue;
             }
 
             if ast::DefStmt::can_cast(parent.kind()) {
@@ -128,11 +128,10 @@ pub(crate) fn semantic_tokens(
                     let (token_type, mut modifiers) = sema
                         .resolve_load_item(file, &ast::LoadItem::Aliased(aliased))
                         .and_then(|item| sema.def_for_load_item(&item))
-                        .map(|def| {
+                        .map_or((SemanticTokenType::Variable, 0), |def| {
                             let ty = def.ty(db);
                             classify_type_and_def(name_str, &def, &ty)
-                        })
-                        .unwrap_or((SemanticTokenType::Variable, 0));
+                        });
                     modifiers |= semantic_token_modifier::DECLARATION;
                     tokens.push(SemanticToken {
                         range: tok_range,
@@ -141,9 +140,9 @@ pub(crate) fn semantic_tokens(
                     });
                 }
             } else if let Some(dot) = ast::DotExpr::cast(parent.clone()) {
-                let token_type = sema
-                    .type_of_expr(file, &ast::Expression::Dot(dot))
-                    .map(|ty| {
+                let token_type = sema.type_of_expr(file, &ast::Expression::Dot(dot)).map_or(
+                    SemanticTokenType::Property,
+                    |ty| {
                         if ty.is_provider() {
                             SemanticTokenType::Type
                         } else if ty.is_macro_or_rule() || ty.is_subrule() {
@@ -153,8 +152,8 @@ pub(crate) fn semantic_tokens(
                         } else {
                             SemanticTokenType::Property
                         }
-                    })
-                    .unwrap_or(SemanticTokenType::Property);
+                    },
+                );
                 tokens.push(SemanticToken {
                     range: tok_range,
                     token_type,
@@ -169,10 +168,10 @@ pub(crate) fn semantic_tokens(
             }
         } else if let Some(name_ref) = ast::NameRef::cast(node) {
             let tok_range = name_ref.syntax().text_range();
-            if let Some(filter) = range {
-                if tok_range.end() < filter.start() || tok_range.start() > filter.end() {
-                    continue;
-                }
+            if let Some(filter) = range
+                && (tok_range.end() < filter.start() || tok_range.start() > filter.end())
+            {
+                continue;
             }
             let Some(name_tok) = name_ref.name() else {
                 continue;
@@ -213,8 +212,8 @@ pub(crate) fn semantic_tokens(
 
 #[cfg(test)]
 mod tests {
-    use super::semantic_token_modifier;
     use super::SemanticTokenType;
+    use super::semantic_token_modifier;
     use crate::Analysis;
 
     #[test]

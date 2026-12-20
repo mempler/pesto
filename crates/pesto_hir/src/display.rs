@@ -2,21 +2,21 @@ use std::fmt::Display;
 use std::fmt::Write;
 use std::fmt::{self};
 
+use crate::Db;
+use crate::Name;
+use crate::Ty;
+use crate::Type;
 use crate::def::Param as HirDefParam;
 use crate::module;
+use crate::typeck::Protocol;
+use crate::typeck::RuleKind;
+use crate::typeck::Tuple;
+use crate::typeck::TyKind;
 use crate::typeck::builtins::BuiltinFunctionParam;
 use crate::typeck::format_param_default;
 use crate::typeck::intrinsics::IntrinsicFunctionParam;
 use crate::typeck::resolve_builtin_type_ref_opt;
 use crate::typeck::try_with_tcx;
-use crate::typeck::Protocol;
-use crate::typeck::RuleKind;
-use crate::typeck::Tuple;
-use crate::typeck::TyKind;
-use crate::Db;
-use crate::Name;
-use crate::Ty;
-use crate::Type;
 
 pub trait DisplayWithDb {
     fn fmt(&self, db: &dyn Db, f: &mut fmt::Formatter<'_>) -> fmt::Result;
@@ -32,9 +32,9 @@ pub trait DisplayWithDb {
     }
 }
 
-pub fn delimited<D: DisplayWithDb>(
+pub(crate) fn delimited<D: DisplayWithDb>(
     db: &dyn Db,
-    f: &mut fmt::Formatter,
+    f: &mut fmt::Formatter<'_>,
     args: &[D],
     delimiter: &str,
 ) -> fmt::Result {
@@ -54,7 +54,8 @@ pub struct DisplayWithDbWrapper<'a, T: DisplayWithDb + ?Sized> {
     alt: bool,
 }
 
-impl<'a, T: DisplayWithDb> DisplayWithDbWrapper<'a, T> {
+impl<T: DisplayWithDb> DisplayWithDbWrapper<'_, T> {
+    #[must_use]
     pub fn alt(self) -> Self {
         Self {
             db: self.db,
@@ -64,7 +65,7 @@ impl<'a, T: DisplayWithDb> DisplayWithDbWrapper<'a, T> {
     }
 }
 
-impl<'a, T: DisplayWithDb> fmt::Display for DisplayWithDbWrapper<'a, T> {
+impl<T: DisplayWithDb> Display for DisplayWithDbWrapper<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.alt {
             self.item.fmt_alt(self.db, f)
@@ -75,7 +76,7 @@ impl<'a, T: DisplayWithDb> fmt::Display for DisplayWithDbWrapper<'a, T> {
 }
 
 impl DisplayWithDb for Ty {
-    fn fmt(&self, db: &dyn Db, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
+    fn fmt(&self, db: &dyn Db, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
         self.kind().fmt(db, f)
     }
 
@@ -85,48 +86,48 @@ impl DisplayWithDb for Ty {
 }
 
 impl DisplayWithDb for Type {
-    fn fmt(&self, db: &dyn Db, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, db: &dyn Db, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.ty.fmt(db, f)
     }
 
-    fn fmt_alt(&self, db: &dyn Db, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt_alt(&self, db: &dyn Db, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.ty.fmt_alt(db, f)
     }
 }
 
 impl DisplayWithDb for TyKind {
-    fn fmt(&self, db: &dyn Db, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, db: &dyn Db, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let text = match self {
-            TyKind::Unbound => "Unbound",
-            TyKind::Unknown => "Unknown",
-            TyKind::Any => "Any",
-            TyKind::Never => "Never",
-            TyKind::None => "None",
-            TyKind::Bool(Some(b)) => {
+            Self::Unbound => "Unbound",
+            Self::Unknown => "Unknown",
+            Self::Any => "Any",
+            Self::Never => "Never",
+            Self::None => "None",
+            Self::Bool(Some(b)) => {
                 f.write_str("Literal[")?;
                 f.write_str(if *b { "True" } else { "False" })?;
                 return f.write_char(']');
             }
-            TyKind::Bool(None) => "bool",
-            TyKind::Int(Some(x)) => return write!(f, "Literal[{}]", x),
-            TyKind::Int(None) => "int",
-            TyKind::Float => "float",
-            TyKind::String(Some(s)) => return write!(f, "Literal[{:?}]", s.value(db)),
-            TyKind::String(None) => "string",
-            TyKind::StringElems => "string.elems",
-            TyKind::Bytes => "bytes",
-            TyKind::BytesElems => "bytes.elems",
-            TyKind::List(ty) => {
+            Self::Bool(None) => "bool",
+            Self::Int(Some(x)) => return write!(f, "Literal[{x}]"),
+            Self::Int(None) => "int",
+            Self::Float => "float",
+            Self::String(Some(s)) => return write!(f, "Literal[{:?}]", s.value(db)),
+            Self::String(None) => "string",
+            Self::StringElems => "string.elems",
+            Self::Bytes => "bytes",
+            Self::BytesElems => "bytes.elems",
+            Self::List(ty) => {
                 f.write_str("list[")?;
                 ty.fmt(db, f)?;
                 return f.write_char(']');
             }
-            TyKind::Depset(ty) => {
+            Self::Depset(ty) => {
                 f.write_str("depset[")?;
                 ty.fmt(db, f)?;
                 return f.write_char(']');
             }
-            TyKind::Tuple(tuple) => {
+            Self::Tuple(tuple) => {
                 f.write_str("tuple[")?;
                 match tuple {
                     Tuple::Simple(tys) => {
@@ -139,15 +140,15 @@ impl DisplayWithDb for TyKind {
                 }
                 return f.write_char(']');
             }
-            TyKind::Dict(key_ty, value_ty, _) => {
+            Self::Dict(key_ty, value_ty, _) => {
                 f.write_str("dict[")?;
                 key_ty.fmt(db, f)?;
                 f.write_str(", ")?;
                 value_ty.fmt(db, f)?;
                 return f.write_char(']');
             }
-            TyKind::Range => "range",
-            TyKind::Function(def) => {
+            Self::Range => "range",
+            Self::Function(def) => {
                 let file = def.func().file(db);
                 let module = module(db, file);
                 let param_ids = def.func().params(db);
@@ -187,13 +188,12 @@ impl DisplayWithDb for TyKind {
                                 f.write_str(": ")?;
                                 param_ty.fmt(db, f)?;
                             }
-                            if let Some(default_expr) = default {
-                                if let Some(default_str) =
+                            if let Some(default_expr) = default
+                                && let Some(default_str) =
                                     format_param_default(db, file, *default_expr)
-                                {
-                                    f.write_str(" = ")?;
-                                    f.write_str(&default_str)?;
-                                }
+                            {
+                                f.write_str(" = ")?;
+                                f.write_str(&default_str)?;
                             }
                         }
                         HirDefParam::ArgsList { name, type_ref, .. } => {
@@ -201,7 +201,7 @@ impl DisplayWithDb for TyKind {
                             if !name.is_missing() {
                                 f.write_str(name.as_str())?;
                                 let elem_ty = match param_ty.kind() {
-                                    TyKind::Tuple(Tuple::Variable(ty)) => ty,
+                                    Self::Tuple(Tuple::Variable(ty)) => ty,
                                     _ => param_ty,
                                 };
                                 if type_ref.is_some() || !elem_ty.is_unknown() {
@@ -215,7 +215,7 @@ impl DisplayWithDb for TyKind {
                             if !name.is_missing() {
                                 f.write_str(name.as_str())?;
                                 let val_ty = match param_ty.kind() {
-                                    TyKind::Dict(_, ty, _) => ty,
+                                    Self::Dict(_, ty, _) => ty,
                                     _ => param_ty,
                                 };
                                 if type_ref.is_some() || !val_ty.is_unknown() {
@@ -229,7 +229,7 @@ impl DisplayWithDb for TyKind {
                 f.write_str(") -> ")?;
                 return ret_ty.fmt(db, f);
             }
-            TyKind::IntrinsicFunction(func, subst) => {
+            Self::IntrinsicFunction(func, subst) => {
                 write!(f, "def {}(", func.name(db).as_str())?;
                 for (i, param) in func.params(db).iter().enumerate() {
                     if i > 0 {
@@ -237,7 +237,7 @@ impl DisplayWithDb for TyKind {
                     }
                     match param {
                         IntrinsicFunctionParam::Positional { ty, optional } => {
-                            write!(f, "x{}: ", i)?;
+                            write!(f, "x{i}: ")?;
                             ty.substitute(&subst.args).fmt(db, f)?;
                             if *optional {
                                 f.write_str(" = None")?;
@@ -261,7 +261,7 @@ impl DisplayWithDb for TyKind {
                 f.write_str(") -> ")?;
                 return func.ret_ty(db).substitute(&subst.args).fmt(db, f);
             }
-            TyKind::BuiltinFunction(func) => {
+            Self::BuiltinFunction(func) => {
                 write!(f, "def {}(", func.name(db).as_str())?;
                 for (i, param) in func.params(db).iter().enumerate() {
                     if i > 0 {
@@ -305,9 +305,9 @@ impl DisplayWithDb for TyKind {
                 f.write_str(") -> ")?;
                 return func.ret_type_ref(db).fmt(f);
             }
-            TyKind::BuiltinType(ty, _) => return f.write_str(ty.name(db).as_str()),
-            TyKind::BoundVar(index) => return write!(f, "'{}", index),
-            TyKind::Protocol(proto) => {
+            Self::BuiltinType(ty, _) => return f.write_str(ty.name(db).as_str()),
+            Self::BoundVar(index) => return write!(f, "'{index}"),
+            Self::Protocol(proto) => {
                 let (name, ty) = match proto {
                     Protocol::Iterable(ty) => ("Iterable", ty),
                     Protocol::Sequence(ty) => ("Sequence", ty),
@@ -315,41 +315,41 @@ impl DisplayWithDb for TyKind {
                 };
                 return write!(f, "{}[{}]", name, ty.display(db).alt());
             }
-            TyKind::Union(tys) => {
+            Self::Union(tys) => {
                 return delimited(db, f, tys, " | ");
             }
-            TyKind::Struct(_) => "struct",
-            TyKind::Attribute(_) => "Attribute",
-            TyKind::Rule(rule) => match rule.kind {
+            Self::Struct(_) => "struct",
+            Self::Attribute(_) => "Attribute",
+            Self::Rule(rule) => match rule.kind {
                 RuleKind::Build => "rule",
                 RuleKind::Repository => "repository_rule",
             },
-            TyKind::Provider(provider) => {
+            Self::Provider(provider) => {
                 return write!(
                     f,
                     "Provider[{}]",
                     provider.name(db).map_or("_", Name::as_str)
                 );
             }
-            TyKind::ProviderInstance(provider) => provider.name(db).map_or("_", Name::as_str),
-            TyKind::ProviderRawConstructor(_, _) => "ProviderRawConstructor",
-            TyKind::TagClass(_) => "tag_class",
-            TyKind::ModuleExtension(_) => "module_extension",
-            TyKind::ModuleExtensionProxy(_) => "module_extension_proxy",
-            TyKind::Tag(_) => "tag",
-            TyKind::Target => "Target",
-            TyKind::Macro(_) => "macro",
-            TyKind::Aspect(_) => "Aspect",
-            TyKind::Subrule(_) => "Subrule",
+            Self::ProviderInstance(provider) => provider.name(db).map_or("_", Name::as_str),
+            Self::ProviderRawConstructor(_, _) => "ProviderRawConstructor",
+            Self::TagClass(_) => "tag_class",
+            Self::ModuleExtension(_) => "module_extension",
+            Self::ModuleExtensionProxy(_) => "module_extension_proxy",
+            Self::Tag(_) => "tag",
+            Self::Target => "Target",
+            Self::Macro(_) => "macro",
+            Self::Aspect(_) => "Aspect",
+            Self::Subrule(_) => "Subrule",
         };
 
         f.write_str(text)
     }
 
-    fn fmt_alt(&self, db: &dyn Db, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt_alt(&self, db: &dyn Db, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TyKind::Function(_) => f.write_str("function"),
-            TyKind::IntrinsicFunction(_, _) | TyKind::BuiltinFunction(_) => {
+            Self::Function(_) => f.write_str("function"),
+            Self::IntrinsicFunction(_, _) | Self::BuiltinFunction(_) => {
                 f.write_str("builtin_function_or_method")
             }
             _ => self.fmt(db, f),

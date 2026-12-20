@@ -102,9 +102,8 @@ impl BazelClient for BazelCLI {
         let mut workspace = None;
         let mut workspace_name = None;
         for line in output.lines() {
-            let (key, value) = match line.split_once(": ") {
-                Some(pair) => pair,
-                None => continue,
+            let Some((key, value)) = line.split_once(": ") else {
+                continue;
             };
             match key {
                 "execution_root" => {
@@ -167,7 +166,7 @@ impl BazelClient for BazelCLI {
     }
 
     fn null_query_external_repo_targets(&self, repo: &str) -> anyhow::Result<()> {
-        self.run_command(["query", "--keep_going", &format!("@@{}//...", repo)])?;
+        self.run_command(["query", "--keep_going", &format!("@@{repo}//...")])?;
         Ok(())
     }
 
@@ -191,13 +190,13 @@ impl BazelClient for BazelCLI {
         let output = self.run_command(["query", "kind('.* rule', ...)"])?;
         let targets = str::from_utf8(&output)?
             .lines()
-            .map(|line| line.to_string())
+            .map(ToString::to_string)
             .collect();
         Ok(targets)
     }
 
     fn fetch_repo(&self, repo: &str) -> anyhow::Result<()> {
-        self.run_command(["fetch", "--repo", &format!("@@{}", repo)])?;
+        self.run_command(["fetch", "--repo", &format!("@@{repo}")])?;
         Ok(())
     }
 
@@ -207,7 +206,7 @@ impl BazelClient for BazelCLI {
         let mut mappings = Deserializer::from_str(&json).into_iter::<HashMap<String, String>>();
         Ok(mappings
             .next()
-            .ok_or_else(|| anyhow!("missing repo mapping for repository: {:?}", repo))??)
+            .ok_or_else(|| anyhow!("missing repo mapping for repository: {repo:?}"))??)
     }
 
     fn mod_graph(&self) -> anyhow::Result<Vec<u8>> {

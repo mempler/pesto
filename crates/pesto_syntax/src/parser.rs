@@ -1,16 +1,16 @@
 use std::marker::PhantomData;
 
-use pesto_parser::parse;
-use pesto_parser::parse_type_list;
 use pesto_parser::StrStep;
 use pesto_parser::StrWithTokens;
 use pesto_parser::SyntaxKind::*;
-use rowan::ast::AstNode;
+use pesto_parser::parse;
+use pesto_parser::parse_type_list;
 use rowan::GreenNode;
 use rowan::GreenNodeBuilder;
 use rowan::Language;
 use rowan::TextRange;
 use rowan::TextSize;
+use rowan::ast::AstNode;
 
 use crate::LineIndex;
 use crate::Module;
@@ -34,7 +34,7 @@ pub struct ParseTree<T> {
 
 impl<T> ParseTree<T> {
     fn new(green: GreenNode) -> Self {
-        ParseTree {
+        Self {
             green,
             _ty: PhantomData,
         }
@@ -95,7 +95,7 @@ pub fn parse_module(input: &str, errors_sink: &mut dyn FnMut(SyntaxError)) -> Pa
 }
 
 fn build_type_comment(
-    builder: &mut GreenNodeBuilder,
+    builder: &mut GreenNodeBuilder<'_>,
     text: &str,
     text_start: usize,
     errors_sink: &mut dyn FnMut(SyntaxError),
@@ -115,7 +115,7 @@ fn build_type_comment(
         StrStep::Start { kind } => builder.start_node(StarlarkLanguage::kind_to_raw(kind)),
         StrStep::Finish => builder.finish_node(),
         StrStep::Token { kind, text, .. } => {
-            builder.token(StarlarkLanguage::kind_to_raw(kind), text)
+            builder.token(StarlarkLanguage::kind_to_raw(kind), text);
         }
         StrStep::Error { message, pos } => {
             let offset = ((text_start + TYPE_COMMENT_PREFIX_STR.len()) as u32
@@ -124,14 +124,14 @@ fn build_type_comment(
             errors_sink(SyntaxError {
                 message,
                 range: TextRange::new(offset, offset),
-            })
+            });
         }
     });
 
     builder.finish_node();
 }
 
-fn add_lexer_errors(str_with_tokens: &StrWithTokens, errors_sink: &mut dyn FnMut(SyntaxError)) {
+fn add_lexer_errors(str_with_tokens: &StrWithTokens<'_>, errors_sink: &mut dyn FnMut(SyntaxError)) {
     for lexer_error in str_with_tokens.lexer_errors() {
         errors_sink(SyntaxError {
             message: lexer_error.message.to_string(),

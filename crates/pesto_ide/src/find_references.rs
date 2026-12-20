@@ -1,25 +1,25 @@
 use memchr::memmem::Finder;
-use pesto_common::parse;
 use pesto_common::Db;
 use pesto_common::File;
 use pesto_common::FileId;
+use pesto_common::parse;
 use pesto_hir::Name;
 use pesto_hir::ScopeDef;
 use pesto_hir::Semantics;
+use pesto_syntax::SyntaxNode;
+use pesto_syntax::T;
+use pesto_syntax::TextRange;
+use pesto_syntax::TextSize;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstToken;
 use pesto_syntax::ast::{self};
 use pesto_syntax::match_ast;
-use pesto_syntax::SyntaxNode;
-use pesto_syntax::TextRange;
-use pesto_syntax::TextSize;
-use pesto_syntax::T;
 
-use crate::build_targets;
-use crate::util::pick_best_token;
 use crate::Database;
 use crate::FilePosition;
 use crate::Location;
+use crate::build_targets;
+use crate::util::pick_best_token;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OccurrenceKind {
@@ -53,7 +53,7 @@ struct FindReferencesHandler<'a> {
     occurrences: Vec<SymbolOccurrence>,
 }
 
-impl<'a> FindReferencesHandler<'a> {
+impl FindReferencesHandler<'_> {
     fn handle(mut self) -> Vec<SymbolOccurrence> {
         let name = self.name.clone();
         let finder = Finder::new(name.as_str());
@@ -132,23 +132,22 @@ impl<'a> FindReferencesHandler<'a> {
                     kind: OccurrenceKind::Ident,
                 });
             }
-        } else if let Some(aliased) = ast::AliasedLoadItem::cast(parent) {
-            if aliased
+        } else if let Some(aliased) = ast::AliasedLoadItem::cast(parent)
+            && aliased
                 .alias()
                 .is_some_and(|alias| alias.syntax() == node.syntax())
+        {
+            let load_item = ast::LoadItem::Aliased(aliased);
+            if let Some(resolved) = self.sema.resolve_load_item(self.file, &load_item)
+                && self.defs.contains(&ScopeDef::LoadItem(resolved))
             {
-                let load_item = ast::LoadItem::Aliased(aliased);
-                if let Some(resolved) = self.sema.resolve_load_item(self.file, &load_item) {
-                    if self.defs.contains(&ScopeDef::LoadItem(resolved)) {
-                        self.occurrences.push(SymbolOccurrence {
-                            file_id: self.file.id(self.sema.db),
-                            range: node.syntax().text_range(),
-                            is_write: true,
-                            is_declaration: true,
-                            kind: OccurrenceKind::Ident,
-                        });
-                    }
-                }
+                self.occurrences.push(SymbolOccurrence {
+                    file_id: self.file.id(self.sema.db),
+                    range: node.syntax().text_range(),
+                    is_write: true,
+                    is_declaration: true,
+                    kind: OccurrenceKind::Ident,
+                });
             }
         }
     }
@@ -184,7 +183,7 @@ impl<'a> FindReferencesHandler<'a> {
                 .parent()
                 .and_then(ast::AssignStmt::cast)
                 .is_some();
-        for def in scope.resolve_name(&self.name).into_iter() {
+        for def in scope.resolve_name(&self.name) {
             if self.defs.contains(&def) {
                 self.occurrences.push(SymbolOccurrence {
                     file_id: self.file.id(self.sema.db),
@@ -232,7 +231,7 @@ fn is_renamable_def(def: &ScopeDef) -> bool {
     }
 }
 
-fn is_exported_in_file(sema: &Semantics, file: File, name: &Name, defs: &[ScopeDef]) -> bool {
+fn is_exported_in_file(sema: &Semantics<'_>, file: File, name: &Name, defs: &[ScopeDef]) -> bool {
     if name.as_str().starts_with('_') {
         return false;
     }
@@ -243,7 +242,7 @@ fn is_exported_in_file(sema: &Semantics, file: File, name: &Name, defs: &[ScopeD
 
 fn collect_cross_file_occurrences(
     db: &Database,
-    sema: &Semantics,
+    sema: &Semantics<'_>,
     def_file: File,
     symbol_name: &Name,
     include_aliased_local_refs: bool,
@@ -313,19 +312,17 @@ fn collect_cross_file_occurrences(
                                 },
                             });
                         }
-                        if include_aliased_local_refs {
-                            if let Some(alias_node) = aliased.alias() {
-                                let alias_name = Name::from_ast_name(alias_node);
-                                let local_occs = FindReferencesHandler {
-                                    sema,
-                                    file: other_file,
-                                    name: alias_name,
-                                    defs: vec![ScopeDef::LoadItem(resolved)],
-                                    occurrences: vec![],
-                                }
-                                .handle();
-                                out.extend(local_occs);
+                        if include_aliased_local_refs && let Some(alias_node) = aliased.alias() {
+                            let alias_name = Name::from_ast_name(alias_node);
+                            let local_occs = FindReferencesHandler {
+                                sema,
+                                file: other_file,
+                                name: alias_name,
+                                defs: vec![ScopeDef::LoadItem(resolved)],
+                                occurrences: vec![],
                             }
+                            .handle();
+                            out.extend(local_occs);
                         }
                     }
                 }
@@ -414,39 +411,37 @@ pub(crate) fn find_symbol_occurrences(
 
     // If cross-file is requested and cursor is on a load item (or ref to one), follow it
     // back to its defining file when possible.
-    if cross_file && is_load_item_origin {
-        if let Some(ScopeDef::LoadItem(load_item)) =
+    if cross_file
+        && is_load_item_origin
+        && let Some(ScopeDef::LoadItem(load_item)) =
             defs.iter().find(|d| matches!(d, ScopeDef::LoadItem(_)))
-        {
-            if let Some(origin_def) = sema.def_for_load_item(load_item) {
-                if let Some(ptr) = origin_def.syntax_node_ptr(db) {
-                    let origin_file = ptr.file;
-                    let origin_name = load_item.name(db);
-                    let mut occurrences = FindReferencesHandler {
-                        sema: &sema,
-                        file: origin_file,
-                        name: origin_name.clone(),
-                        defs: vec![origin_def],
-                        occurrences: vec![],
-                    }
-                    .handle();
-                    collect_cross_file_occurrences(
-                        db,
-                        &sema,
-                        origin_file,
-                        &origin_name,
-                        include_aliased_local_refs,
-                        &mut occurrences,
-                    );
-                    return Some(SymbolOccurrences {
-                        name: origin_name,
-                        target_range,
-                        is_local_load_rename: false,
-                        occurrences,
-                    });
-                }
-            }
+        && let Some(origin_def) = sema.def_for_load_item(load_item)
+        && let Some(ptr) = origin_def.syntax_node_ptr(db)
+    {
+        let origin_file = ptr.file;
+        let origin_name = load_item.name(db);
+        let mut occurrences = FindReferencesHandler {
+            sema: &sema,
+            file: origin_file,
+            name: origin_name.clone(),
+            defs: vec![origin_def],
+            occurrences: vec![],
         }
+        .handle();
+        collect_cross_file_occurrences(
+            db,
+            &sema,
+            origin_file,
+            &origin_name,
+            include_aliased_local_refs,
+            &mut occurrences,
+        );
+        return Some(SymbolOccurrences {
+            name: origin_name,
+            target_range,
+            is_local_load_rename: false,
+            occurrences,
+        });
     }
 
     let mut occurrences = FindReferencesHandler {
