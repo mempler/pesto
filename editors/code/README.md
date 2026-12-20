@@ -120,6 +120,7 @@ pnpm install
 pnpm run compile   # bundle dist/main.js with esbuild
 pnpm run test      # typecheck, eslint, and Node unit tests
 pnpm run package   # build .vsix via vsce (--no-dependencies)
+pnpm run vsix      # build optimized pesto binary (-c opt) and create .vsix
 ```
 
 With Bazel:

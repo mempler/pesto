@@ -66,6 +66,7 @@
     "test": "pnpm run typecheck && pnpm run lint && pnpm run build-tests && pnpm run test:unit",
     "vscode:prepublish": "pnpm run typecheck && node esbuild.mjs --production",
     "package": "vsce package --no-dependencies",
+    "vsix": "bazelisk run -c opt //editors/code:copy_pesto && pnpm run package",
     "build-ext": "bazelisk run //editors/code",
     "build-lsp": "bazelisk run //editors/code:copy_pesto",
     "build": "pnpm run build-lsp && pnpm run compile"
