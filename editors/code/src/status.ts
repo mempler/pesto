@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { BazelWorkspaceMode } from './bazel.js';
 import { BinarySource } from './binary.js';
-import { STARLARK_DOCUMENT_SELECTOR } from './util.js';
+import { PESTO_DOCUMENT_SELECTOR } from './util.js';
 
 export class StatusController implements vscode.Disposable {
   private readonly item: vscode.LanguageStatusItem;
@@ -9,7 +9,7 @@ export class StatusController implements vscode.Disposable {
   constructor() {
     this.item = vscode.languages.createLanguageStatusItem(
       'pesto.serverStatus',
-      STARLARK_DOCUMENT_SELECTOR,
+      PESTO_DOCUMENT_SELECTOR,
     );
     this.item.name = 'Pesto Language Server';
     this.setStarting();

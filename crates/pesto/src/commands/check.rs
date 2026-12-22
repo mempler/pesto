@@ -12,7 +12,9 @@ use annotate_snippets::Renderer;
 use annotate_snippets::Snippet;
 use anyhow::anyhow;
 use clap::Args;
+use crossbeam_channel::Receiver;
 use pesto_bazel::client::BazelCLI;
+use pesto_bazel::client::BazelClient;
 use pesto_bazel::client::BazelInfo;
 use pesto_common::Diagnostic;
 use pesto_common::FileId;
@@ -29,6 +31,7 @@ use crate::commands::InferenceOptions;
 use crate::document;
 use crate::document::DefaultFileLoader;
 use crate::document::PathInterner;
+use crate::event_loop::Task;
 use crate::server::BcrModuleRegistry;
 use crate::server::load_bazel_builtins;
 
@@ -36,6 +39,14 @@ use crate::server::load_bazel_builtins;
 pub(crate) struct CheckCommand {
     /// Paths to typecheck.
     pub(crate) paths: Vec<String>,
+
+    /// Path to the Bazel binary.
+    #[clap(long = "bazel_path", default_value = "bazel")]
+    pub(crate) bazel_path: PathBuf,
+
+    /// Disable automatic fetching of missing external repositories.
+    #[clap(long = "no_fetch", default_value_t = false)]
+    pub(crate) no_fetch: bool,
 
     /// Path to the Bazel output base.
     #[clap(long = "output_base")]
@@ -55,7 +66,7 @@ pub(crate) struct CheckCommand {
 
 impl CheckCommand {
     pub(crate) fn run(self) -> anyhow::Result<()> {
-        let bazel_client = Arc::new(BazelCLI::default());
+        let bazel_client: Arc<dyn BazelClient> = Arc::new(BazelCLI::new(self.bazel_path));
         let bazel_cx = BazelContext::new(&*bazel_client)
             .map_err(|err| anyhow!("failed to initialize Bazel context: {err}"))?;
         let mut builtins = load_bazel_builtins();
@@ -63,36 +74,43 @@ impl CheckCommand {
             let extra = crate::stubs::load_stub_builtins(&self.stub_paths);
             crate::stubs::merge_builtins(&mut builtins, extra);
         }
-        let (fetch_repo_sender, _) = crossbeam_channel::unbounded();
+        let (fetch_repo_sender, fetch_repo_receiver) = crossbeam_channel::unbounded();
         let interner = Arc::new(PathInterner::default());
-        let loader = DefaultFileLoader::new(
-            bazel_client,
+        let loader = Arc::new(DefaultFileLoader::new(
+            Arc::clone(&bazel_client),
             Arc::clone(&interner),
             bazel_cx.info.workspace.clone(),
             bazel_cx.info.workspace_name.clone(),
             bazel_cx.info.output_base.join("external"),
             fetch_repo_sender,
             bazel_cx.bzlmod_enabled,
-        );
+        ));
 
+        let loader_for_analysis = Arc::clone(&loader);
         let mut analysis = Analysis::new(
-            Arc::new(loader),
+            loader_for_analysis,
             pesto_ide::InferenceOptions {
                 infer_ctx_attributes: !self.inference_options.disable_infer_ctx_attributes,
-                use_code_flow_analysis: self.inference_options.use_code_flow_analysis,
+                use_code_flow_analysis: !self.inference_options.disable_code_flow_analysis,
                 ..Default::default()
             },
         );
 
         analysis.set_builtin_defs(builtins, bazel_cx.rules);
+        analysis.set_flag_catalog(bazel_cx.flag_catalog);
         let bcr_client = Arc::new(pesto_bazel::bzlmod::BcrClient::new(
             bazel_cx.info.workspace.clone(),
             false,
         ));
         analysis.set_module_registry(Arc::new(BcrModuleRegistry(bcr_client)));
 
-        let checker = Checker::new(
+        let mut checker = Checker::new(
             analysis,
+            bazel_client,
+            loader,
+            fetch_repo_receiver,
+            bazel_cx.bzlmod_enabled,
+            self.no_fetch,
             bazel_cx.info,
             interner,
             self.paths,
@@ -109,6 +127,11 @@ struct FileMetadata {
 
 struct Checker {
     analysis: Analysis,
+    bazel_client: Arc<dyn BazelClient>,
+    loader: Arc<DefaultFileLoader>,
+    fetch_repo_receiver: Receiver<Task>,
+    bzlmod_enabled: bool,
+    no_fetch: bool,
     bazel_info: BazelInfo,
     interner: Arc<PathInterner>,
     files: HashMap<FileId, FileMetadata>,
@@ -134,14 +157,23 @@ fn diagnostic_to_message<'a>(diagnostic: &'a Diagnostic, metadata: &'a FileMetad
 
 fn is_hidden(entry: &DirEntry) -> bool {
     entry.file_name().to_str().is_some_and(|s| {
+        if pesto_bazel::is_bazelrc_file_name(s) || pesto_bazel::is_bazeliskrc_file_name(s) {
+            return false;
+        }
         // Don't consider lone "." as a hidden entry.
         s.starts_with('.') && s != "."
     })
 }
 
 impl Checker {
+    #[expect(clippy::too_many_arguments)]
     fn new(
         analysis: Analysis,
+        bazel_client: Arc<dyn BazelClient>,
+        loader: Arc<DefaultFileLoader>,
+        fetch_repo_receiver: Receiver<Task>,
+        bzlmod_enabled: bool,
+        no_fetch: bool,
         bazel_info: BazelInfo,
         interner: Arc<PathInterner>,
         paths: Vec<String>,
@@ -149,6 +181,11 @@ impl Checker {
     ) -> anyhow::Result<Self> {
         let mut checker = Self {
             analysis,
+            bazel_client,
+            loader,
+            fetch_repo_receiver,
+            bzlmod_enabled,
+            no_fetch,
             interner,
             bazel_info,
             files: Default::default(),
@@ -186,8 +223,11 @@ impl Checker {
             return Ok(());
         }
 
-        let Some(api_context) =
-            document::api_context_for_workspace_path(&self.bazel_info.workspace, &canonical_path)
+        let ws_root = pesto_bazel::resolve_workspace(&canonical_path)
+            .ok()
+            .flatten()
+            .map_or_else(|| self.bazel_info.workspace.clone(), |(root, _)| root);
+        let Some(api_context) = document::api_context_for_workspace_path(&ws_root, &canonical_path)
         else {
             if is_explicit {
                 self.ignored_files.insert(path.to_path_buf());
@@ -238,7 +278,45 @@ impl Checker {
         Ok(())
     }
 
-    fn report_diagnostics(&self) -> anyhow::Result<()> {
+    fn prefetch_external_repos(&mut self) -> anyhow::Result<()> {
+        const MAX_PREFETCH_PASSES: usize = 4;
+        let mut fetched_repos = HashSet::new();
+
+        for _ in 0..MAX_PREFETCH_PASSES {
+            let snapshot = self.analysis.snapshot();
+            for &file_id in self.files.keys() {
+                let _ = snapshot.diagnostics(file_id)?;
+            }
+            drop(snapshot);
+
+            let mut to_fetch = Vec::new();
+            while let Ok(task) = self.fetch_repo_receiver.try_recv() {
+                if let Task::FetchExternalRepoRequest(req) = task
+                    && fetched_repos.insert(req.repo.clone())
+                {
+                    to_fetch.push(req.repo);
+                }
+            }
+            if to_fetch.is_empty() {
+                break;
+            }
+            if self.bzlmod_enabled {
+                let _ = self.bazel_client.fetch_repos(&to_fetch);
+            } else {
+                for repo in &to_fetch {
+                    let _ = self.bazel_client.null_query_external_repo_targets(repo);
+                }
+            }
+            self.loader.clear_load_cache();
+            self.analysis.invalidate_type_inference();
+        }
+        Ok(())
+    }
+
+    fn report_diagnostics(&mut self) -> anyhow::Result<()> {
+        if !self.no_fetch {
+            self.prefetch_external_repos()?;
+        }
         let snapshot = self.analysis.snapshot();
         let mut num_errors = 0;
         let mut num_warnings = 0;

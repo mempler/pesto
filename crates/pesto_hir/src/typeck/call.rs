@@ -87,7 +87,7 @@ impl Slots {
                 Argument::UnpackedList { expr } => {
                     // Mark all unfilled positional slots as well as the "*args" slot as being
                     // provided by this argument.
-                    for slot in &mut self.slots {
+                    for (slot_index, slot) in self.slots.iter_mut().enumerate() {
                         match slot {
                             Slot::Positional {
                                 provider: provider @ SlotProvider::Missing,
@@ -102,6 +102,9 @@ impl Slots {
                                 bare: false,
                                 ..
                             } => {
+                                if Some(arg_index) == active_arg {
+                                    active_slot.get_or_insert(slot_index);
+                                }
                                 providers.push(SlotProvider::ArgsList(*expr, arg_index));
                             }
                             _ => {}
@@ -158,14 +161,20 @@ impl Slots {
                     }
                 }
                 Argument::UnpackedDict { expr } => {
-                    // Mark all keyword slots as well as the "**kwargs" slot as being provided by
-                    // this argument.
-                    for slot in &mut self.slots {
+                    // Mark all unfilled keyword slots as well as the "**kwargs" slot as being
+                    // provided by this argument.
+                    for (slot_index, slot) in self.slots.iter_mut().enumerate() {
                         match slot {
-                            Slot::Keyword { provider, .. } => {
+                            Slot::Keyword {
+                                provider: provider @ SlotProvider::Missing,
+                                ..
+                            } => {
                                 *provider = SlotProvider::KwargsDict(*expr, arg_index);
                             }
                             Slot::KwargsDict { providers } => {
+                                if Some(arg_index) == active_arg {
+                                    active_slot.get_or_insert(slot_index);
+                                }
                                 providers.push(SlotProvider::KwargsDict(*expr, arg_index));
                             }
                             _ => {}

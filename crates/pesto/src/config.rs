@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use lsp_types::ClientCapabilities;
 
 use crate::commands::server::ServerCommand;
@@ -6,6 +8,8 @@ use crate::commands::server::ServerCommand;
 pub(crate) struct ServerConfig {
     pub(crate) args: ServerCommand,
     pub(crate) caps: ClientCapabilities,
+    pub(crate) supports_virtual_builtins: bool,
+    pub(crate) bcr_cache_dir: Option<PathBuf>,
 }
 
 macro_rules! try_or_default {

@@ -1,3 +1,4 @@
+use pesto_common::Db as _;
 use pesto_syntax::TextRange;
 
 use crate::Database;
@@ -21,6 +22,17 @@ pub(crate) fn document_highlight(
     db: &Database,
     pos: FilePosition,
 ) -> Option<Vec<DocumentHighlight>> {
+    if let Some(file) = db.get_file(pos.file_id) {
+        match file.api_context(db) {
+            pesto_bazel::APIContext::Bazelrc => {
+                return crate::bazelrc::document_highlight(db, pos);
+            }
+            pesto_bazel::APIContext::Bazeliskrc => {
+                return crate::bazeliskrc::document_highlight(db, pos);
+            }
+            _ => {}
+        }
+    }
     let res = find_symbol_occurrences(db, pos, false, false)?;
     Some(
         res.occurrences

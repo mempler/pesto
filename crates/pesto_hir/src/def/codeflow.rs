@@ -2,6 +2,10 @@ use either::Either;
 use id_arena::Arena;
 use id_arena::Id;
 use pesto_common::File;
+use pesto_syntax::ast::ArithAssignOp;
+use pesto_syntax::ast::AssignOp;
+use pesto_syntax::ast::BinaryOp;
+use pesto_syntax::ast::LogicOp;
 use rustc_hash::FxHashMap;
 
 use crate::Db;
@@ -31,6 +35,7 @@ pub(crate) enum FlowNode {
         name: Name,
         execution_scope: ExecutionScopeId,
         source: ExprId,
+        is_aug_add: bool,
         antecedent: FlowNodeId,
     },
     Branch {
@@ -41,6 +46,11 @@ pub(crate) enum FlowNode {
     },
     Call {
         expr: ExprId,
+        antecedent: FlowNodeId,
+    },
+    Condition {
+        expr: ExprId,
+        is_true: bool,
         antecedent: FlowNodeId,
     },
     Unreachable,
@@ -102,9 +112,10 @@ impl<'a> CodeFlowLoweringContext<'a> {
             .insert(stmt.into(), self.curr_node);
 
         match &self.module[stmt] {
-            Stmt::Assign { lhs, rhs, .. } => {
+            Stmt::Assign { lhs, rhs, op, .. } => {
                 self.lower_expr(*rhs);
-                self.lower_assignment_target(*lhs, *rhs);
+                let is_aug_add = matches!(op, Some(AssignOp::Arith(ArithAssignOp::Add)));
+                self.lower_assignment_target(*lhs, *rhs, is_aug_add);
             }
 
             Stmt::Def { stmts, .. } => {
@@ -121,32 +132,46 @@ impl<'a> CodeFlowLoweringContext<'a> {
                 self.lower_expr(*test);
 
                 let pre_if_node = self.curr_node;
+                let true_node = self.new_flow_node(FlowNode::Condition {
+                    expr: *test,
+                    is_true: true,
+                    antecedent: pre_if_node,
+                });
+                let false_node = self.new_flow_node(FlowNode::Condition {
+                    expr: *test,
+                    is_true: false,
+                    antecedent: pre_if_node,
+                });
                 let post_if_node = self.new_flow_node(FlowNode::Branch {
                     antecedents: Vec::new(),
                 });
+                self.curr_node = true_node;
                 self.lower_stmts(if_stmts);
                 self.push_antecedent(post_if_node, self.curr_node);
                 match elif_or_else_stmts {
                     Some(Either::Left(elif_stmt)) => {
-                        self.curr_node = pre_if_node;
+                        self.curr_node = false_node;
                         self.lower_stmt(*elif_stmt);
                         self.push_antecedent(post_if_node, self.curr_node);
                     }
                     Some(Either::Right(else_stmts)) => {
-                        self.curr_node = pre_if_node;
+                        self.curr_node = false_node;
                         self.lower_stmts(else_stmts);
                         self.push_antecedent(post_if_node, self.curr_node);
                     }
                     _ => {
-                        self.push_antecedent(post_if_node, pre_if_node);
+                        self.push_antecedent(post_if_node, false_node);
                     }
                 }
 
                 self.curr_node = self.finish_branch_or_loop_node(post_if_node);
             }
 
-            Stmt::Return { expr: Some(expr) } => {
-                self.lower_expr(*expr);
+            Stmt::Return { expr } => {
+                if let Some(expr) = expr {
+                    self.lower_expr(*expr);
+                }
+                self.curr_node = self.unreachable_node;
             }
 
             Stmt::Expr { expr } => {
@@ -160,7 +185,7 @@ impl<'a> CodeFlowLoweringContext<'a> {
             } => {
                 self.lower_expr(*iterable);
                 for target in targets {
-                    self.lower_assignment_target(*target, *iterable);
+                    self.lower_assignment_target(*target, *iterable, false);
                 }
 
                 let pre_for_node = self.new_flow_node(FlowNode::Loop {
@@ -221,13 +246,53 @@ impl<'a> CodeFlowLoweringContext<'a> {
                 entry,
                 comp_clauses,
             } => {
+                let saved = self.curr_node;
                 self.lower_comp_clauses(comp_clauses);
                 self.lower_expr(entry.key);
                 self.lower_expr(entry.value);
+                self.curr_node = saved;
             }
             Expr::ListComp { expr, comp_clauses } => {
+                let saved = self.curr_node;
                 self.lower_comp_clauses(comp_clauses);
                 self.lower_expr(*expr);
+                self.curr_node = saved;
+            }
+            Expr::If {
+                if_expr,
+                test,
+                else_expr,
+            } => {
+                self.lower_expr(*test);
+                let pre_node = self.curr_node;
+                self.curr_node = self.new_flow_node(FlowNode::Condition {
+                    expr: *test,
+                    is_true: true,
+                    antecedent: pre_node,
+                });
+                self.lower_expr(*if_expr);
+                self.curr_node = self.new_flow_node(FlowNode::Condition {
+                    expr: *test,
+                    is_true: false,
+                    antecedent: pre_node,
+                });
+                self.lower_expr(*else_expr);
+                self.curr_node = pre_node;
+            }
+            Expr::Binary {
+                lhs,
+                rhs,
+                op: Some(BinaryOp::Logic(op)),
+            } => {
+                self.lower_expr(*lhs);
+                let pre_rhs = self.curr_node;
+                self.curr_node = self.new_flow_node(FlowNode::Condition {
+                    expr: *lhs,
+                    is_true: matches!(op, LogicOp::And),
+                    antecedent: pre_rhs,
+                });
+                self.lower_expr(*rhs);
+                self.curr_node = pre_rhs;
             }
             node @ Expr::Call { .. } => {
                 node.walk_child_exprs(|expr| {
@@ -244,7 +309,7 @@ impl<'a> CodeFlowLoweringContext<'a> {
         }
     }
 
-    fn lower_assignment_target(&mut self, expr: ExprId, source: ExprId) {
+    fn lower_assignment_target(&mut self, expr: ExprId, source: ExprId, is_aug_add: bool) {
         match &self.module[expr] {
             Expr::Name { name } => {
                 self.curr_node = self.new_flow_node(FlowNode::Assign {
@@ -252,6 +317,7 @@ impl<'a> CodeFlowLoweringContext<'a> {
                     name: name.clone(),
                     execution_scope: self.scopes.execution_scope_for_hir_id(expr).unwrap(),
                     source,
+                    is_aug_add,
                     antecedent: self.curr_node,
                 });
                 self.result
@@ -259,11 +325,11 @@ impl<'a> CodeFlowLoweringContext<'a> {
                     .insert(expr.into(), self.curr_node);
             }
             Expr::Paren { expr } => {
-                self.lower_assignment_target(*expr, source);
+                self.lower_assignment_target(*expr, source, is_aug_add);
             }
             Expr::Tuple { exprs } | Expr::List { exprs } => {
                 for expr in exprs {
-                    self.lower_assignment_target(*expr, source);
+                    self.lower_assignment_target(*expr, source, false);
                 }
             }
             expr => expr.walk_child_exprs(|expr| {
@@ -278,11 +344,16 @@ impl<'a> CodeFlowLoweringContext<'a> {
                 CompClause::For { iterable, targets } => {
                     self.lower_expr(*iterable);
                     for target in targets {
-                        self.lower_assignment_target(*target, *iterable);
+                        self.lower_assignment_target(*target, *iterable, false);
                     }
                 }
                 CompClause::If { test } => {
                     self.lower_expr(*test);
+                    self.curr_node = self.new_flow_node(FlowNode::Condition {
+                        expr: *test,
+                        is_true: true,
+                        antecedent: self.curr_node,
+                    });
                 }
             }
         }
@@ -416,12 +487,12 @@ y = "a"
                     }
 
                     'bb2: {
-                        data: Assign { expr: Id { idx: 0 }, name: Name("x"), execution_scope: Module, source: Id { idx: 1 }, antecedent: Id { idx: 1 } }
+                        data: Assign { expr: Id { idx: 0 }, name: Name("x"), execution_scope: Module, source: Id { idx: 1 }, is_aug_add: false, antecedent: Id { idx: 1 } }
                         antecedents: ['bb1]
                     }
 
                     'bb3: {
-                        data: Assign { expr: Id { idx: 2 }, name: Name("y"), execution_scope: Module, source: Id { idx: 3 }, antecedent: Id { idx: 2 } }
+                        data: Assign { expr: Id { idx: 2 }, name: Name("y"), execution_scope: Module, source: Id { idx: 3 }, is_aug_add: false, antecedent: Id { idx: 2 } }
                         antecedents: ['bb2]
                     }
 
@@ -449,13 +520,23 @@ if x > 0:
                     }
 
                     'bb2: {
-                        data: Branch { antecedents: [Id { idx: 3 }, Id { idx: 1 }] }
-                        antecedents: ['bb3, 'bb1]
+                        data: Condition { expr: Id { idx: 2 }, is_true: true, antecedent: Id { idx: 1 } }
+                        antecedents: ['bb1]
                     }
 
                     'bb3: {
-                        data: Assign { expr: Id { idx: 3 }, name: Name("y"), execution_scope: Module, source: Id { idx: 4 }, antecedent: Id { idx: 1 } }
+                        data: Condition { expr: Id { idx: 2 }, is_true: false, antecedent: Id { idx: 1 } }
                         antecedents: ['bb1]
+                    }
+
+                    'bb4: {
+                        data: Branch { antecedents: [Id { idx: 5 }, Id { idx: 3 }] }
+                        antecedents: ['bb5, 'bb3]
+                    }
+
+                    'bb5: {
+                        data: Assign { expr: Id { idx: 3 }, name: Name("y"), execution_scope: Module, source: Id { idx: 4 }, is_aug_add: false, antecedent: Id { idx: 2 } }
+                        antecedents: ['bb2]
                     }
 
             "#]],
@@ -491,22 +572,22 @@ y = 4
                     }
 
                     'bb3: {
-                        data: Assign { expr: Id { idx: 0 }, name: Name("x"), execution_scope: Def(Id { idx: 2 }), source: Id { idx: 1 }, antecedent: Id { idx: 2 } }
+                        data: Assign { expr: Id { idx: 0 }, name: Name("x"), execution_scope: Def(Id { idx: 2 }), source: Id { idx: 1 }, is_aug_add: false, antecedent: Id { idx: 2 } }
                         antecedents: ['bb2]
                     }
 
                     'bb4: {
-                        data: Assign { expr: Id { idx: 2 }, name: Name("y"), execution_scope: Def(Id { idx: 2 }), source: Id { idx: 3 }, antecedent: Id { idx: 3 } }
+                        data: Assign { expr: Id { idx: 2 }, name: Name("y"), execution_scope: Def(Id { idx: 2 }), source: Id { idx: 3 }, is_aug_add: false, antecedent: Id { idx: 3 } }
                         antecedents: ['bb3]
                     }
 
                     'bb5: {
-                        data: Assign { expr: Id { idx: 4 }, name: Name("x"), execution_scope: Module, source: Id { idx: 5 }, antecedent: Id { idx: 1 } }
+                        data: Assign { expr: Id { idx: 4 }, name: Name("x"), execution_scope: Module, source: Id { idx: 5 }, is_aug_add: false, antecedent: Id { idx: 1 } }
                         antecedents: ['bb1]
                     }
 
                     'bb6: {
-                        data: Assign { expr: Id { idx: 6 }, name: Name("y"), execution_scope: Module, source: Id { idx: 7 }, antecedent: Id { idx: 5 } }
+                        data: Assign { expr: Id { idx: 6 }, name: Name("y"), execution_scope: Module, source: Id { idx: 7 }, is_aug_add: false, antecedent: Id { idx: 5 } }
                         antecedents: ['bb5]
                     }
 
@@ -533,13 +614,13 @@ nums = [x for x in [1, 2, 3]]
                     }
 
                     'bb2: {
-                        data: Assign { expr: Id { idx: 6 }, name: Name("x"), execution_scope: Comp(Id { idx: 7 }), source: Id { idx: 5 }, antecedent: Id { idx: 1 } }
+                        data: Assign { expr: Id { idx: 6 }, name: Name("x"), execution_scope: Comp(Id { idx: 7 }), source: Id { idx: 5 }, is_aug_add: false, antecedent: Id { idx: 1 } }
                         antecedents: ['bb1]
                     }
 
                     'bb3: {
-                        data: Assign { expr: Id { idx: 0 }, name: Name("nums"), execution_scope: Module, source: Id { idx: 7 }, antecedent: Id { idx: 2 } }
-                        antecedents: ['bb2]
+                        data: Assign { expr: Id { idx: 0 }, name: Name("nums"), execution_scope: Module, source: Id { idx: 7 }, is_aug_add: false, antecedent: Id { idx: 1 } }
+                        antecedents: ['bb1]
                     }
 
             "#]],
@@ -566,12 +647,12 @@ for x, y in [[1, 2, 3], [3, 4]]:
                     }
 
                     'bb2: {
-                        data: Assign { expr: Id { idx: 8 }, name: Name("x"), execution_scope: Module, source: Id { idx: 7 }, antecedent: Id { idx: 1 } }
+                        data: Assign { expr: Id { idx: 8 }, name: Name("x"), execution_scope: Module, source: Id { idx: 7 }, is_aug_add: false, antecedent: Id { idx: 1 } }
                         antecedents: ['bb1]
                     }
 
                     'bb3: {
-                        data: Assign { expr: Id { idx: 9 }, name: Name("y"), execution_scope: Module, source: Id { idx: 7 }, antecedent: Id { idx: 2 } }
+                        data: Assign { expr: Id { idx: 9 }, name: Name("y"), execution_scope: Module, source: Id { idx: 7 }, is_aug_add: false, antecedent: Id { idx: 2 } }
                         antecedents: ['bb2]
                     }
 
@@ -586,13 +667,13 @@ for x, y in [[1, 2, 3], [3, 4]]:
                     }
 
                     'bb6: {
-                        data: Assign { expr: Id { idx: 21 }, name: Name("i"), execution_scope: Comp(Id { idx: 22 }), source: Id { idx: 20 }, antecedent: Id { idx: 4 } }
+                        data: Assign { expr: Id { idx: 21 }, name: Name("i"), execution_scope: Comp(Id { idx: 22 }), source: Id { idx: 20 }, is_aug_add: false, antecedent: Id { idx: 4 } }
                         antecedents: ['bb4]
                     }
 
                     'bb7: {
-                        data: Assign { expr: Id { idx: 10 }, name: Name("nums"), execution_scope: Module, source: Id { idx: 22 }, antecedent: Id { idx: 6 } }
-                        antecedents: ['bb6]
+                        data: Assign { expr: Id { idx: 10 }, name: Name("nums"), execution_scope: Module, source: Id { idx: 22 }, is_aug_add: false, antecedent: Id { idx: 4 } }
+                        antecedents: ['bb4]
                     }
 
             "#]],
@@ -619,7 +700,7 @@ for x in [1, 2, 3]:
                     }
 
                     'bb2: {
-                        data: Assign { expr: Id { idx: 4 }, name: Name("x"), execution_scope: Module, source: Id { idx: 3 }, antecedent: Id { idx: 1 } }
+                        data: Assign { expr: Id { idx: 4 }, name: Name("x"), execution_scope: Module, source: Id { idx: 3 }, is_aug_add: false, antecedent: Id { idx: 1 } }
                         antecedents: ['bb1]
                     }
 
@@ -657,7 +738,7 @@ for x in [1, 2, 3]:
                     }
 
                     'bb2: {
-                        data: Assign { expr: Id { idx: 4 }, name: Name("x"), execution_scope: Module, source: Id { idx: 3 }, antecedent: Id { idx: 1 } }
+                        data: Assign { expr: Id { idx: 4 }, name: Name("x"), execution_scope: Module, source: Id { idx: 3 }, is_aug_add: false, antecedent: Id { idx: 1 } }
                         antecedents: ['bb1]
                     }
 
@@ -699,7 +780,7 @@ a = 1
                     }
 
                     'bb2: {
-                        data: Assign { expr: Id { idx: 4 }, name: Name("x"), execution_scope: Module, source: Id { idx: 3 }, antecedent: Id { idx: 1 } }
+                        data: Assign { expr: Id { idx: 4 }, name: Name("x"), execution_scope: Module, source: Id { idx: 3 }, is_aug_add: false, antecedent: Id { idx: 1 } }
                         antecedents: ['bb1]
                     }
 
@@ -714,12 +795,12 @@ a = 1
                     }
 
                     'bb5: {
-                        data: Assign { expr: Id { idx: 5 }, name: Name("y"), execution_scope: Module, source: Id { idx: 6 }, antecedent: Id { idx: 3 } }
+                        data: Assign { expr: Id { idx: 5 }, name: Name("y"), execution_scope: Module, source: Id { idx: 6 }, is_aug_add: false, antecedent: Id { idx: 3 } }
                         antecedents: ['bb3]
                     }
 
                     'bb6: {
-                        data: Assign { expr: Id { idx: 9 }, name: Name("a"), execution_scope: Module, source: Id { idx: 10 }, antecedent: Id { idx: 4 } }
+                        data: Assign { expr: Id { idx: 9 }, name: Name("a"), execution_scope: Module, source: Id { idx: 10 }, is_aug_add: false, antecedent: Id { idx: 4 } }
                         antecedents: ['bb4]
                     }
 
@@ -751,7 +832,7 @@ for x in [1, 2, 3]:
                     }
 
                     'bb2: {
-                        data: Assign { expr: Id { idx: 4 }, name: Name("x"), execution_scope: Module, source: Id { idx: 3 }, antecedent: Id { idx: 1 } }
+                        data: Assign { expr: Id { idx: 4 }, name: Name("x"), execution_scope: Module, source: Id { idx: 3 }, is_aug_add: false, antecedent: Id { idx: 1 } }
                         antecedents: ['bb1]
                     }
 
@@ -766,7 +847,7 @@ for x in [1, 2, 3]:
                     }
 
                     'bb5: {
-                        data: Assign { expr: Id { idx: 9 }, name: Name("y"), execution_scope: Module, source: Id { idx: 8 }, antecedent: Id { idx: 3 } }
+                        data: Assign { expr: Id { idx: 9 }, name: Name("y"), execution_scope: Module, source: Id { idx: 8 }, is_aug_add: false, antecedent: Id { idx: 3 } }
                         antecedents: ['bb3]
                     }
 
@@ -806,7 +887,7 @@ for x in [1, 2, 3]:
                     }
 
                     'bb2: {
-                        data: Assign { expr: Id { idx: 4 }, name: Name("x"), execution_scope: Module, source: Id { idx: 3 }, antecedent: Id { idx: 1 } }
+                        data: Assign { expr: Id { idx: 4 }, name: Name("x"), execution_scope: Module, source: Id { idx: 3 }, is_aug_add: false, antecedent: Id { idx: 1 } }
                         antecedents: ['bb1]
                     }
 
@@ -821,7 +902,7 @@ for x in [1, 2, 3]:
                     }
 
                     'bb5: {
-                        data: Assign { expr: Id { idx: 5 }, name: Name("y"), execution_scope: Module, source: Id { idx: 6 }, antecedent: Id { idx: 3 } }
+                        data: Assign { expr: Id { idx: 5 }, name: Name("y"), execution_scope: Module, source: Id { idx: 6 }, is_aug_add: false, antecedent: Id { idx: 3 } }
                         antecedents: ['bb3]
                     }
 
@@ -853,13 +934,13 @@ for i in [1, 2, 3]:
                     }
 
                     'bb2: {
-                        data: Assign { expr: Id { idx: 4 }, name: Name("i"), execution_scope: Module, source: Id { idx: 3 }, antecedent: Id { idx: 1 } }
+                        data: Assign { expr: Id { idx: 4 }, name: Name("i"), execution_scope: Module, source: Id { idx: 3 }, is_aug_add: false, antecedent: Id { idx: 1 } }
                         antecedents: ['bb1]
                     }
 
                     'bb3: {
-                        data: Loop { antecedents: [Id { idx: 2 }, Id { idx: 3 }] }
-                        antecedents: ['bb2, 'bb3]
+                        data: Loop { antecedents: [Id { idx: 2 }, Id { idx: 5 }, Id { idx: 6 }] }
+                        antecedents: ['bb2, 'bb5, 'bb6]
                     }
 
                     'bb4: {
@@ -868,6 +949,16 @@ for i in [1, 2, 3]:
                     }
 
                     'bb5: {
+                        data: Condition { expr: Id { idx: 7 }, is_true: true, antecedent: Id { idx: 3 } }
+                        antecedents: ['bb3]
+                    }
+
+                    'bb6: {
+                        data: Condition { expr: Id { idx: 7 }, is_true: false, antecedent: Id { idx: 3 } }
+                        antecedents: ['bb3]
+                    }
+
+                    'bb7: {
                         data: Branch { antecedents: [] }
                         antecedents: []
                     }
@@ -897,7 +988,7 @@ y = 456
                     }
 
                     'bb2: {
-                        data: Assign { expr: Id { idx: 0 }, name: Name("x"), execution_scope: Module, source: Id { idx: 1 }, antecedent: Id { idx: 1 } }
+                        data: Assign { expr: Id { idx: 0 }, name: Name("x"), execution_scope: Module, source: Id { idx: 1 }, is_aug_add: false, antecedent: Id { idx: 1 } }
                         antecedents: ['bb1]
                     }
 
@@ -907,11 +998,46 @@ y = 456
                     }
 
                     'bb4: {
-                        data: Assign { expr: Id { idx: 5 }, name: Name("y"), execution_scope: Module, source: Id { idx: 6 }, antecedent: Id { idx: 3 } }
+                        data: Assign { expr: Id { idx: 5 }, name: Name("y"), execution_scope: Module, source: Id { idx: 6 }, is_aug_add: false, antecedent: Id { idx: 3 } }
                         antecedents: ['bb3]
                     }
 
             "#]],
+        );
+    }
+
+    #[test]
+    fn test_condition_nodes_for_guards() {
+        let db = TestDatabase::default();
+        let file = File::new(
+            &db,
+            FileId(0),
+            FileInfo {
+                api_context: APIContext::Bzl,
+                is_external: false,
+            },
+            r#"
+def f(x):
+    if x == None:
+        return 0
+    y = x if x != None else 1
+    z = (x and y) or 2
+    w = [i for i in [x] if i != None]
+    return w
+"#
+            .to_string(),
+        );
+        let res = code_flow_graph(&db, file);
+        let cfg = res.cfg(&db);
+        let cond_count = cfg
+            .flow_nodes
+            .iter()
+            .filter(|(_, n)| matches!(n, FlowNode::Condition { .. }))
+            .count();
+        assert!(
+            cond_count >= 7,
+            "expected at least 7 Condition nodes, got {cond_count}:\n{}",
+            cfg.pretty_print()
         );
     }
 }

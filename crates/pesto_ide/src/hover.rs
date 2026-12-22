@@ -47,6 +47,15 @@ impl From<String> for Hover {
 
 pub(crate) fn hover(db: &Database, FilePosition { file_id, pos }: FilePosition) -> Option<Hover> {
     let file = db.get_file(file_id)?;
+    match file.api_context(db) {
+        pesto_bazel::APIContext::Bazelrc => {
+            return crate::bazelrc::hover(db, FilePosition { file_id, pos });
+        }
+        pesto_bazel::APIContext::Bazeliskrc => {
+            return crate::bazeliskrc::hover(db, FilePosition { file_id, pos });
+        }
+        _ => {}
+    }
     let sema = Semantics::new(db);
     let parse = sema.parse(file);
     let token = pick_best_token(parse.syntax(db).token_at_offset(pos), |kind| match kind {
@@ -201,16 +210,40 @@ pub(crate) fn hover(db: &Database, FilePosition { file_id, pos }: FilePosition) 
                 .and_then(|args| args.syntax().parent())
                 .and_then(ast::CallExpr::cast)?;
             let func = sema.resolve_call_expr(file, &call)?;
-            let (name, param, ty) = func.params(db).into_iter().find_map(|(param, ty)| {
+            let params = func.params(db);
+            if let Some((name, param, ty)) = params.iter().find_map(|(param, ty)| {
                 let name = param.name(db)?;
-                if name.as_str() == name_text {
-                    Some((name, param, ty))
-                } else {
-                    None
-                }
-            })?;
+                (name.as_str() == name_text).then_some((name, param, ty))
+            }) {
+                return Some(make_hover(
+                    format_param_hover(db, name.as_str(), param, ty),
+                    tok_range,
+                ));
+            }
+            if let Some((name, param, ty)) =
+                func.forwarded_kwargs_params(db)
+                    .into_iter()
+                    .find_map(|(param, ty)| {
+                        let name = param.name(db)?;
+                        (name.as_str() == name_text).then_some((name, param, ty))
+                    })
+            {
+                let mut text = format_param_hover(db, name.as_str(), &param, &ty);
+                append_body_separator(&mut text);
+                text.push_str("*Forwarded via `**kwargs`*\n");
+                return Some(make_hover(text, tok_range));
+            }
+            let key_ty = params
+                .iter()
+                .filter(|(p, _)| p.is_kwargs_dict(db))
+                .find_map(|(_, ty)| {
+                    ty.known_keys_with_tys(db)?
+                        .into_iter()
+                        .find(|(k, _)| k == name_text)
+                        .map(|(_, v)| v)
+                })?;
             return Some(make_hover(
-                format_param_hover(db, name.as_str(), &param, &ty),
+                format!("```python\n(parameter) {name_text}: {}\n```\n", key_ty.display(db)),
                 tok_range,
             ));
         }
@@ -637,6 +670,23 @@ fn format_param_hover(db: &Database, name: &str, param: &Param, ty: &Type) -> St
             }
         } else {
             append_doc_section(&mut text, &doc);
+        }
+    }
+    if param.is_kwargs_dict(db)
+        && let Some(keys) = ty.known_keys_with_tys(db)
+        && !keys.is_empty()
+    {
+        append_body_separator(&mut text);
+        let _ = writeln!(text, "\n**Keys**\n");
+        for (key, val_ty) in keys.iter().take(MAX_STRUCTURED_ITEMS) {
+            if val_ty.is_unknown_or_any() {
+                let _ = writeln!(text, "- `{key}`");
+            } else {
+                let _ = writeln!(text, "- `{key}`: `{}`", val_ty.display(db));
+            }
+        }
+        if keys.len() > MAX_STRUCTURED_ITEMS {
+            let _ = writeln!(text, "- _…and {} more_", keys.len() - MAX_STRUCTURED_ITEMS);
         }
     }
     text

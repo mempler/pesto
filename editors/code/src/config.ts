@@ -128,8 +128,8 @@ export function buildServerArgs(
   if (!config.inferCtxAttributesEnable) {
     args.push('--disable_infer_ctx_attributes');
   }
-  if (config.useCodeFlowAnalysisEnable) {
-    args.push('--experimental_use_code_flow_analysis');
+  if (!config.useCodeFlowAnalysisEnable) {
+    args.push('--disable_code_flow_analysis');
   }
   if (config.enableLabelCompletions) {
     args.push('--experimental_enable_label_completions');
@@ -179,8 +179,8 @@ export function buildCheckArgs(
   if (!config.inferCtxAttributesEnable) {
     args.push('--disable_infer_ctx_attributes');
   }
-  if (config.useCodeFlowAnalysisEnable) {
-    args.push('--experimental_use_code_flow_analysis');
+  if (!config.useCodeFlowAnalysisEnable) {
+    args.push('--disable_code_flow_analysis');
   }
 
   const expandedStubs = config.stubPaths

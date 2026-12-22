@@ -19,6 +19,9 @@ use pesto_syntax::TextSize;
 
 use crate::server::ServerSnapshot;
 
+pub(crate) const VIRTUAL_BUILTIN_SCHEME: &str = "pesto-builtin";
+pub(crate) const VIRTUAL_BUILTIN_AUTHORITY: &str = "bazel";
+
 pub(crate) fn path_buf_from_url(uri: &lsp_types::Uri) -> anyhow::Result<PathBuf> {
     url::Url::parse(uri.as_str())
         .map_err(|err| anyhow!("invalid url {}: {err}", uri.as_str()))?
@@ -28,6 +31,31 @@ pub(crate) fn path_buf_from_url(uri: &lsp_types::Uri) -> anyhow::Result<PathBuf>
 
 pub(crate) fn url_from_path_buf(path: impl AsRef<Path>) -> Option<lsp_types::Uri> {
     url::Url::from_file_path(path).ok()?.as_str().parse().ok()
+}
+
+pub(crate) fn virtual_url_from_path(virtual_path: &str) -> Option<lsp_types::Uri> {
+    let trimmed = virtual_path.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.contains("..") {
+        return None;
+    }
+    format!("{VIRTUAL_BUILTIN_SCHEME}://{VIRTUAL_BUILTIN_AUTHORITY}/{trimmed}")
+        .parse()
+        .ok()
+}
+
+pub(crate) fn virtual_path_from_url(uri: &lsp_types::Uri) -> Option<String> {
+    let parsed = url::Url::parse(uri.as_str()).ok()?;
+    if parsed.scheme() != VIRTUAL_BUILTIN_SCHEME {
+        return None;
+    }
+    if parsed.host_str() != Some(VIRTUAL_BUILTIN_AUTHORITY) {
+        return None;
+    }
+    let path = parsed.path().trim_start_matches('/');
+    if path.is_empty() || path.contains("..") {
+        return None;
+    }
+    Some(path.to_string())
 }
 
 pub(crate) fn lsp_diagnostic_from_native(

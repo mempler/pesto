@@ -21,10 +21,42 @@ use crate::convert;
 use crate::convert::path_buf_from_url;
 use crate::extensions::ShowHirParams;
 use crate::extensions::ShowSyntaxTreeParams;
+use crate::extensions::VirtualDocumentParams;
 use crate::server::ServerSnapshot;
 use crate::utils::response_from_locations;
+use crate::utils::response_from_locations_with_line_index;
+
+fn offset_from_lsp_position(
+    line_index: &line_index::LineIndex,
+    pos: lsp_types::Position,
+) -> Option<pesto_syntax::TextSize> {
+    let line_col = line_index.to_utf8(
+        line_index::WideEncoding::Utf16,
+        line_index::WideLineCol {
+            line: pos.line,
+            col: pos.character,
+        },
+    )?;
+    line_index.offset(line_col)
+}
+
+pub(crate) fn virtual_document(
+    snapshot: &ServerSnapshot,
+    params: VirtualDocumentParams,
+) -> anyhow::Result<Option<String>> {
+    let Some(virtual_path) = snapshot.virtual_path_for_uri(&params.uri) else {
+        return Ok(None);
+    };
+    Ok(snapshot.analysis_snapshot.virtual_document(&virtual_path)?)
+}
 
 pub(crate) fn show_hir(snapshot: &ServerSnapshot, params: ShowHirParams) -> anyhow::Result<String> {
+    if snapshot
+        .virtual_path_for_uri(&params.text_document.uri)
+        .is_some()
+    {
+        return Ok(String::new());
+    }
     let document_manager = snapshot.document_manager.read();
     let path = path_buf_from_url(&params.text_document.uri)?;
     let Some(file_id) = document_manager.lookup_by_path_buf(&path) else {
@@ -38,6 +70,12 @@ pub(crate) fn show_syntax_tree(
     snapshot: &ServerSnapshot,
     params: ShowSyntaxTreeParams,
 ) -> anyhow::Result<String> {
+    if snapshot
+        .virtual_path_for_uri(&params.text_document.uri)
+        .is_some()
+    {
+        return Ok(String::new());
+    }
     let path = path_buf_from_url(&params.text_document.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(String::new());
@@ -69,7 +107,31 @@ fn goto_definition_impl(
     params: lsp_types::GotoDefinitionParams,
     skip_re_exports: bool,
 ) -> anyhow::Result<Option<lsp_types::GotoDefinitionResponse>> {
-    let path = path_buf_from_url(&params.text_document_position_params.text_document.uri)?;
+    let uri = &params.text_document_position_params.text_document.uri;
+    if let Some(virtual_path) = snapshot.virtual_path_for_uri(uri) {
+        let Some(contents) = snapshot
+            .analysis_snapshot
+            .virtual_document(&virtual_path)?
+        else {
+            return Ok(None);
+        };
+        let line_index = pesto_syntax::LineIndex::new(&contents);
+        let Some(pos) =
+            offset_from_lsp_position(&line_index, params.text_document_position_params.position)
+        else {
+            return Ok(None);
+        };
+        let locs = snapshot
+            .analysis_snapshot
+            .virtual_goto_definition(&virtual_path, pos)?
+            .unwrap_or_default();
+        return Ok(Some(response_from_locations_with_line_index(
+            snapshot,
+            &line_index,
+            locs.into_iter(),
+        )));
+    }
+    let path = path_buf_from_url(uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
     };
@@ -97,6 +159,12 @@ pub(crate) fn find_references(
     snapshot: &ServerSnapshot,
     params: lsp_types::ReferenceParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::Location>>> {
+    if snapshot
+        .virtual_path_for_uri(&params.text_document_position.text_document.uri)
+        .is_some()
+    {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.text_document_position.text_document.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
@@ -142,6 +210,12 @@ pub(crate) fn completion(
     snapshot: &ServerSnapshot,
     params: lsp_types::CompletionParams,
 ) -> anyhow::Result<Option<lsp_types::CompletionResponse>> {
+    if snapshot
+        .virtual_path_for_uri(&params.text_document_position.text_document.uri)
+        .is_some()
+    {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.text_document_position.text_document.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
@@ -255,7 +329,34 @@ pub(crate) fn hover(
     snapshot: &ServerSnapshot,
     params: lsp_types::HoverParams,
 ) -> anyhow::Result<Option<lsp_types::Hover>> {
-    let path = path_buf_from_url(&params.text_document_position_params.text_document.uri)?;
+    let uri = &params.text_document_position_params.text_document.uri;
+    if let Some(virtual_path) = snapshot.virtual_path_for_uri(uri) {
+        let Some(contents) = snapshot
+            .analysis_snapshot
+            .virtual_document(&virtual_path)?
+        else {
+            return Ok(None);
+        };
+        let line_index = pesto_syntax::LineIndex::new(&contents);
+        let Some(pos) =
+            offset_from_lsp_position(&line_index, params.text_document_position_params.position)
+        else {
+            return Ok(None);
+        };
+        return Ok(snapshot
+            .analysis_snapshot
+            .virtual_hover(&virtual_path, pos)?
+            .map(|hover| lsp_types::Hover {
+                contents: lsp_types::HoverContents::Markup(lsp_types::MarkupContent {
+                    kind: lsp_types::MarkupKind::Markdown,
+                    value: hover.contents.value,
+                }),
+                range: hover
+                    .range
+                    .and_then(|r| convert::lsp_range_from_text_range(r, &line_index)),
+            }));
+    }
+    let path = path_buf_from_url(uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
     };
@@ -286,6 +387,12 @@ pub(crate) fn signature_help(
     snapshot: &ServerSnapshot,
     params: lsp_types::SignatureHelpParams,
 ) -> anyhow::Result<Option<lsp_types::SignatureHelp>> {
+    if snapshot
+        .virtual_path_for_uri(&params.text_document_position_params.text_document.uri)
+        .is_some()
+    {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.text_document_position_params.text_document.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
@@ -329,7 +436,29 @@ pub(crate) fn document_symbols(
     snapshot: &ServerSnapshot,
     params: lsp_types::DocumentSymbolParams,
 ) -> anyhow::Result<Option<lsp_types::DocumentSymbolResponse>> {
-    let path = path_buf_from_url(&params.text_document.uri)?;
+    let uri = &params.text_document.uri;
+    if let Some(virtual_path) = snapshot.virtual_path_for_uri(uri) {
+        let Some(contents) = snapshot
+            .analysis_snapshot
+            .virtual_document(&virtual_path)?
+        else {
+            return Ok(None);
+        };
+        let line_index = pesto_syntax::LineIndex::new(&contents);
+        return Ok(snapshot
+            .analysis_snapshot
+            .virtual_document_symbols(&virtual_path)?
+            .map(|symbols| {
+                symbols
+                    .into_iter()
+                    .filter_map(|symbol| {
+                        convert::lsp_document_symbol_from_native(symbol, &line_index)
+                    })
+                    .collect::<Vec<_>>()
+                    .into()
+            }));
+    }
+    let path = path_buf_from_url(uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
     };
@@ -352,6 +481,12 @@ pub(crate) fn document_highlight(
     snapshot: &ServerSnapshot,
     params: lsp_types::DocumentHighlightParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::DocumentHighlight>>> {
+    if snapshot
+        .virtual_path_for_uri(&params.text_document_position_params.text_document.uri)
+        .is_some()
+    {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.text_document_position_params.text_document.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
@@ -391,6 +526,12 @@ pub(crate) fn prepare_rename(
     snapshot: &ServerSnapshot,
     params: lsp_types::TextDocumentPositionParams,
 ) -> anyhow::Result<Option<lsp_types::PrepareRenameResponse>> {
+    if snapshot
+        .virtual_path_for_uri(&params.text_document.uri)
+        .is_some()
+    {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.text_document.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
@@ -420,6 +561,12 @@ pub(crate) fn rename(
     snapshot: &ServerSnapshot,
     params: lsp_types::RenameParams,
 ) -> anyhow::Result<Option<lsp_types::WorkspaceEdit>> {
+    if snapshot
+        .virtual_path_for_uri(&params.text_document_position.text_document.uri)
+        .is_some()
+    {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.text_document_position.text_document.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
@@ -449,6 +596,12 @@ pub(crate) fn inlay_hints(
     snapshot: &ServerSnapshot,
     params: lsp_types::InlayHintParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::InlayHint>>> {
+    if snapshot
+        .virtual_path_for_uri(&params.text_document.uri)
+        .is_some()
+    {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.text_document.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
@@ -488,6 +641,12 @@ pub(crate) fn semantic_tokens_full(
     snapshot: &ServerSnapshot,
     params: lsp_types::SemanticTokensParams,
 ) -> anyhow::Result<Option<lsp_types::SemanticTokensResult>> {
+    if snapshot
+        .virtual_path_for_uri(&params.text_document.uri)
+        .is_some()
+    {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.text_document.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
@@ -510,6 +669,12 @@ pub(crate) fn semantic_tokens_range(
     snapshot: &ServerSnapshot,
     params: lsp_types::SemanticTokensRangeParams,
 ) -> anyhow::Result<Option<lsp_types::SemanticTokensRangeResult>> {
+    if snapshot
+        .virtual_path_for_uri(&params.text_document.uri)
+        .is_some()
+    {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.text_document.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
@@ -538,6 +703,12 @@ pub(crate) fn folding_ranges(
     snapshot: &ServerSnapshot,
     params: lsp_types::FoldingRangeParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::FoldingRange>>> {
+    if snapshot
+        .virtual_path_for_uri(&params.text_document.uri)
+        .is_some()
+    {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.text_document.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
@@ -581,6 +752,12 @@ pub(crate) fn selection_ranges(
         })
     }
 
+    if snapshot
+        .virtual_path_for_uri(&params.text_document.uri)
+        .is_some()
+    {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.text_document.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
@@ -611,6 +788,12 @@ pub(crate) fn document_links(
     snapshot: &ServerSnapshot,
     params: lsp_types::DocumentLinkParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::DocumentLink>>> {
+    if snapshot
+        .virtual_path_for_uri(&params.text_document.uri)
+        .is_some()
+    {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.text_document.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
@@ -646,6 +829,12 @@ pub(crate) fn code_actions(
     snapshot: &ServerSnapshot,
     params: lsp_types::CodeActionParams,
 ) -> anyhow::Result<Option<lsp_types::CodeActionResponse>> {
+    if snapshot
+        .virtual_path_for_uri(&params.text_document.uri)
+        .is_some()
+    {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.text_document.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
@@ -680,7 +869,31 @@ pub(crate) fn goto_type_definition(
     snapshot: &ServerSnapshot,
     params: lsp_types::GotoDefinitionParams,
 ) -> anyhow::Result<Option<lsp_types::GotoDefinitionResponse>> {
-    let path = path_buf_from_url(&params.text_document_position_params.text_document.uri)?;
+    let uri = &params.text_document_position_params.text_document.uri;
+    if let Some(virtual_path) = snapshot.virtual_path_for_uri(uri) {
+        let Some(contents) = snapshot
+            .analysis_snapshot
+            .virtual_document(&virtual_path)?
+        else {
+            return Ok(None);
+        };
+        let line_index = pesto_syntax::LineIndex::new(&contents);
+        let Some(pos) =
+            offset_from_lsp_position(&line_index, params.text_document_position_params.position)
+        else {
+            return Ok(None);
+        };
+        let locs = snapshot
+            .analysis_snapshot
+            .virtual_goto_definition(&virtual_path, pos)?
+            .unwrap_or_default();
+        return Ok(Some(response_from_locations_with_line_index(
+            snapshot,
+            &line_index,
+            locs.into_iter(),
+        )));
+    }
+    let path = path_buf_from_url(uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
     };
@@ -692,31 +905,16 @@ pub(crate) fn goto_type_definition(
     else {
         return Ok(None);
     };
-    let locations = snapshot
-        .analysis_snapshot
-        .goto_type_definition(FilePosition { file_id, pos })?
-        .unwrap_or_default();
-    let mut lsp_locations = Vec::with_capacity(locations.len());
-    for loc in locations {
-        let Some(line_index) = snapshot.analysis_snapshot.line_index(loc.file_id)? else {
-            continue;
-        };
-        let Some(range) = convert::lsp_range_from_text_range(loc.range, line_index) else {
-            continue;
-        };
-        let Some(uri) = convert::url_from_path_buf(
-            snapshot
-                .document_manager
-                .read()
-                .lookup_by_file_id(loc.file_id),
-        ) else {
-            continue;
-        };
-        lsp_locations.push(lsp_types::Location { uri, range });
-    }
-    Ok(Some(lsp_types::GotoDefinitionResponse::Array(
-        lsp_locations,
-    )))
+    let resp = response_from_locations(
+        snapshot,
+        file_id,
+        snapshot
+            .analysis_snapshot
+            .goto_type_definition(FilePosition { file_id, pos })?
+            .unwrap_or_default()
+            .into_iter(),
+    );
+    Ok(Some(resp))
 }
 
 pub(crate) fn workspace_symbols(
@@ -761,6 +959,12 @@ pub(crate) fn formatting(
     snapshot: &ServerSnapshot,
     params: lsp_types::DocumentFormattingParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::TextEdit>>> {
+    if snapshot
+        .virtual_path_for_uri(&params.text_document.uri)
+        .is_some()
+    {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.text_document.uri)?;
     let (file_id, contents, api_context) = {
         let dm = snapshot.document_manager.read();
@@ -782,6 +986,7 @@ pub(crate) fn formatting(
         APIContext::Bzl | APIContext::Scl | APIContext::Prelude => "bzl",
         APIContext::Module => "module",
         APIContext::Workspace => "workspace",
+        APIContext::Bazelrc | APIContext::Bazeliskrc => return Ok(None),
         _ => "default",
     };
 
@@ -869,6 +1074,12 @@ pub(crate) fn prepare_call_hierarchy(
     snapshot: &ServerSnapshot,
     params: lsp_types::CallHierarchyPrepareParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::CallHierarchyItem>>> {
+    if snapshot
+        .virtual_path_for_uri(&params.text_document_position_params.text_document.uri)
+        .is_some()
+    {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.text_document_position_params.text_document.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
@@ -900,6 +1111,9 @@ pub(crate) fn incoming_calls(
     snapshot: &ServerSnapshot,
     params: lsp_types::CallHierarchyIncomingCallsParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::CallHierarchyIncomingCall>>> {
+    if snapshot.virtual_path_for_uri(&params.item.uri).is_some() {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.item.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
@@ -938,6 +1152,9 @@ pub(crate) fn outgoing_calls(
     snapshot: &ServerSnapshot,
     params: lsp_types::CallHierarchyOutgoingCallsParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::CallHierarchyOutgoingCall>>> {
+    if snapshot.virtual_path_for_uri(&params.item.uri).is_some() {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.item.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
@@ -975,6 +1192,12 @@ pub(crate) fn code_lens(
     snapshot: &ServerSnapshot,
     params: lsp_types::CodeLensParams,
 ) -> anyhow::Result<Option<Vec<lsp_types::CodeLens>>> {
+    if snapshot
+        .virtual_path_for_uri(&params.text_document.uri)
+        .is_some()
+    {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.text_document.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);
@@ -1012,6 +1235,12 @@ pub(crate) fn linked_editing_range(
     snapshot: &ServerSnapshot,
     params: lsp_types::LinkedEditingRangeParams,
 ) -> anyhow::Result<Option<lsp_types::LinkedEditingRanges>> {
+    if snapshot
+        .virtual_path_for_uri(&params.text_document_position_params.text_document.uri)
+        .is_some()
+    {
+        return Ok(None);
+    }
     let path = path_buf_from_url(&params.text_document_position_params.text_document.uri)?;
     let Some(file_id) = snapshot.document_manager.read().lookup_by_path_buf(&path) else {
         return Ok(None);

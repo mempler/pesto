@@ -59,7 +59,7 @@ pub(crate) fn workspace_symbols(db: &Database, query: &str) -> Vec<WorkspaceSymb
         let Some(file) = db.get_file(file_id) else {
             continue;
         };
-        if file.is_external(db) {
+        if file.is_external(db) || !file.api_context(db).is_starlark() {
             continue;
         }
         if let Some(symbols) = document_symbols(db, file_id) {

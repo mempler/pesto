@@ -7,6 +7,7 @@ use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use pesto_bazel::APIContext;
 use pesto_bazel::Builtins;
+use pesto_bazel::bazel_flags::FlagCatalog;
 use pesto_bazel::bzlmod::GeneratedRepoSpec;
 use pesto_bazel::bzlmod::ModuleMetadata;
 use pesto_bazel::bzlmod::ResolvedModuleVersion;
@@ -63,8 +64,11 @@ pub use crate::signature_help::SignatureHelp;
 pub use crate::signature_help::SignatureInfo;
 pub use crate::workspace_symbols::WorkspaceSymbol;
 
+mod bazeliskrc;
+mod bazelrc;
 mod build_diagnostics;
 mod build_targets;
+mod builtin_stubs;
 mod bzlmod;
 mod call_hierarchy;
 mod code_actions;
@@ -107,6 +111,7 @@ pub(crate) struct Database {
     #[expect(clippy::rc_buffer)]
     all_workspace_targets: Arc<Vec<String>>,
     module_registry: Arc<dyn ModuleRegistry>,
+    flag_catalog: Arc<FlagCatalog>,
 }
 
 impl Database {
@@ -139,6 +144,7 @@ impl ParallelDatabase for Database {
             prelude_file: self.prelude_file,
             all_workspace_targets: Arc::clone(&self.all_workspace_targets),
             module_registry: Arc::clone(&self.module_registry),
+            flag_catalog: Arc::clone(&self.flag_catalog),
         })
     }
 }
@@ -300,6 +306,7 @@ impl Analysis {
                 prelude_file: None,
                 all_workspace_targets: Arc::default(),
                 module_registry: Arc::new(NoopModuleRegistry),
+                flag_catalog: Arc::new(FlagCatalog::empty()),
             },
         }
     }
@@ -328,6 +335,18 @@ impl Analysis {
 
     pub fn set_module_registry(&mut self, registry: Arc<dyn ModuleRegistry>) {
         self.db.module_registry = registry;
+    }
+
+    pub fn set_flag_catalog(&mut self, catalog: FlagCatalog) {
+        self.db.flag_catalog = Arc::new(catalog);
+    }
+
+    pub fn invalidate_type_inference(&mut self) {
+        let _guard = self.db.gcx.cancel();
+    }
+
+    pub fn audit_builtin_type_refs(&self) -> Vec<String> {
+        pesto_hir::audit_builtin_type_refs(&self.db)
     }
 
     #[cfg(test)]
@@ -440,8 +459,31 @@ impl AnalysisSnapshot {
         self.query(|db| goto_definition::goto_definition(db, pos, skip_re_exports))
     }
 
-    pub fn goto_type_definition(&self, pos: FilePosition) -> Cancellable<Option<Vec<Location>>> {
+    pub fn goto_type_definition(&self, pos: FilePosition) -> Cancellable<Option<Vec<LocationLink>>> {
         self.query(|db| goto_type_definition::goto_type_definition(db, pos))
+    }
+
+    pub fn virtual_document(&self, virtual_path: &str) -> Cancellable<Option<String>> {
+        self.query(|db| builtin_stubs::render_virtual_document(db, virtual_path))
+    }
+
+    pub fn virtual_goto_definition(
+        &self,
+        virtual_path: &str,
+        pos: TextSize,
+    ) -> Cancellable<Option<Vec<LocationLink>>> {
+        self.query(|db| builtin_stubs::virtual_goto_definition(db, virtual_path, pos))
+    }
+
+    pub fn virtual_hover(&self, virtual_path: &str, pos: TextSize) -> Cancellable<Option<Hover>> {
+        self.query(|db| builtin_stubs::virtual_hover(db, virtual_path, pos))
+    }
+
+    pub fn virtual_document_symbols(
+        &self,
+        virtual_path: &str,
+    ) -> Cancellable<Option<Vec<DocumentSymbol>>> {
+        self.query(|db| builtin_stubs::virtual_document_symbols(db, virtual_path))
     }
 
     pub fn hover(&self, pos: FilePosition) -> Cancellable<Option<Hover>> {
@@ -541,6 +583,12 @@ pub enum LocationLink {
         origin_selection_range: Option<TextRange>,
         target_path: PathBuf,
     },
+    Virtual {
+        origin_selection_range: Option<TextRange>,
+        target_range: TextRange,
+        target_selection_range: TextRange,
+        virtual_path: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -578,6 +626,16 @@ pub trait FileLoader: Send + Sync + 'static {
 
     /// Returns the filesystem directory containing the given file, if known.
     fn resolve_package_dir(&self, file_id: FileId) -> Option<PathBuf>;
+
+    /// Returns the workspace root directory, if known.
+    fn workspace_root(&self) -> Option<PathBuf> {
+        None
+    }
+
+    /// Returns the filesystem path of the given file, if known.
+    fn file_path(&self, _file_id: FileId) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Provides Bazel Central Registry metadata and resolved Bzlmod state for `MODULE.bazel`.
@@ -722,5 +780,24 @@ impl FileLoader for SimpleFileLoader {
 
     fn resolve_package_dir(&self, _file_id: FileId) -> Option<PathBuf> {
         None
+    }
+
+    fn workspace_root(&self) -> Option<PathBuf> {
+        Some(PathBuf::from("/workspace"))
+    }
+
+    fn file_path(&self, file_id: FileId) -> Option<PathBuf> {
+        self.0.iter().find_map(|entry| {
+            if entry.value().file_id == file_id {
+                let key = entry.key();
+                if key.starts_with('/') {
+                    Some(PathBuf::from(key))
+                } else {
+                    Some(PathBuf::from("/workspace").join(key.trim_start_matches("//:")))
+                }
+            } else {
+                None
+            }
+        })
     }
 }

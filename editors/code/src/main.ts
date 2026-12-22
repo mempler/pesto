@@ -10,7 +10,7 @@ import { StatusController } from './status.js';
 import { BazelTargetsProvider } from './targetsView.js';
 import { BAZEL_TASK_TYPE, BazelTaskProvider } from './tasks.js';
 import { errorMessage, findBazelWorkspaceFolders } from './util.js';
-import { PestoInspectionProvider } from './virtualDocs.js';
+import { PestoBuiltinProvider, PestoInspectionProvider } from './virtualDocs.js';
 
 let clientManager: PestoClientManager | undefined;
 
@@ -26,6 +26,10 @@ export async function activate(extensionContext: vscode.ExtensionContext): Promi
   clientManager = manager;
 
   const inspectionProvider = new PestoInspectionProvider(manager);
+  const builtinProvider = new PestoBuiltinProvider(manager);
+  manager.setOnClientRunning(() => {
+    builtinProvider.refreshOpenDocuments();
+  });
   const targetsProvider = new BazelTargetsProvider();
   const taskProvider = new BazelTaskProvider();
   const debugConfigProvider = new StarlarkDebugConfigurationProvider();
@@ -40,6 +44,7 @@ export async function activate(extensionContext: vscode.ExtensionContext): Promi
     status,
     manager,
     inspectionProvider,
+    builtinProvider,
     targetsProvider,
     vscode.window.registerTreeDataProvider('pesto.bazelTargets', targetsProvider),
     vscode.tasks.registerTaskProvider(BAZEL_TASK_TYPE, taskProvider),

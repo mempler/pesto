@@ -71,6 +71,8 @@ pub(crate) enum Task {
     BcrMetadataLoaded(Vec<FileId>),
     /// Background retry of `BazelContext::new` completed.
     BazelReinitialized(Box<Result<crate::bazel::BazelContext, String>>),
+    /// Live Bazel flag catalog refreshed from `bazel help flags-as-proto`.
+    FlagCatalogRefreshed(pesto_bazel::bazel_flags::FlagCatalog),
 }
 
 #[derive(Debug)]
@@ -85,9 +87,17 @@ pub(crate) fn process_connection(
     initialize_params: InitializeParams,
 ) -> anyhow::Result<()> {
     debug!("initializing state and starting event loop");
+    let supports_virtual_builtins = initialize_params
+        .initialization_options
+        .as_ref()
+        .and_then(|opts| opts.get("builtinVirtualDocs"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let config = ServerConfig {
         args,
         caps: initialize_params.capabilities,
+        supports_virtual_builtins,
+        bcr_cache_dir: None,
     };
     let server = Server::new(connection, config)?;
     server.run()
@@ -192,16 +202,28 @@ impl Server {
     }
 
     fn update_diagnostics(&mut self, file_ids: Vec<FileId>) {
+        let mut seen = FxHashSet::default();
+        let open_file_ids: Vec<FileId> = {
+            let dm = self.document_manager.read();
+            file_ids
+                .into_iter()
+                .filter(|id| seen.insert(*id) && dm.is_open(*id))
+                .collect()
+        };
+        if open_file_ids.is_empty() {
+            return;
+        }
         let snapshot = self.snapshot();
         self.task_pool_handle.spawn(move || {
             let mut res = Vec::new();
 
             // Query the database for diagnostics for each file and convert them to an LSP-compatible format.
-            for file_id in file_ids {
-                let Some(diagnostics) = collect_diagnostics(&snapshot, file_id) else {
-                    continue;
-                };
-                res.push((file_id, diagnostics));
+            for file_id in open_file_ids {
+                match collect_diagnostics(&snapshot, file_id) {
+                    Ok(Some(diagnostics)) => res.push((file_id, diagnostics)),
+                    Ok(None) => continue,
+                    Err(_) => break,
+                }
             }
 
             Task::DiagnosticsReady(res)
@@ -217,6 +239,7 @@ impl Server {
         RequestDispatcher::new(req, self)
             .on::<extensions::ShowSyntaxTree>(requests::show_syntax_tree)
             .on::<extensions::ShowHir>(requests::show_hir)
+            .on::<extensions::VirtualDocument>(requests::virtual_document)
             .on::<lsp_types::request::CallHierarchyIncomingCalls>(requests::incoming_calls)
             .on::<lsp_types::request::CallHierarchyOutgoingCalls>(requests::outgoing_calls)
             .on::<lsp_types::request::CallHierarchyPrepare>(requests::prepare_call_hierarchy)
@@ -306,7 +329,11 @@ impl Server {
                     }
                     FetchExternalReposProgress::End(files, failed_repos) => {
                         self.is_fetching_repos = false;
+                        self.loader.clear_load_cache();
+                        self.analysis.invalidate_type_inference();
                         self.force_analysis_for_files.extend(files);
+                        let open_ids = self.document_manager.read().open_file_ids();
+                        self.force_analysis_for_files.extend(open_ids);
 
                         // Fetching external repositories with `bazel query`, as in the case when bzlmod is disabled, often
                         // results in a non-zero exit code because of errors that we don't really care about. Therefore, to
@@ -418,7 +445,7 @@ impl Server {
                         );
                         self.document_manager
                             .write()
-                            .update_workspace(workspace.clone());
+                            .update_workspace(workspace.clone(), external_output_base.clone());
                         let mut builtins = crate::server::load_bazel_builtins();
                         if !self.config.args.stub_paths.is_empty() {
                             let extra =
@@ -426,8 +453,10 @@ impl Server {
                             crate::stubs::merge_builtins(&mut builtins, extra);
                         }
                         self.analysis.set_builtin_defs(builtins, bazel_cx.rules);
+                        self.analysis.set_flag_catalog(bazel_cx.flag_catalog);
                         self.last_targets_refresh = None;
                         self.refresh_all_workspace_targets();
+                        self.spawn_repo_mapping_prefetch();
                         if !self.config.args.disable_workspace_indexing && workspace.is_dir() {
                             self.spawn_workspace_indexing(workspace, external_output_base);
                         }
@@ -450,6 +479,11 @@ impl Server {
                         },
                     );
                 }
+            }
+            Task::FlagCatalogRefreshed(catalog) => {
+                self.analysis.set_flag_catalog(catalog);
+                let rc_ids = self.document_manager.read().rc_file_ids();
+                self.force_analysis_for_files.extend(rc_ids);
             }
         }
     }
@@ -477,11 +511,13 @@ where
 fn collect_diagnostics(
     snapshot: &ServerSnapshot,
     file_id: FileId,
-) -> Option<Vec<lsp_types::Diagnostic>> {
-    let line_index = snapshot.analysis_snapshot.line_index(file_id).ok()??;
+) -> Result<Option<Vec<lsp_types::Diagnostic>>, pesto_ide::Cancelled> {
+    let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
+        return Ok(None);
+    };
 
-    // Get the diagnostics for the current path. If the operation was cancelled, simply continue to the next file.
-    let diagnostics = snapshot.analysis_snapshot.diagnostics(file_id).ok()?;
+    // Get the diagnostics for the current path. If the operation was cancelled, unwind early to the caller.
+    let diagnostics = snapshot.analysis_snapshot.diagnostics(file_id)?;
 
     // Convert the diagnostics. This includes translating text offsets into `(line, column)` format.
     let mut out = diagnostics
@@ -489,7 +525,7 @@ fn collect_diagnostics(
         .filter_map(|diagnostic| convert::lsp_diagnostic_from_native(diagnostic, line_index))
         .collect::<Vec<_>>();
     out.extend(collect_buildifier_diagnostics(snapshot, file_id));
-    Some(out)
+    Ok(Some(out))
 }
 
 fn collect_buildifier_diagnostics(
@@ -519,6 +555,9 @@ fn collect_buildifier_diagnostics(
         | pesto_bazel::APIContext::Prelude => "bzl",
         pesto_bazel::APIContext::Module => "module",
         pesto_bazel::APIContext::Workspace => "workspace",
+        pesto_bazel::APIContext::Bazelrc | pesto_bazel::APIContext::Bazeliskrc => {
+            return Vec::new();
+        }
         _ => "default",
     };
     let buildifier_bin = snapshot

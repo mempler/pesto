@@ -258,7 +258,7 @@ fn collect_cross_file_occurrences(
         let Some(other_file) = db.get_file(other_id) else {
             continue;
         };
-        if other_file.is_external(db) {
+        if other_file.is_external(db) || !other_file.api_context(db).is_starlark() {
             continue;
         }
         let root = parse(db, other_file).syntax(db);
@@ -480,6 +480,15 @@ pub(crate) fn find_references(
     pos: FilePosition,
     include_declaration: bool,
 ) -> Option<Vec<Location>> {
+    if let Some(file) = db.get_file(pos.file_id) {
+        match file.api_context(db) {
+            pesto_bazel::APIContext::Bazelrc => {
+                return crate::bazelrc::find_references(db, pos, include_declaration);
+            }
+            pesto_bazel::APIContext::Bazeliskrc => return None,
+            _ => {}
+        }
+    }
     if let Some(res) = find_symbol_occurrences(db, pos, true, true) {
         return Some(
             res.occurrences

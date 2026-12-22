@@ -267,9 +267,11 @@ use_repo(rust, "")
         },
         rules: Builtins::default(),
         bzlmod_enabled: true,
+        flag_catalog: pesto_bazel::bazel_flags::FlagCatalog::empty(),
     };
     let mut config = ServerConfig::default();
     config.args.disable_bcr_network = true;
+    config.bcr_cache_dir = Some(ws.root.join(".bcr_cache"));
     let server = Server::new_with_bazel_context(
         server_conn,
         config,
@@ -806,4 +808,798 @@ use_repo(rust, "")
     let _: () = client.send_request::<Shutdown>(());
     client.send_notification::<Exit>(());
     server_thread.join().unwrap();
+}
+
+#[test]
+fn test_lsp_bazelrc_and_bazeliskrc_e2e() {
+    use lsp_types::notification::PublishDiagnostics;
+    use lsp_types::request::GotoDefinition;
+    use pesto_bazel::bazel_flags::BazelFlag;
+    use pesto_bazel::bazel_flags::FlagCatalog;
+
+    let ws = TempWorkspace::new("rc_e2e");
+    let ci_contents = "build:ci --keep_going\n";
+    let rc_contents = "\
+import %workspace%/ci.bazelrc
+build --config=ci --test_output=
+";
+    let isk_contents = "\
+USE_BAZEL_VERSION=9.4.0
+BAZELISK_VERIFY_SHA256=bad
+";
+    let ci_path = ws.write("ci.bazelrc", ci_contents);
+    let rc_path = ws.write(".bazelrc", rc_contents);
+    let isk_path = ws.write(".bazeliskrc", isk_contents);
+
+    let ci_uri = url_from_path_buf(&ci_path).unwrap();
+    let rc_uri = url_from_path_buf(&rc_path).unwrap();
+    let isk_uri = url_from_path_buf(&isk_path).unwrap();
+
+    let (client_conn, server_conn) = Connection::memory();
+    let catalog = FlagCatalog::from_flags(vec![
+        BazelFlag {
+            name: "keep_going".to_string(),
+            has_negative_flag: true,
+            documentation: "Keep going after error.".to_string(),
+            commands: vec!["build".to_string(), "test".to_string()],
+            abbreviation: Some("k".to_string()),
+            allows_multiple: false,
+            effect_tags: Vec::new(),
+            metadata_tags: Vec::new(),
+            documentation_category: None,
+            requires_value: false,
+            old_name: None,
+            deprecation_warning: None,
+            default_value: Some("false".to_string()),
+            option_expansions: Vec::new(),
+            type_converter: Some("boolean".to_string()),
+            enum_values: Vec::new(),
+        },
+        BazelFlag {
+            name: "test_output".to_string(),
+            has_negative_flag: false,
+            documentation: "Test output mode.".to_string(),
+            commands: vec!["build".to_string(), "test".to_string()],
+            abbreviation: None,
+            allows_multiple: false,
+            effect_tags: Vec::new(),
+            metadata_tags: Vec::new(),
+            documentation_category: None,
+            requires_value: true,
+            old_name: None,
+            deprecation_warning: None,
+            default_value: Some("summary".to_string()),
+            option_expansions: Vec::new(),
+            type_converter: Some("enum".to_string()),
+            enum_values: vec!["summary".to_string(), "errors".to_string()],
+        },
+    ]);
+    let bazel_cx = BazelContext {
+        info: BazelInfo {
+            output_base: ws.root.join(".bazel_output_base"),
+            release: "release 9.4.0".to_string(),
+            starlark_semantics: String::new(),
+            workspace: ws.root.clone(),
+            workspace_name: None,
+        },
+        rules: Builtins::default(),
+        bzlmod_enabled: true,
+        flag_catalog: catalog,
+    };
+    let mut config = ServerConfig::default();
+    config.args.disable_bcr_network = true;
+    config.args.analysis_debounce_interval = 10;
+    config.bcr_cache_dir = Some(ws.root.join(".bcr_cache"));
+    let server = Server::new_with_bazel_context(
+        server_conn,
+        config,
+        Arc::new(MockBazelClient),
+        bazel_cx,
+        false,
+    )
+    .unwrap();
+    let server_thread = thread::spawn(move || {
+        server.run().unwrap();
+    });
+
+    let mut client = TestClient {
+        conn: client_conn,
+        next_id: 1,
+    };
+
+    client.send_notification::<DidOpenTextDocument>(lsp_types::DidOpenTextDocumentParams {
+        text_document: lsp_types::TextDocumentItem {
+            uri: ci_uri.clone(),
+            language_id: "bazelrc".to_string(),
+            version: 1,
+            text: ci_contents.to_string(),
+        },
+    });
+    client.send_notification::<DidOpenTextDocument>(lsp_types::DidOpenTextDocumentParams {
+        text_document: lsp_types::TextDocumentItem {
+            uri: rc_uri.clone(),
+            language_id: "bazelrc".to_string(),
+            version: 1,
+            text: rc_contents.to_string(),
+        },
+    });
+    client.send_notification::<DidOpenTextDocument>(lsp_types::DidOpenTextDocumentParams {
+        text_document: lsp_types::TextDocumentItem {
+            uri: isk_uri.clone(),
+            language_id: "bazeliskrc".to_string(),
+            version: 1,
+            text: isk_contents.to_string(),
+        },
+    });
+
+    // Completion on `--test_output=`
+    let comp = client
+        .send_request::<Completion>(lsp_types::CompletionParams {
+            text_document_position: lsp_types::TextDocumentPositionParams {
+                text_document: lsp_types::TextDocumentIdentifier {
+                    uri: rc_uri.clone(),
+                },
+                position: lsp_types::Position::new(1, 32),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+            context: Some(lsp_types::CompletionContext {
+                trigger_kind: lsp_types::CompletionTriggerKind::TRIGGER_CHARACTER,
+                trigger_character: Some("=".to_string()),
+            }),
+        })
+        .expect("expected bazelrc completions");
+    let items = match comp {
+        lsp_types::CompletionResponse::Array(items) => items,
+        lsp_types::CompletionResponse::List(list) => list.items,
+    };
+    assert!(items.iter().any(|i| i.label == "errors"), "{items:?}");
+
+    // Goto-definition on `--config=ci` jumps to `ci.bazelrc`
+    let goto = client
+        .send_request::<GotoDefinition>(lsp_types::GotoDefinitionParams {
+            text_document_position_params: lsp_types::TextDocumentPositionParams {
+                text_document: lsp_types::TextDocumentIdentifier {
+                    uri: rc_uri.clone(),
+                },
+                position: lsp_types::Position::new(1, 16),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        })
+        .expect("expected goto-definition response");
+    match goto {
+        lsp_types::GotoDefinitionResponse::Array(locs) => {
+            assert_eq!(locs.len(), 1);
+            assert_eq!(locs[0].uri, ci_uri);
+            assert_eq!(locs[0].range.start, lsp_types::Position::new(0, 6));
+        }
+        lsp_types::GotoDefinitionResponse::Link(links) => {
+            assert_eq!(links.len(), 1);
+            assert_eq!(links[0].target_uri, ci_uri);
+        }
+        other @ lsp_types::GotoDefinitionResponse::Scalar(_) => {
+            panic!("unexpected goto response: {other:?}")
+        }
+    }
+
+    // Hover on `USE_BAZEL_VERSION` in `.bazeliskrc`
+    let hover = client
+        .send_request::<HoverRequest>(lsp_types::HoverParams {
+            text_document_position_params: lsp_types::TextDocumentPositionParams {
+                text_document: lsp_types::TextDocumentIdentifier {
+                    uri: isk_uri.clone(),
+                },
+                position: lsp_types::Position::new(0, 4),
+            },
+            work_done_progress_params: Default::default(),
+        })
+        .expect("expected bazeliskrc hover");
+    match hover.contents {
+        lsp_types::HoverContents::Markup(m) => assert!(m.value.contains("USE_BAZEL_VERSION")),
+        other => panic!("unexpected hover: {other:?}"),
+    }
+
+    // Wait briefly for published diagnostics on `.bazeliskrc`
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_sha_error = false;
+    while Instant::now() < deadline && !saw_sha_error {
+        if let Ok(Message::Notification(not)) = client
+            .conn
+            .receiver
+            .recv_timeout(Duration::from_millis(200))
+            && not.method == <PublishDiagnostics as lsp_types::notification::Notification>::METHOD
+        {
+            let params: lsp_types::PublishDiagnosticsParams =
+                serde_json::from_value(not.params).unwrap();
+            if params.uri == isk_uri
+                && params
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message.contains("64-character"))
+            {
+                saw_sha_error = true;
+            }
+        }
+    }
+    assert!(saw_sha_error, "expected SHA-256 diagnostic for .bazeliskrc");
+
+    // Rename `ci` config across `.bazelrc` and `ci.bazelrc`
+    let edit = client
+        .send_request::<Rename>(lsp_types::RenameParams {
+            text_document_position: lsp_types::TextDocumentPositionParams {
+                text_document: lsp_types::TextDocumentIdentifier { uri: rc_uri },
+                position: lsp_types::Position::new(1, 16),
+            },
+            new_name: "release".to_string(),
+            work_done_progress_params: Default::default(),
+        })
+        .expect("expected rename edit");
+    #[expect(clippy::mutable_key_type)]
+    let changes = edit.changes.expect("expected workspace changes");
+    assert_eq!(changes.len(), 2, "{changes:?}");
+
+    let _: () = client.send_request::<Shutdown>(());
+    client.send_notification::<Exit>(());
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn test_lsp_external_repo_autofetch_load_and_goto_def() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use lsp_types::notification::PublishDiagnostics;
+    use lsp_types::request::GotoDefinition;
+
+    struct FetchingMockBazelClient {
+        external_dir: PathBuf,
+        fetched_load_repo: AtomicBool,
+        fetched_target_repo: AtomicBool,
+    }
+
+    impl BazelClient for FetchingMockBazelClient {
+        fn build_language(&self) -> anyhow::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        fn info(&self) -> anyhow::Result<BazelInfo> {
+            Ok(BazelInfo::default())
+        }
+
+        fn resolve_repo_from_mapping(
+            &self,
+            apparent_repo: &str,
+            from_repo: &str,
+        ) -> anyhow::Result<Option<String>> {
+            if from_repo.is_empty() {
+                match apparent_repo {
+                    "ext_repo" => Ok(Some("ext_repo+".to_string())),
+                    "ext_targets" => Ok(Some("ext_targets+".to_string())),
+                    _ => Ok(None),
+                }
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn clear_repo_mappings(&self) {}
+
+        fn null_query_external_repo_targets(&self, _repo: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn repo_mapping_keys(&self, from_repo: &str) -> anyhow::Result<Vec<String>> {
+            if from_repo.is_empty() {
+                Ok(vec!["ext_repo".to_string(), "ext_targets".to_string()])
+            } else {
+                Ok(Vec::new())
+            }
+        }
+
+        fn query_all_workspace_targets(&self) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+
+        fn fetch_repo(&self, repo: &str) -> anyhow::Result<()> {
+            if repo == "ext_repo+" {
+                self.fetched_load_repo.store(true, Ordering::SeqCst);
+                let pkg_dir = self.external_dir.join("ext_repo+/pkg");
+                fs::create_dir_all(&pkg_dir).unwrap();
+                fs::write(pkg_dir.join("defs.bzl"), "MY_VAL = 42\n").unwrap();
+            } else if repo == "ext_targets+" {
+                self.fetched_target_repo.store(true, Ordering::SeqCst);
+                let pkg_dir = self.external_dir.join("ext_targets+/pkg");
+                fs::create_dir_all(&pkg_dir).unwrap();
+                fs::write(
+                    pkg_dir.join("BUILD.bazel"),
+                    "genrule(name = \"target\", outs = [\"out\"], cmd = \"\")\n",
+                )
+                .unwrap();
+            }
+            Ok(())
+        }
+
+        fn dump_repo_mapping(&self, repo: &str) -> anyhow::Result<HashMap<String, String>> {
+            let mut map = HashMap::new();
+            if repo.is_empty() {
+                map.insert("ext_repo".to_string(), "ext_repo+".to_string());
+                map.insert("ext_targets".to_string(), "ext_targets+".to_string());
+            }
+            Ok(map)
+        }
+
+        fn mod_graph(&self) -> anyhow::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let ws = TempWorkspace::new("ext_autofetch");
+    let output_base = ws.root.join(".bazel_output_base");
+    let external_dir = output_base.join("external");
+    fs::create_dir_all(&external_dir).unwrap();
+    ws.write("MODULE.bazel", "module(name = \"test_ws\")\n");
+
+    let main_contents = r#"load("@ext_repo//pkg:defs.bzl", "MY_VAL")
+
+X = MY_VAL
+T = "@ext_targets//pkg:target"
+"#;
+    let main_path = ws.write("main.bzl", main_contents);
+    let main_uri = url_from_path_buf(&main_path).unwrap();
+
+    let mock_client = Arc::new(FetchingMockBazelClient {
+        external_dir: external_dir.clone(),
+        fetched_load_repo: AtomicBool::new(false),
+        fetched_target_repo: AtomicBool::new(false),
+    });
+    let bazel_cx = BazelContext {
+        info: BazelInfo {
+            output_base,
+            release: "release 9.4.0".to_string(),
+            starlark_semantics: String::new(),
+            workspace: ws.root.clone(),
+            workspace_name: None,
+        },
+        rules: Builtins::default(),
+        bzlmod_enabled: true,
+        flag_catalog: pesto_bazel::bazel_flags::FlagCatalog::empty(),
+    };
+    let mut config = ServerConfig::default();
+    config.args.disable_bcr_network = true;
+    config.args.disable_workspace_indexing = true;
+    config.args.analysis_debounce_interval = 10;
+    config.bcr_cache_dir = Some(ws.root.join(".bcr_cache"));
+
+    let (client_conn, server_conn) = Connection::memory();
+    let client_for_server = Arc::clone(&mock_client);
+    let server = Server::new_with_bazel_context(
+        server_conn,
+        config,
+        client_for_server,
+        bazel_cx,
+        false,
+    )
+    .unwrap();
+    let server_thread = thread::spawn(move || {
+        server.run().unwrap();
+    });
+
+    let mut client = TestClient {
+        conn: client_conn,
+        next_id: 1,
+    };
+
+    // 1. Opening main.bzl triggers autofetch for `@ext_repo` and clears module-resolution diagnostics.
+    client.send_notification::<DidOpenTextDocument>(lsp_types::DidOpenTextDocumentParams {
+        text_document: lsp_types::TextDocumentItem {
+            uri: main_uri.clone(),
+            language_id: "starlark".to_string(),
+            version: 1,
+            text: main_contents.to_string(),
+        },
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut resolved_cleanly = false;
+    while Instant::now() < deadline && !resolved_cleanly {
+        if let Ok(Message::Notification(not)) =
+            client.conn.receiver.recv_timeout(Duration::from_millis(200))
+            && not.method == <PublishDiagnostics as lsp_types::notification::Notification>::METHOD
+        {
+            let params: lsp_types::PublishDiagnosticsParams =
+                serde_json::from_value(not.params).unwrap();
+            if params.uri == main_uri
+                && mock_client.fetched_load_repo.load(Ordering::SeqCst)
+                && !params
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message.contains("Could not resolve module"))
+            {
+                resolved_cleanly = true;
+            }
+        }
+    }
+    assert!(
+        mock_client.fetched_load_repo.load(Ordering::SeqCst),
+        "expected ext_repo+ to be auto-fetched"
+    );
+    assert!(
+        resolved_cleanly,
+        "expected diagnostics to clear after ext_repo+ auto-fetch"
+    );
+
+    // Verify Go to Definition on `MY_VAL` jumps to the fetched file.
+    let goto_val = client
+        .send_request::<GotoDefinition>(lsp_types::GotoDefinitionParams {
+            text_document_position_params: lsp_types::TextDocumentPositionParams {
+                text_document: lsp_types::TextDocumentIdentifier {
+                    uri: main_uri.clone(),
+                },
+                position: lsp_types::Position::new(2, 6),
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        })
+        .expect("expected goto-definition for MY_VAL");
+    let expected_defs_path = external_dir
+        .join("ext_repo+/pkg/defs.bzl")
+        .canonicalize()
+        .unwrap();
+    match goto_val {
+        lsp_types::GotoDefinitionResponse::Array(locs) => {
+            assert_eq!(locs.len(), 1);
+            assert_eq!(
+                crate::convert::path_buf_from_url(&locs[0].uri)
+                    .unwrap()
+                    .canonicalize()
+                    .unwrap(),
+                expected_defs_path
+            );
+        }
+        lsp_types::GotoDefinitionResponse::Link(links) => {
+            assert_eq!(links.len(), 1);
+            assert_eq!(
+                crate::convert::path_buf_from_url(&links[0].target_uri)
+                    .unwrap()
+                    .canonicalize()
+                    .unwrap(),
+                expected_defs_path
+            );
+        }
+        other @ lsp_types::GotoDefinitionResponse::Scalar(_) => {
+            panic!("unexpected goto response: {other:?}")
+        }
+    }
+
+    // 2. Go to Definition on `"@ext_targets//pkg:target"` triggers auto-fetch and then resolves.
+    let target_params = lsp_types::GotoDefinitionParams {
+        text_document_position_params: lsp_types::TextDocumentPositionParams {
+            text_document: lsp_types::TextDocumentIdentifier { uri: main_uri },
+            position: lsp_types::Position::new(3, 12),
+        },
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    };
+    let _ = client.send_request::<GotoDefinition>(target_params.clone());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !mock_client.fetched_target_repo.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        mock_client.fetched_target_repo.load(Ordering::SeqCst),
+        "expected ext_targets+ to be auto-fetched from goto-definition"
+    );
+
+    let expected_build_path = external_dir
+        .join("ext_targets+/pkg/BUILD.bazel")
+        .canonicalize()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut resolved_target = false;
+    while Instant::now() < deadline && !resolved_target {
+        match client.send_request::<GotoDefinition>(target_params.clone()) {
+            Some(lsp_types::GotoDefinitionResponse::Array(locs))
+                if locs.len() == 1
+                    && crate::convert::path_buf_from_url(&locs[0].uri)
+                        .unwrap()
+                        .canonicalize()
+                        .unwrap()
+                        == expected_build_path =>
+            {
+                resolved_target = true;
+            }
+            Some(lsp_types::GotoDefinitionResponse::Link(links))
+                if links.len() == 1
+                    && crate::convert::path_buf_from_url(&links[0].target_uri)
+                        .unwrap()
+                        .canonicalize()
+                        .unwrap()
+                        == expected_build_path =>
+            {
+                resolved_target = true;
+            }
+            _ => thread::sleep(Duration::from_millis(25)),
+        }
+    }
+    assert!(
+        resolved_target,
+        "expected goto-definition on @ext_targets//pkg:target to resolve after auto-fetch"
+    );
+
+    let _: () = client.send_request::<Shutdown>(());
+    client.send_notification::<Exit>(());
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn test_virtual_builtin_ctrl_click_and_fallback() {
+    use lsp_types::request::GotoDefinition;
+    use pesto_bazel::bazel_flags::BazelFlag;
+    use pesto_bazel::bazel_flags::FlagCatalog;
+
+    use crate::extensions::VirtualDocument;
+    use crate::extensions::VirtualDocumentParams;
+
+    let ws = TempWorkspace::new("virtual_builtins");
+    ws.write("MODULE.bazel", "bazel_dep(name = \"demo\", version = \"1.0\")\n");
+    let bzl_path = ws.write("defs.bzl", "rule(implementation = lambda c: None)\nlen([1])\n");
+    let rc_path = ws.write(".bazelrc", "build --compilation_mode=opt\n");
+    let bzlisk_path = ws.write(".bazeliskrc", "USE_BAZEL_VERSION=9.4.0\n");
+
+    let make_cx = || BazelContext {
+        info: BazelInfo {
+            workspace: ws.root.clone(),
+            ..Default::default()
+        },
+        rules: Builtins::default(),
+        bzlmod_enabled: true,
+        flag_catalog: FlagCatalog::from_flags(vec![BazelFlag {
+            name: "compilation_mode".to_string(),
+            has_negative_flag: false,
+            documentation: "Compilation mode.".to_string(),
+            commands: vec!["build".to_string()],
+            abbreviation: Some("c".to_string()),
+            allows_multiple: false,
+            effect_tags: vec![],
+            metadata_tags: vec![],
+            documentation_category: None,
+            requires_value: true,
+            old_name: None,
+            deprecation_warning: None,
+            default_value: Some("fastbuild".to_string()),
+            option_expansions: vec![],
+            type_converter: None,
+            enum_values: vec![],
+        }]),
+    };
+
+    // Case 1: Client supports virtual builtin URIs (VS Code).
+    let (client_conn, server_conn) = Connection::memory();
+    let config = ServerConfig {
+        supports_virtual_builtins: true,
+        bcr_cache_dir: Some(ws.root.join(".bcr_cache")),
+        ..Default::default()
+    };
+    let server = Server::new_with_bazel_context(
+        server_conn,
+        config,
+        Arc::new(MockBazelClient),
+        make_cx(),
+        false,
+    )
+    .unwrap();
+    let server_thread = thread::spawn(move || {
+        server.run().unwrap();
+    });
+    let mut client = TestClient {
+        conn: client_conn,
+        next_id: 1,
+    };
+
+    let bzl_uri = url_from_path_buf(&bzl_path).unwrap();
+    let rc_uri = url_from_path_buf(&rc_path).unwrap();
+    let bzlisk_uri = url_from_path_buf(&bzlisk_path).unwrap();
+    for (uri, lang, text) in [
+        (&bzl_uri, "starlark", "rule(implementation = lambda c: None)\nlen([1])\n"),
+        (&rc_uri, "bazelrc", "build --compilation_mode=opt\n"),
+        (&bzlisk_uri, "bazeliskrc", "USE_BAZEL_VERSION=9.4.0\n"),
+    ] {
+        client.send_notification::<DidOpenTextDocument>(lsp_types::DidOpenTextDocumentParams {
+            text_document: lsp_types::TextDocumentItem {
+                uri: uri.clone(),
+                language_id: lang.to_string(),
+                version: 1,
+                text: text.to_string(),
+            },
+        });
+    }
+
+    let check_virtual_def = |client: &mut TestClient, uri: &lsp_types::Uri, line: u32, ch: u32, expected_prefix: &str| {
+        let resp = client.send_request::<GotoDefinition>(lsp_types::GotoDefinitionParams {
+            text_document_position_params: lsp_types::TextDocumentPositionParams {
+                text_document: lsp_types::TextDocumentIdentifier { uri: uri.clone() },
+                position: lsp_types::Position { line, character: ch },
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        });
+        let Some(lsp_types::GotoDefinitionResponse::Array(locs)) = resp else {
+            panic!(
+                "expected Array response for {}:{line}:{ch}, got {resp:?}",
+                uri.as_str()
+            );
+        };
+        assert_eq!(locs.len(), 1);
+        assert!(
+            locs[0].uri.as_str().starts_with(expected_prefix),
+            "expected uri starting with {expected_prefix}, got {}",
+            locs[0].uri.as_str()
+        );
+        locs[0].uri.clone()
+    };
+
+    let rule_uri = check_virtual_def(&mut client, &bzl_uri, 0, 2, "pesto-builtin://bazel/globals/bzl.bzl");
+    let _ = check_virtual_def(&mut client, &bzl_uri, 1, 1, "pesto-builtin://bazel/globals/intrinsics.bzl");
+    let _ = check_virtual_def(&mut client, &rc_uri, 0, 10, "pesto-builtin://bazel/bazelrc/flags/compilation_mode.bazelrc");
+    let _ = check_virtual_def(&mut client, &bzlisk_uri, 0, 4, "pesto-builtin://bazel/bazeliskrc/options.bazeliskrc");
+
+    let stub = client
+        .send_request::<VirtualDocument>(VirtualDocumentParams { uri: rule_uri.clone() })
+        .expect("expected virtual document content");
+    assert!(stub.contains("def rule("));
+
+    // Guarded notifications/requests on virtual URIs do not fail.
+    client.send_notification::<DidOpenTextDocument>(lsp_types::DidOpenTextDocumentParams {
+        text_document: lsp_types::TextDocumentItem {
+            uri: rule_uri.clone(),
+            language_id: "starlark".to_string(),
+            version: 1,
+            text: stub,
+        },
+    });
+    let _ = client.send_request::<DocumentSymbolRequest>(lsp_types::DocumentSymbolParams {
+        text_document: lsp_types::TextDocumentIdentifier { uri: rule_uri.clone() },
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    });
+    let _ = client.send_request::<InlayHintRequest>(lsp_types::InlayHintParams {
+        text_document: lsp_types::TextDocumentIdentifier { uri: rule_uri.clone() },
+        range: Default::default(),
+        work_done_progress_params: Default::default(),
+    });
+    let _ = client.send_request::<SemanticTokensFullRequest>(lsp_types::SemanticTokensParams {
+        text_document: lsp_types::TextDocumentIdentifier { uri: rule_uri },
+        work_done_progress_params: Default::default(),
+        partial_result_params: Default::default(),
+    });
+
+    // Verify typeDefinition on a variable of builtin type returns a virtual type stub.
+    let typed_path = ws.write("typed.bzl", "s = \"hello\"\ns\n");
+    let typed_uri = url_from_path_buf(&typed_path).unwrap();
+    client.send_notification::<DidOpenTextDocument>(lsp_types::DidOpenTextDocumentParams {
+        text_document: lsp_types::TextDocumentItem {
+            uri: typed_uri.clone(),
+            language_id: "starlark".to_string(),
+            version: 1,
+            text: "s = \"hello\"\ns\n".to_string(),
+        },
+    });
+    let td_resp = client.send_request::<lsp_types::request::GotoTypeDefinition>(
+        lsp_types::GotoDefinitionParams {
+            text_document_position_params: lsp_types::TextDocumentPositionParams {
+                text_document: lsp_types::TextDocumentIdentifier { uri: typed_uri },
+                position: lsp_types::Position {
+                    line: 1,
+                    character: 0,
+                },
+            },
+            work_done_progress_params: Default::default(),
+            partial_result_params: Default::default(),
+        },
+    );
+    let Some(lsp_types::GotoDefinitionResponse::Array(td_locs)) = td_resp else {
+        panic!("expected Array typeDefinition response, got {td_resp:?}");
+    };
+    assert_eq!(td_locs.len(), 1);
+    assert_eq!(td_locs[0].uri.as_str(), "pesto-builtin://bazel/types/string.bzl");
+
+    // Verify real builtin.pb stubs parse with zero syntax errors and support navigation & hover.
+    for vpath in [
+        "globals/bzl.bzl",
+        "types/ctx.bzl",
+        "types/attr.bzl",
+        "providers/DefaultInfo.bzl",
+    ] {
+        let vuri: lsp_types::Uri = format!("pesto-builtin://bazel/{vpath}").parse().unwrap();
+        let content = client
+            .send_request::<VirtualDocument>(VirtualDocumentParams { uri: vuri })
+            .unwrap_or_else(|| panic!("expected real stub for {vpath}"));
+        let mut errs = Vec::new();
+        let _ = pesto_syntax::parse_module(&content, &mut |e| errs.push(e));
+        assert!(
+            errs.is_empty(),
+            "real stub `{vpath}` had syntax errors: {errs:?}\n---\n{content}"
+        );
+    }
+
+    let ctx_uri: lsp_types::Uri = "pesto-builtin://bazel/types/ctx.bzl".parse().unwrap();
+    let ctx_content = client
+        .send_request::<VirtualDocument>(VirtualDocumentParams {
+            uri: ctx_uri.clone(),
+        })
+        .expect("expected ctx stub");
+    let actions_line_idx = ctx_content
+        .lines()
+        .enumerate()
+        .find_map(|(i, line)| line.starts_with("actions: actions").then_some(i))
+        .expect("expected `actions: actions` in ctx.bzl stub");
+    let actions_char = "actions: ".len() as u32 + 1;
+    let _ = check_virtual_def(
+        &mut client,
+        &ctx_uri,
+        actions_line_idx as u32,
+        actions_char,
+        "pesto-builtin://bazel/types/actions.bzl",
+    );
+    let hover = client
+        .send_request::<HoverRequest>(lsp_types::HoverParams {
+            text_document_position_params: lsp_types::TextDocumentPositionParams {
+                text_document: lsp_types::TextDocumentIdentifier { uri: ctx_uri },
+                position: lsp_types::Position {
+                    line: actions_line_idx as u32,
+                    character: actions_char,
+                },
+            },
+            work_done_progress_params: Default::default(),
+        })
+        .expect("expected hover inside ctx.bzl stub");
+    let lsp_types::HoverContents::Markup(markup) = hover.contents else {
+        panic!("expected markup hover");
+    };
+    assert!(markup.value.contains("(type) actions"));
+
+    let _: () = client.send_request::<Shutdown>(());
+    client.send_notification::<Exit>(());
+    server_thread.join().unwrap();
+
+    // Case 2: Client does NOT support virtual builtin URIs (file fallback).
+    let (client_conn2, server_conn2) = Connection::memory();
+    let config2 = ServerConfig {
+        supports_virtual_builtins: false,
+        bcr_cache_dir: Some(ws.root.join(".bcr_cache")),
+        ..Default::default()
+    };
+    let server2 = Server::new_with_bazel_context(
+        server_conn2,
+        config2,
+        Arc::new(MockBazelClient),
+        make_cx(),
+        false,
+    )
+    .unwrap();
+    let server_thread2 = thread::spawn(move || {
+        server2.run().unwrap();
+    });
+    let mut client2 = TestClient {
+        conn: client_conn2,
+        next_id: 1,
+    };
+    client2.send_notification::<DidOpenTextDocument>(lsp_types::DidOpenTextDocumentParams {
+        text_document: lsp_types::TextDocumentItem {
+            uri: bzl_uri.clone(),
+            language_id: "starlark".to_string(),
+            version: 1,
+            text: "rule(implementation = lambda c: None)\n".to_string(),
+        },
+    });
+    let fallback_uri = check_virtual_def(&mut client2, &bzl_uri, 0, 2, "file://");
+    let fallback_path = crate::convert::path_buf_from_url(&fallback_uri).unwrap();
+    assert!(fallback_path.is_file());
+    assert!(fs::read_to_string(&fallback_path).unwrap().contains("def rule("));
+
+    let _: () = client2.send_request::<Shutdown>(());
+    client2.send_notification::<Exit>(());
+    server_thread2.join().unwrap();
 }

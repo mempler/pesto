@@ -15,6 +15,8 @@ VS Code extension for Bazel Starlark backed by the `pesto` language server (`pes
 ## Supported Files
 
 - **Starlark (`starlark`)**: `*.bzl`, `*.scl`, `*.cquery`, `*.query.bzl`, `BUILD`, `BUILD.bazel`, `BUILD.*`, `*.BUILD`, `*.BUILD.bazel`, `MODULE.bazel`, `*.MODULE.bazel`, `REPO.bazel`, `VENDOR.bazel`, `WORKSPACE`, `WORKSPACE.bazel`, `WORKSPACE.bzlmod`, `prelude_bazel`.
+- **Bazel RC (`bazelrc`)**: `.bazelrc`, `*.bazelrc`, `.bazelrc.*`.
+- **Bazelisk RC (`bazeliskrc`)**: `.bazeliskrc`, `*.bazeliskrc`.
 - **JSON (`json`)**: `MODULE.bazel.lock`.
 
 Default editor indentation for `[starlark]` is set to 4 spaces.
@@ -22,7 +24,8 @@ Default editor indentation for `[starlark]` is set to 4 spaces.
 ## Features
 
 - **LSP Support**: Completions, hover documentation, go to definition/declaration/type definition, find references, rename (`prepareRename`), document and workspace symbols, call hierarchy, semantic tokens, inlay hints, folding and selection ranges, document links, linked editing, code actions, organize imports, `willRenameFiles` updates to `load()` labels, `BUILD` CodeLens, and `buildifier` formatting/linting.
-- **Bazel 8/9 & Bzlmod**: File watchers for Starlark files and `MODULE.bazel.lock`, Bzlmod/Bazel directive highlighting, BCR metadata prefetching and diagnostics, `bazel mod tidy`, and `bazel fetch`.
+- **Bazel 8/9 & Bzlmod**: File watchers for Starlark files, `MODULE.bazel.lock`, `.bazelrc`, `.bazeliskrc`, and `.bazelversion`; Bzlmod/Bazel directive highlighting, BCR metadata prefetching and diagnostics, `bazel mod tidy`, and `bazel fetch`.
+- **`.bazelrc` & `.bazeliskrc`**: TextMate syntax highlighting, language configuration, and full LSP support powered dynamically by `bazel help flags-as-proto`.
 - **Bazel Targets View**: Explorer tree view listing packages and targets across single- and multi-root Bazel workspaces with Build, Test, Run, Debug, and Copy Label actions.
 - **Tasks & Problem Matchers**: `bazel` task provider (`build`, `test`, `run`, `mod tidy`, `fetch`), `pesto check` task, `$bazel-starlark` (`ERROR`/`WARNING`), and `$bazel-starlark-traceback` matchers.
 - **Starlark Debugger (DAP)**: Launch or attach to Bazel's `--experimental_skylark_debug` server via `type: "starlark"`.
@@ -44,7 +47,7 @@ Default editor indentation for `[starlark]` is set to 4 spaces.
 | `pesto.workspaceIndexing.enable` | `boolean` | `true` | `resource` | Enable background indexing of workspace Starlark files. |
 | `pesto.bcrNetwork.enable` | `boolean` | `true` | `resource` | Allow network requests to the Bazel Central Registry for `MODULE.bazel` features. |
 | `pesto.inferCtxAttributes.enable` | `boolean` | `true` | `resource` | Infer `ctx.attr` fields on rule implementation functions. |
-| `pesto.useCodeFlowAnalysis.enable` | `boolean` | `false` | `resource` | Enable experimental code-flow analysis during type checking. |
+| `pesto.useCodeFlowAnalysis.enable` | `boolean` | `true` | `resource` | Enable code-flow analysis and type-guard narrowing during type checking. |
 | `pesto.enableLabelCompletions` | `boolean` | `false` | `resource` | Enable experimental workspace target label completions. |
 | `pesto.gotoDefinitionSkipReExports` | `boolean` | `false` | `resource` | Skip re-exported `load()` statements during Go to Definition. |
 | `pesto.analysisDebounceInterval` | `number` | `250` | `resource` | Delay in milliseconds after an edit before re-running diagnostics (`>= 0`). |

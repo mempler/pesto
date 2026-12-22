@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -33,12 +34,56 @@ pub trait BazelClient: Send + Sync + 'static {
     fn repo_mapping_keys(&self, from_repo: &str) -> anyhow::Result<Vec<String>>;
     fn query_all_workspace_targets(&self) -> anyhow::Result<Vec<String>>;
     fn fetch_repo(&self, repo: &str) -> anyhow::Result<()>;
+    fn fetch_repos(&self, repos: &[String]) -> Vec<String> {
+        let mut failed = Vec::new();
+        for repo in repos {
+            if self.fetch_repo(repo).is_err() {
+                failed.push(repo.clone());
+            }
+        }
+        failed
+    }
     fn dump_repo_mapping(&self, repo: &str) -> anyhow::Result<HashMap<String, String>>;
+    fn dump_repo_mappings(
+        &self,
+        repos: &[&str],
+    ) -> anyhow::Result<HashMap<String, HashMap<String, String>>> {
+        let mut results = HashMap::with_capacity(repos.len());
+        for &repo in repos {
+            results.insert(repo.to_string(), self.dump_repo_mapping(repo)?);
+        }
+        Ok(results)
+    }
+    fn prefetch_repo_mappings(&self, _repos: &[String]) {}
     fn mod_graph(&self) -> anyhow::Result<Vec<u8>>;
+    fn flags_as_proto(&self) -> anyhow::Result<Vec<u8>> {
+        Ok(Vec::new())
+    }
+    fn executable(&self) -> Option<&Path> {
+        None
+    }
+}
+
+const REPO_MAPPING_PREFETCH_CHUNK_SIZE: usize = 64;
+
+fn parse_repo_mappings_stream(
+    repos: &[&str],
+    json: &str,
+) -> anyhow::Result<HashMap<String, HashMap<String, String>>> {
+    let mut deserializer = Deserializer::from_str(json).into_iter::<HashMap<String, String>>();
+    let mut result = HashMap::with_capacity(repos.len());
+    for &repo in repos {
+        let mapping = deserializer
+            .next()
+            .ok_or_else(|| anyhow!("missing repo mapping for repository: {repo:?}"))??;
+        result.insert(repo.to_string(), mapping);
+    }
+    Ok(result)
 }
 
 pub struct BazelCLI {
     executable: PathBuf,
+    working_dir: Option<PathBuf>,
     repo_mappings: RwLock<HashMap<String, HashMap<String, String>>>,
 }
 
@@ -50,12 +95,24 @@ impl BazelCLI {
         }
     }
 
+    pub fn with_working_dir(executable: impl AsRef<Path>, working_dir: impl AsRef<Path>) -> Self {
+        Self {
+            executable: executable.as_ref().to_path_buf(),
+            working_dir: Some(working_dir.as_ref().to_path_buf()),
+            repo_mappings: Default::default(),
+        }
+    }
+
     fn run_command<I, S>(&self, args: I) -> anyhow::Result<Vec<u8>>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
-        let output = Command::new(&self.executable).args(args).output()?;
+        let mut cmd = Command::new(&self.executable);
+        if let Some(dir) = &self.working_dir {
+            cmd.current_dir(dir);
+        }
+        let output = cmd.args(args).output()?;
         if !output.status.success() {
             bail!(
                 "failed to run Bazel command with exit status {}, stderr={:?}",
@@ -145,20 +202,15 @@ impl BazelClient for BazelCLI {
         apparent_repo: &str,
         from_repo: &str,
     ) -> anyhow::Result<Option<String>> {
-        // First, check if we've already fetched the repo mapping for the repository specified by `from_repo`.
-        let mappings = self.repo_mappings.read();
-        if let Some(mapping) = mappings.get(from_repo) {
-            return Ok(mapping.get(apparent_repo).cloned());
+        if let Ok(mapping) = self.dump_repo_mapping(from_repo) {
+            Ok(mapping.get(apparent_repo).cloned())
+        } else {
+            // Cache empty mapping so repeated lookups for an unresolvable repo do not re-spawn Bazel.
+            self.repo_mappings
+                .write()
+                .insert(from_repo.to_string(), HashMap::new());
+            Ok(None)
         }
-        drop(mappings);
-
-        // Otherwise, fetch the repo mapping and cache it. For now, we always cache the result, even if the call failed.
-        let mapping = self.dump_repo_mapping(from_repo).unwrap_or_default();
-        let canonical_repo = mapping.get(apparent_repo).cloned();
-        self.repo_mappings
-            .write()
-            .insert(from_repo.to_string(), mapping);
-        Ok(canonical_repo)
     }
 
     fn clear_repo_mappings(&self) {
@@ -171,19 +223,15 @@ impl BazelClient for BazelCLI {
     }
 
     fn repo_mapping_keys(&self, from_repo: &str) -> anyhow::Result<Vec<String>> {
-        let mappings = self.repo_mappings.read();
-        if let Some(mapping) = mappings.get(from_repo) {
-            return Ok(mapping.keys().cloned().collect());
+        if let Ok(mapping) = self.dump_repo_mapping(from_repo) {
+            Ok(mapping.keys().cloned().collect())
+        } else {
+            // Cache empty mapping so repeated lookups for an unresolvable repo do not re-spawn Bazel.
+            self.repo_mappings
+                .write()
+                .insert(from_repo.to_string(), HashMap::new());
+            Ok(Vec::new())
         }
-        drop(mappings);
-
-        // Otherwise, fetch the repo mapping and cache it. For now, we always cache the result, even if the call failed.
-        let mapping = self.dump_repo_mapping(from_repo).unwrap_or_default();
-        let keys = mapping.keys().cloned().collect();
-        self.repo_mappings
-            .write()
-            .insert(from_repo.to_string(), mapping);
-        Ok(keys)
     }
 
     fn query_all_workspace_targets(&self) -> anyhow::Result<Vec<String>> {
@@ -200,17 +248,128 @@ impl BazelClient for BazelCLI {
         Ok(())
     }
 
+    fn fetch_repos(&self, repos: &[String]) -> Vec<String> {
+        if repos.is_empty() {
+            return Vec::new();
+        }
+        if repos.len() == 1 {
+            return match self.fetch_repo(&repos[0]) {
+                Ok(()) => Vec::new(),
+                Err(_) => vec![repos[0].clone()],
+            };
+        }
+
+        let mut args = Vec::with_capacity(1 + repos.len());
+        args.push("fetch".to_string());
+        for repo in repos {
+            args.push(format!("--repo=@@{repo}"));
+        }
+        if self.run_command(&args).is_ok() {
+            return Vec::new();
+        }
+
+        // Fall back to per-repo fetches so valid repos still materialize.
+        let mut failed = Vec::new();
+        for repo in repos {
+            if self.fetch_repo(repo).is_err() {
+                failed.push(repo.clone());
+            }
+        }
+        failed
+    }
+
     fn dump_repo_mapping(&self, repo: &str) -> anyhow::Result<HashMap<String, String>> {
+        if let Some(cached) = self.repo_mappings.read().get(repo).cloned() {
+            return Ok(cached);
+        }
         let output = self.run_command(["mod", "dump_repo_mapping", repo])?;
         let json = String::from_utf8(output)?;
-        let mut mappings = Deserializer::from_str(&json).into_iter::<HashMap<String, String>>();
-        Ok(mappings
-            .next()
-            .ok_or_else(|| anyhow!("missing repo mapping for repository: {repo:?}"))??)
+        let mut parsed = parse_repo_mappings_stream(&[repo], &json)?;
+        let mapping = parsed
+            .remove(repo)
+            .ok_or_else(|| anyhow!("missing repo mapping for repository: {repo:?}"))?;
+        self.repo_mappings
+            .write()
+            .insert(repo.to_string(), mapping.clone());
+        Ok(mapping)
+    }
+
+    fn dump_repo_mappings(
+        &self,
+        repos: &[&str],
+    ) -> anyhow::Result<HashMap<String, HashMap<String, String>>> {
+        let mut results = HashMap::with_capacity(repos.len());
+        let mut seen = HashSet::with_capacity(repos.len());
+        let mut uncached = Vec::new();
+        {
+            let mappings = self.repo_mappings.read();
+            for &repo in repos {
+                if !seen.insert(repo) {
+                    continue;
+                }
+                if let Some(cached) = mappings.get(repo) {
+                    results.insert(repo.to_string(), cached.clone());
+                } else {
+                    uncached.push(repo);
+                }
+            }
+        }
+
+        if uncached.is_empty() {
+            return Ok(results);
+        }
+
+        let mut args = Vec::with_capacity(2 + uncached.len());
+        args.push("mod");
+        args.push("dump_repo_mapping");
+        args.extend(uncached.iter().copied());
+
+        if let Ok(parsed) = self
+            .run_command(&args)
+            .and_then(|output| Ok(String::from_utf8(output)?))
+            .and_then(|json| parse_repo_mappings_stream(&uncached, &json))
+        {
+            let mut mappings = self.repo_mappings.write();
+            for (repo, mapping) in parsed {
+                mappings.insert(repo.clone(), mapping.clone());
+                results.insert(repo, mapping);
+            }
+            Ok(results)
+        } else {
+            for repo in uncached {
+                if let Ok(mapping) = self.dump_repo_mapping(repo) {
+                    results.insert(repo.to_string(), mapping);
+                }
+            }
+            Ok(results)
+        }
+    }
+
+    fn prefetch_repo_mappings(&self, repos: &[String]) {
+        let mut seen = HashSet::new();
+        let uncached: Vec<&str> = {
+            let mappings = self.repo_mappings.read();
+            repos
+                .iter()
+                .map(String::as_str)
+                .filter(|&repo| seen.insert(repo) && !mappings.contains_key(repo))
+                .collect()
+        };
+        for chunk in uncached.chunks(REPO_MAPPING_PREFETCH_CHUNK_SIZE) {
+            let _ = self.dump_repo_mappings(chunk);
+        }
     }
 
     fn mod_graph(&self) -> anyhow::Result<Vec<u8>> {
         self.run_command(["mod", "graph", "--output=json"])
+    }
+
+    fn flags_as_proto(&self) -> anyhow::Result<Vec<u8>> {
+        self.run_command(["help", "flags-as-proto"])
+    }
+
+    fn executable(&self) -> Option<&Path> {
+        Some(&self.executable)
     }
 }
 
@@ -218,7 +377,70 @@ impl Default for BazelCLI {
     fn default() -> Self {
         Self {
             executable: "bazel".into(),
+            working_dir: None,
             repo_mappings: Default::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_repo_mappings_stream_single() {
+        let parsed = parse_repo_mappings_stream(&[""], r#"{"rules_rust":"rules_rust+"}"#).unwrap();
+        assert_eq!(
+            parsed.get("").and_then(|m| m.get("rules_rust")),
+            Some(&"rules_rust+".to_string())
+        );
+    }
+
+    #[test]
+    fn test_parse_repo_mappings_stream_multiple() {
+        let json = r#"{"a":"a+"}
+{"b":"b+","c":"c+"}
+{}"#;
+        let parsed = parse_repo_mappings_stream(&["", "a+", "b+"], json).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[""].get("a").map(String::as_str), Some("a+"));
+        assert_eq!(parsed["a+"].get("b").map(String::as_str), Some("b+"));
+        assert_eq!(parsed["a+"].get("c").map(String::as_str), Some("c+"));
+        assert!(parsed["b+"].is_empty());
+    }
+
+    #[test]
+    fn test_parse_repo_mappings_stream_empty() {
+        let parsed = parse_repo_mappings_stream(&[], "").unwrap();
+        assert!(parsed.is_empty());
+    }
+
+    #[test]
+    fn test_parse_repo_mappings_stream_count_mismatch() {
+        let err = parse_repo_mappings_stream(&["", "a+"], r#"{"a":"a+"}"#).unwrap_err();
+        assert!(err.to_string().contains("missing repo mapping"));
+    }
+
+    #[test]
+    fn test_repo_mappings_cache_hit_and_clear() {
+        let cli = BazelCLI::new("/nonexistent/bazel");
+        let mut root_map = HashMap::new();
+        root_map.insert("foo".to_string(), "foo+".to_string());
+        cli.repo_mappings.write().insert(String::new(), root_map);
+
+        let dumped = cli.dump_repo_mapping("").unwrap();
+        assert_eq!(dumped.get("foo").map(String::as_str), Some("foo+"));
+        assert_eq!(
+            cli.resolve_repo_from_mapping("foo", "").unwrap(),
+            Some("foo+".to_string())
+        );
+        assert_eq!(cli.repo_mapping_keys("").unwrap(), vec!["foo".to_string()]);
+
+        let batch = cli.dump_repo_mappings(&["", ""]).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[""].get("foo").map(String::as_str), Some("foo+"));
+
+        cli.clear_repo_mappings();
+        assert!(cli.repo_mappings.read().is_empty());
     }
 }

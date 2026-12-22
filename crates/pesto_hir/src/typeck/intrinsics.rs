@@ -121,76 +121,234 @@ pub(crate) struct IntrinsicFunction {
     #[return_ref]
     pub params: Vec<IntrinsicFunctionParam>,
     pub ret_ty: Ty,
-    is_dict_constructor: bool,
+    pub is_dict_constructor: bool,
+}
+
+pub(crate) fn merge_dict_call_args<'a, I>(db: &'a dyn Db, args: I) -> Ty
+where
+    I: Iterator<Item = (&'a Argument, &'a Ty)>,
+{
+    let mut known_keys: Vec<(InternedString, Ty)> = Vec::new();
+    let mut insert_or_replace = |key: InternedString, val: Ty| {
+        if let Some((_, existing)) = known_keys.iter_mut().find(|(k, _)| *k == key) {
+            *existing = val;
+        } else {
+            known_keys.push((key, val));
+        }
+    };
+    let mut extra_key_tys: Vec<Ty> = Vec::new();
+    let mut extra_val_tys: Vec<Ty> = Vec::new();
+    for (arg, ty) in args {
+        match arg {
+            Argument::Keyword { name, .. } => {
+                insert_or_replace(
+                    InternedString::new(db, name.as_str().to_string().into_boxed_str()),
+                    ty.clone(),
+                );
+            }
+            Argument::Simple { .. } | Argument::UnpackedDict { .. } => {
+                match ty.kind() {
+                    TyKind::Dict(dk, dv, lit) => {
+                        let has_known = lit.as_ref().is_some_and(|l| !l.known_keys.is_empty());
+                        if let Some(lit) = lit {
+                            for (k, v) in &lit.known_keys {
+                                insert_or_replace(*k, v.clone());
+                            }
+                        }
+                        if !has_known {
+                            let is_unpacked = matches!(arg, Argument::UnpackedDict { .. });
+                            if is_unpacked {
+                                if !dk.is_unknown() || !dv.is_unknown() {
+                                    extra_key_tys.push(Ty::string());
+                                    if !dv.is_unknown() {
+                                        extra_val_tys.push(dv.clone().normalize());
+                                    }
+                                }
+                            } else {
+                                if !dk.is_unknown() {
+                                    extra_key_tys.push(dk.clone().normalize());
+                                }
+                                if !dv.is_unknown() {
+                                    extra_val_tys.push(dv.clone().normalize());
+                                }
+                            }
+                        }
+                    }
+                    _ if matches!(arg, Argument::Simple { .. }) => {
+                        collect_dict_pair_tys(ty, &mut extra_key_tys, &mut extra_val_tys);
+                    }
+                    _ => {}
+                }
+            }
+            Argument::UnpackedList { .. } => {}
+        }
+    }
+
+    let key_ty = if !known_keys.is_empty() {
+        if extra_key_tys.is_empty() {
+            Ty::string()
+        } else {
+            Ty::union(std::iter::once(Ty::string()).chain(extra_key_tys))
+        }
+    } else if !extra_key_tys.is_empty() {
+        Ty::union(extra_key_tys.into_iter())
+    } else {
+        Ty::unknown()
+    };
+
+    // Determine the common type of the dict values.
+    let value_ty = if known_keys.is_empty() && !extra_val_tys.is_empty() {
+        Ty::union(extra_val_tys.into_iter())
+    } else {
+        let mut all_vals = known_keys
+            .iter()
+            .map(|(_, ty)| ty.clone().normalize())
+            .chain(extra_val_tys);
+        all_vals
+            .next()
+            .and_then(|first_ty| {
+                all_vals.try_fold(first_ty, |acc, ty| {
+                    Ty::merge_compatible_container(&acc, &ty)
+                })
+            })
+            .unwrap_or_else(Ty::unknown)
+    };
+
+    let dict_lit = (!known_keys.is_empty()).then(|| {
+        Arc::new(DictLiteral {
+            expr: None,
+            known_keys: known_keys.into_boxed_slice(),
+        })
+    });
+
+    TyKind::Dict(key_ty, value_ty, dict_lit).intern()
+}
+
+fn collect_dict_pair_elem_tys(elem: &Ty, keys: &mut Vec<Ty>, vals: &mut Vec<Ty>) {
+    let push_concrete = |ty: &Ty, out: &mut Vec<Ty>| {
+        let widened = ty.widen();
+        if !matches!(
+            widened.kind(),
+            TyKind::Unknown | TyKind::Any | TyKind::Unbound | TyKind::Never
+        ) {
+            out.push(widened.normalize());
+        }
+    };
+    match elem.kind() {
+        TyKind::Tuple(TupleVariants::Simple(pair)) if pair.len() == 2 => {
+            push_concrete(&pair[0], keys);
+            push_concrete(&pair[1], vals);
+        }
+        TyKind::List(t)
+        | TyKind::Tuple(TupleVariants::Variable(t))
+        | TyKind::Protocol(typeck::Protocol::Iterable(t) | typeck::Protocol::Sequence(t)) => {
+            push_concrete(t, keys);
+            push_concrete(t, vals);
+        }
+        TyKind::Union(elems) => {
+            for e in elems {
+                collect_dict_pair_elem_tys(e, keys, vals);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_dict_pair_tys(ty: &Ty, keys: &mut Vec<Ty>, vals: &mut Vec<Ty>) {
+    match ty.kind() {
+        TyKind::List(elem)
+        | TyKind::Tuple(TupleVariants::Variable(elem))
+        | TyKind::Protocol(typeck::Protocol::Iterable(elem) | typeck::Protocol::Sequence(elem)) => {
+            collect_dict_pair_elem_tys(elem, keys, vals);
+        }
+        TyKind::Tuple(TupleVariants::Simple(elems)) => {
+            for elem in elems {
+                collect_dict_pair_elem_tys(elem, keys, vals);
+            }
+        }
+        TyKind::Union(variants) => {
+            for variant in variants {
+                if !matches!(variant.kind(), TyKind::None) {
+                    collect_dict_pair_tys(variant, keys, vals);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn iterable_elem_ty(ty: &Ty) -> Ty {
+    match ty.kind() {
+        TyKind::List(e)
+        | TyKind::Depset(e)
+        | TyKind::Tuple(TupleVariants::Variable(e))
+        | TyKind::Protocol(typeck::Protocol::Iterable(e) | typeck::Protocol::Sequence(e)) => {
+            e.clone()
+        }
+        TyKind::Tuple(TupleVariants::Simple(es)) => {
+            if es.is_empty() {
+                Ty::unknown()
+            } else {
+                Ty::union(es.iter().cloned())
+            }
+        }
+        TyKind::Dict(k, _, _) => k.clone(),
+        TyKind::Range => Ty::int(),
+        TyKind::String(_) | TyKind::StringElems => Ty::string(),
+        TyKind::Bytes | TyKind::BytesElems => Ty::int(),
+        TyKind::Union(tys) => {
+            let mut elem_tys = Vec::new();
+            for variant in tys {
+                if matches!(variant.kind(), TyKind::None) {
+                    continue;
+                }
+                let elem = iterable_elem_ty(variant);
+                if elem.is_unknown() {
+                    return Ty::unknown();
+                }
+                elem_tys.push(elem);
+            }
+            if elem_tys.is_empty() {
+                Ty::unknown()
+            } else {
+                Ty::union(elem_tys.into_iter())
+            }
+        }
+        _ => Ty::unknown(),
+    }
 }
 
 impl IntrinsicFunction {
-    pub(crate) fn maybe_unique_ret_type<'a, I>(&'a self, db: &'a dyn Db, args: I) -> Option<Ty>
+    pub(crate) fn maybe_unique_ret_type<'a, I>(&'a self, db: &'a dyn Db, mut args: I) -> Option<Ty>
     where
         I: Iterator<Item = (&'a Argument, &'a Ty)>,
     {
-        if !self.is_dict_constructor(db) {
-            return None;
-        }
-
-        let mut known_keys: Vec<(InternedString, Ty)> = Vec::new();
-        let mut insert_or_replace = |key: InternedString, val: Ty| {
-            if let Some((_, existing)) = known_keys.iter_mut().find(|(k, _)| *k == key) {
-                *existing = val;
-            } else {
-                known_keys.push((key, val));
-            }
-        };
-        for (arg, ty) in args {
-            match arg {
-                Argument::Keyword { name, .. } => {
-                    insert_or_replace(
-                        InternedString::new(db, name.as_str().to_string().into_boxed_str()),
-                        ty.clone(),
-                    );
+        match self.name(db).as_str() {
+            "dict" => Some(merge_dict_call_args(db, args)),
+            "list" => {
+                let first =
+                    args.find_map(|(arg, ty)| matches!(arg, Argument::Simple { .. }).then_some(ty));
+                match first {
+                    None => Some(Ty::list(Ty::unknown())),
+                    Some(ty) => Some(Ty::list(iterable_elem_ty(ty))),
                 }
-                Argument::Simple { .. } | Argument::UnpackedDict { .. } => {
-                    if let TyKind::Dict(_, _, Some(lit)) = ty.kind() {
-                        for (k, v) in &lit.known_keys {
-                            insert_or_replace(*k, v.clone());
+            }
+            "tuple" => {
+                let first =
+                    args.find_map(|(arg, ty)| matches!(arg, Argument::Simple { .. }).then_some(ty));
+                match first {
+                    None => Some(TyKind::Tuple(TupleVariants::Simple(smallvec![])).intern()),
+                    Some(ty) => {
+                        if matches!(ty.kind(), TyKind::Tuple(TupleVariants::Simple(_))) {
+                            Some(ty.clone())
+                        } else {
+                            Some(TyKind::Tuple(TupleVariants::Variable(iterable_elem_ty(ty))).intern())
                         }
                     }
                 }
-                Argument::UnpackedList { .. } => {}
             }
+            _ => None,
         }
-
-        let key_ty = if known_keys.is_empty() {
-            Ty::unknown()
-        } else {
-            Ty::string()
-        };
-
-        // Determine the common type of the dict values.
-        let mut iter = known_keys.iter().map(|(_, ty)| ty);
-        let value_ty = iter
-            .next()
-            .and_then(|first_ty| {
-                iter.all(|ty| match (ty.kind(), first_ty.kind()) {
-                    (TyKind::Attribute(_), TyKind::Attribute(_)) => true,
-                    _ => ty == first_ty,
-                })
-                .then_some(first_ty)
-            })
-            .cloned()
-            .unwrap_or_else(Ty::unknown);
-
-        Some(
-            TyKind::Dict(
-                key_ty,
-                value_ty,
-                Some(Arc::new(DictLiteral {
-                    expr: None,
-                    known_keys: known_keys.into_boxed_slice(),
-                })),
-            )
-            .intern(),
-        )
     }
 }
 
@@ -1718,7 +1876,7 @@ x.get("three")                          # None
 x.get("three", 0)                       # 0
 ```
 "#,
-                vec![positional(BoundVar(0)), positional_opt(BoundVar(1))],
+                vec![positional(BoundVar(0)), positional_opt(Any)],
                 BoundVar(1),
                 2,
             ),
@@ -1776,7 +1934,7 @@ x.pop("three", 0)                       # 0
 x.pop("four")                           # error: missing key
 ```
 "#,
-                vec![positional(BoundVar(0)), positional_opt(BoundVar(1))],
+                vec![positional(BoundVar(0)), positional_opt(Any)],
                 BoundVar(1),
                 2,
             ),

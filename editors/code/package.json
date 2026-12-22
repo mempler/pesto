@@ -1,7 +1,7 @@
 {
   "name": "pesto",
   "displayName": "Pesto — Bazel Starlark",
-  "description": "Language server (LSP) and Starlark debugger (DAP) for Bazel workspaces (BUILD, MODULE.bazel, .bzl, .scl).",
+  "description": "Language server (LSP) and Starlark debugger (DAP) for Bazel workspaces (BUILD, MODULE.bazel, .bzl, .scl, .bazelrc, .bazeliskrc).",
   "version": "0.1.22",
   "publisher": "mempler",
   "icon": "assets/icon.png",
@@ -29,6 +29,8 @@
     "starlark",
     "bzl",
     "bzlmod",
+    "bazelrc",
+    "bazeliskrc",
     "build",
     "lsp",
     "dap",
@@ -150,10 +152,10 @@
         },
         "pesto.useCodeFlowAnalysis.enable": {
           "type": "boolean",
-          "default": false,
+          "default": true,
           "scope": "resource",
           "order": 21,
-          "markdownDescription": "Enable experimental code-flow analysis during type checking."
+          "markdownDescription": "Enable code-flow analysis and type-guard narrowing during type checking."
         },
         "pesto.enableLabelCompletions": {
           "type": "boolean",
@@ -364,7 +366,7 @@
         },
         {
           "command": "pesto.showSyntaxTree",
-          "when": "editorLangId == starlark"
+          "when": "editorLangId == starlark || editorLangId == bazelrc || editorLangId == bazeliskrc"
         },
         {
           "command": "pesto.refreshTargets",
@@ -716,6 +718,16 @@
         "language": "starlark",
         "scopeName": "source.starlark",
         "path": "./syntaxes/starlark.tmLanguage.json"
+      },
+      {
+        "language": "bazelrc",
+        "scopeName": "source.bazelrc",
+        "path": "./syntaxes/bazelrc.tmLanguage.json"
+      },
+      {
+        "language": "bazeliskrc",
+        "scopeName": "source.bazeliskrc",
+        "path": "./syntaxes/bazeliskrc.tmLanguage.json"
       }
     ],
     "languages": [
@@ -755,6 +767,35 @@
         "filenames": [
           "MODULE.bazel.lock"
         ]
+      },
+      {
+        "id": "bazelrc",
+        "aliases": [
+          "Bazel RC",
+          "bazelrc"
+        ],
+        "filenames": [
+          ".bazelrc"
+        ],
+        "filenamePatterns": [
+          "*.bazelrc",
+          ".bazelrc.*"
+        ],
+        "configuration": "./syntaxes/bazelrc.configuration.json"
+      },
+      {
+        "id": "bazeliskrc",
+        "aliases": [
+          "Bazelisk RC",
+          "bazeliskrc"
+        ],
+        "filenames": [
+          ".bazeliskrc"
+        ],
+        "filenamePatterns": [
+          "*.bazeliskrc"
+        ],
+        "configuration": "./syntaxes/bazeliskrc.configuration.json"
       }
     ]
   },

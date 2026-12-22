@@ -1,3 +1,4 @@
+use pesto_common::Db as _;
 use pesto_syntax::TextRange;
 
 use crate::Database;
@@ -6,6 +7,10 @@ use crate::find_references::OccurrenceKind;
 use crate::find_references::find_symbol_occurrences;
 
 pub(crate) fn linked_editing_ranges(db: &Database, pos: FilePosition) -> Option<Vec<TextRange>> {
+    let file = db.get_file(pos.file_id)?;
+    if !file.api_context(db).is_starlark() {
+        return None;
+    }
     let res = find_symbol_occurrences(db, pos, false, false)?;
     if res
         .occurrences

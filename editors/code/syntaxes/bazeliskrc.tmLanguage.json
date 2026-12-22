@@ -1,0 +1,42 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Bazelisk RC",
+  "scopeName": "source.bazeliskrc",
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#entry" }
+  ],
+  "repository": {
+    "comment": {
+      "match": "^\\s*#.*$",
+      "name": "comment.line.number-sign.bazeliskrc"
+    },
+    "entry": {
+      "begin": "^\\s*(?:(USE_BAZEL_VERSION|USE_BAZEL_FALLBACK_VERSION|BAZELISK_BASE_URL|BAZELISK_FORMAT_URL|BAZELISK_VERIFY_SHA256|BAZELISK_HOME|BAZELISK_HOME_LINUX|BAZELISK_HOME_DARWIN|BAZELISK_HOME_WINDOWS|BAZELISK_GITHUB_TOKEN|BAZELISK_SKIP_WRAPPER|BAZELISK_NOJDK|BAZELISK_SHUTDOWN|BAZELISK_CLEAN|BAZELISK_INCOMPATIBLE_FLAGS|BAZELISK_USER_AGENT|NETRC)|([A-Za-z_][A-Za-z0-9_]*))\\s*(=)",
+      "beginCaptures": {
+        "1": { "name": "support.constant.option.bazeliskrc" },
+        "2": { "name": "variable.other.unknown.bazeliskrc" },
+        "3": { "name": "keyword.operator.assignment.bazeliskrc" }
+      },
+      "end": "$",
+      "patterns": [
+        {
+          "match": "%[vomeh%]",
+          "name": "constant.character.format.placeholder.bazeliskrc"
+        },
+        {
+          "match": "\\b(?:true|false|yes|no|on|off|1|0)\\b",
+          "name": "constant.language.boolean.bazeliskrc"
+        },
+        {
+          "match": "\\b(?:latest|last_green|last_rc|rolling|[0-9]+\\.x|[0-9]+\\.[0-9]+\\.[0-9]+(?:[A-Za-z0-9._+-]*)?)\\b",
+          "name": "constant.numeric.version.bazeliskrc"
+        },
+        {
+          "match": "https?://[^\\s%]+",
+          "name": "markup.underline.link.bazeliskrc"
+        }
+      ]
+    }
+  }
+}

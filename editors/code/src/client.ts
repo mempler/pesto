@@ -19,13 +19,14 @@ import { StatusController } from './status.js';
 import {
   errorMessage,
   findBazelWorkspaceFolders,
+  PESTO_LANGUAGE_IDS,
   readPestoConfig,
   showNotification,
-  STARLARK_LANGUAGE_ID,
 } from './util.js';
+import { BUILTIN_SCHEME } from './virtualDocs.js';
 
 const WATCHED_FILES_GLOB =
-  '**/{BUILD,BUILD.bazel,BUILD.*,*.BUILD,*.BUILD.bazel,MODULE.bazel,*.MODULE.bazel,MODULE.bazel.lock,REPO.bazel,VENDOR.bazel,WORKSPACE,WORKSPACE.bazel,WORKSPACE.bzlmod,*.bzl,*.scl,*.cquery,prelude_bazel}';
+  '**/{BUILD,BUILD.bazel,BUILD.*,*.BUILD,*.BUILD.bazel,MODULE.bazel,*.MODULE.bazel,MODULE.bazel.lock,REPO.bazel,VENDOR.bazel,WORKSPACE,WORKSPACE.bazel,WORKSPACE.bzlmod,*.bzl,*.scl,*.cquery,prelude_bazel,.bazelrc,*.bazelrc,.bazelrc.*,.bazeliskrc,*.bazeliskrc,.bazelversion}';
 
 const MAX_CRASH_RESTARTS = 3;
 const CRASH_WINDOW_MS = 3 * 60 * 1000;
@@ -95,12 +96,17 @@ export class PestoClientManager implements vscode.Disposable {
   private readonly clients = new Map<string, ManagedClient>();
   private restarting = false;
   private primaryBinary: { path: string; source: 'debug' | 'config' | 'bundled' | 'path'; version?: string } | undefined;
+  private onClientRunningCallback: (() => void) | undefined;
 
   constructor(
     private readonly extensionContext: vscode.ExtensionContext,
     private readonly log: vscode.LogOutputChannel,
     private readonly status: StatusController,
   ) {}
+
+  setOnClientRunning(callback: () => void): void {
+    this.onClientRunningCallback = callback;
+  }
 
   get activeBinaryInfo() {
     return this.primaryBinary;
@@ -138,10 +144,10 @@ export class PestoClientManager implements vscode.Disposable {
 
     if (bazelFolders.length <= 1) {
       const folder = bazelFolders[0] ?? vscode.workspace.workspaceFolders?.[0];
-      await this.startClient('default', folder, false);
+      await this.startClient('default', folder, false, true);
     } else {
-      for (const folder of bazelFolders) {
-        await this.startClient(folder.uri.toString(), folder, true);
+      for (const [index, folder] of bazelFolders.entries()) {
+        await this.startClient(folder.uri.toString(), folder, true, index === 0);
       }
     }
   }
@@ -230,6 +236,7 @@ export class PestoClientManager implements vscode.Disposable {
     key: string,
     folder: vscode.WorkspaceFolder | undefined,
     scopedSelector: boolean,
+    includeVirtualBuiltins: boolean,
   ): Promise<void> {
     const resolution = this.resolveBinary(folder);
     if (!resolution.found) {
@@ -258,14 +265,18 @@ export class PestoClientManager implements vscode.Disposable {
     );
     const documentSelector: LanguageClientOptions['documentSelector'] =
       scopedSelector && folder
-        ? [
-            {
-              scheme: 'file',
-              language: STARLARK_LANGUAGE_ID,
-              pattern: `${folder.uri.fsPath.split(path.sep).join('/')}/**/*`,
-            },
-          ]
-        : [{ scheme: 'file', language: STARLARK_LANGUAGE_ID }];
+        ? PESTO_LANGUAGE_IDS.map((language) => ({
+            scheme: 'file',
+            language,
+            pattern: `${folder.uri.fsPath.split(path.sep).join('/')}/**/*`,
+          }))
+        : PESTO_LANGUAGE_IDS.map((language) => ({ scheme: 'file', language }));
+
+    if (includeVirtualBuiltins) {
+      for (const language of PESTO_LANGUAGE_IDS) {
+        documentSelector.push({ scheme: BUILTIN_SCHEME, language });
+      }
+    }
 
     const label = folder ? `Pesto (${folder.name})` : 'Pesto';
     const clientOptions: LanguageClientOptions = {
@@ -274,6 +285,9 @@ export class PestoClientManager implements vscode.Disposable {
       outputChannel: this.log,
       traceOutputChannel: this.log,
       errorHandler: new PestoErrorHandler(this.log, this.status, label),
+      initializationOptions: {
+        builtinVirtualDocs: true,
+      },
       synchronize: {
         fileEvents: watcher,
       },
@@ -296,6 +310,7 @@ export class PestoClientManager implements vscode.Disposable {
         } else if (event.newState === State.Running) {
           const info = this.clients.get(key);
           this.status.setRunning(info?.version, info?.binarySource, info?.workspaceMode);
+          this.onClientRunningCallback?.();
         } else if (event.newState === State.Stopped && !this.restarting) {
           this.status.setStopped();
         }

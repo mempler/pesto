@@ -1,0 +1,81 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Bazel RC",
+  "scopeName": "source.bazelrc",
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#import" },
+    { "include": "#command" },
+    { "include": "#starlark-flag" },
+    { "include": "#long-flag" },
+    { "include": "#short-flag" },
+    { "include": "#string-double" },
+    { "include": "#string-single" },
+    { "include": "#continuation" }
+  ],
+  "repository": {
+    "comment": {
+      "match": "(?:^|(?<=\\s))#.*$",
+      "name": "comment.line.number-sign.bazelrc"
+    },
+    "import": {
+      "match": "^\\s*(try-import|import)\\b\\s*(%workspace%)?",
+      "captures": {
+        "1": { "name": "keyword.control.import.bazelrc" },
+        "2": { "name": "constant.language.placeholder.bazelrc" }
+      }
+    },
+    "command": {
+      "match": "^\\s*([a-z][a-z0-9_-]*)(?:(:)(?!\\s)([^\\s#]+))?",
+      "captures": {
+        "1": { "name": "entity.name.section.command.bazelrc" },
+        "2": { "name": "punctuation.separator.config.bazelrc" },
+        "3": { "name": "entity.name.type.config.bazelrc" }
+      }
+    },
+    "starlark-flag": {
+      "match": "(--(?:no)?(?:@@|@|//)[^\\s=#]+)(?:(=)([^\\s#\"']*))?",
+      "captures": {
+        "1": { "name": "entity.name.tag.starlark-flag.bazelrc" },
+        "2": { "name": "keyword.operator.assignment.bazelrc" },
+        "3": { "name": "string.unquoted.value.bazelrc" }
+      }
+    },
+    "long-flag": {
+      "match": "(--[A-Za-z_][A-Za-z0-9_-]*)(?:(=)([^\\s#\"']*))?",
+      "captures": {
+        "1": { "name": "variable.parameter.flag.bazelrc" },
+        "2": { "name": "keyword.operator.assignment.bazelrc" },
+        "3": { "name": "string.unquoted.value.bazelrc" }
+      }
+    },
+    "short-flag": {
+      "match": "(?<=\\s)(-[A-Za-z])(?:(=)([^\\s#\"']*))?",
+      "captures": {
+        "1": { "name": "variable.parameter.flag.short.bazelrc" },
+        "2": { "name": "keyword.operator.assignment.bazelrc" },
+        "3": { "name": "string.unquoted.value.bazelrc" }
+      }
+    },
+    "string-double": {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.bazelrc",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.bazelrc"
+        }
+      ]
+    },
+    "string-single": {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.bazelrc"
+    },
+    "continuation": {
+      "match": "\\\\$",
+      "name": "constant.character.escape.line-continuation.bazelrc"
+    }
+  }
+}

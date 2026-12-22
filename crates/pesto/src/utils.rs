@@ -70,8 +70,32 @@ where
     let Ok(Some(source_line_index)) = snapshot.analysis_snapshot.line_index(source_file_id) else {
         return Vec::<lsp_types::Location>::new().into();
     };
+    response_from_locations_with_line_index(snapshot, source_line_index, locations)
+}
 
-    // let get_line_index = |file_id| snapshot.analysis_snapshot.line_index(file_id);
+pub(crate) fn response_from_locations_with_line_index<T, U>(
+    snapshot: &ServerSnapshot,
+    source_line_index: &LineIndex,
+    locations: T,
+) -> U
+where
+    T: Iterator<Item = LocationLink>,
+    U: From<Vec<lsp_types::Location>> + From<Vec<lsp_types::LocationLink>>,
+{
+    let resolve_virtual_target = |virtual_path: &str| -> Option<(lsp_types::Uri, String)> {
+        let content = snapshot
+            .analysis_snapshot
+            .virtual_document(virtual_path)
+            .ok()??;
+        let uri = if snapshot.config.supports_virtual_builtins {
+            convert::virtual_url_from_path(virtual_path)?
+        } else {
+            let path = snapshot.materialize_virtual_builtin(virtual_path, &content)?;
+            convert::url_from_path_buf(path)?
+        };
+        Some((uri, content))
+    };
+
     let to_lsp_location = |location: LocationLink| -> Option<lsp_types::Location> {
         let location = match location {
             LocationLink::Local {
@@ -98,6 +122,17 @@ where
                 uri: convert::url_from_path_buf(target_path)?,
                 range: Default::default(),
             },
+            LocationLink::Virtual {
+                target_selection_range,
+                virtual_path,
+                ..
+            } => {
+                let (uri, content) = resolve_virtual_target(&virtual_path)?;
+                let target_line_index = LineIndex::new(&content);
+                let range =
+                    convert::lsp_range_from_text_range(target_selection_range, &target_line_index)?;
+                lsp_types::Location { uri, range }
+            }
         };
 
         Some(location)
@@ -140,6 +175,27 @@ where
                 target_selection_range: Default::default(),
                 target_uri: convert::url_from_path_buf(target_path)?,
             },
+            LocationLink::Virtual {
+                origin_selection_range,
+                target_range,
+                target_selection_range,
+                virtual_path,
+            } => {
+                let (target_uri, content) = resolve_virtual_target(&virtual_path)?;
+                let target_line_index = LineIndex::new(&content);
+                let target_range =
+                    convert::lsp_range_from_text_range(target_range, &target_line_index)?;
+                let target_selection_range =
+                    convert::lsp_range_from_text_range(target_selection_range, &target_line_index)?;
+                lsp_types::LocationLink {
+                    origin_selection_range: origin_selection_range.and_then(|range| {
+                        convert::lsp_range_from_text_range(range, source_line_index)
+                    }),
+                    target_range,
+                    target_selection_range,
+                    target_uri,
+                }
+            }
         };
 
         Some(location_link)

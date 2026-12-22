@@ -10,6 +10,9 @@ pub use crate::label::Label;
 pub use crate::label::ParseError;
 
 pub mod attr;
+pub mod bazel_flags;
+pub mod bazeliskrc;
+pub mod bazelrc;
 pub mod build_language;
 pub mod bzlmod;
 pub mod client;
@@ -167,6 +170,14 @@ pub enum APIContext {
     Cquery,
     Vendor,
     Scl,
+    Bazelrc,
+    Bazeliskrc,
+}
+
+impl APIContext {
+    pub const fn is_starlark(&self) -> bool {
+        !matches!(self, Self::Bazelrc | Self::Bazeliskrc)
+    }
 }
 
 #[expect(clippy::case_sensitive_file_extension_comparisons)]
@@ -175,6 +186,17 @@ pub fn is_build_file_name(file_name: &str) -> bool {
         || file_name.starts_with("BUILD.")
         || file_name.ends_with(".BUILD")
         || file_name.ends_with(".BUILD.bazel")
+}
+
+pub fn is_bazelrc_file_name(file_name: &str) -> bool {
+    file_name == ".bazelrc"
+        || (file_name.ends_with(".bazelrc") && file_name.len() > ".bazelrc".len())
+        || (file_name.starts_with(".bazelrc.") && file_name.len() > ".bazelrc.".len())
+}
+
+pub fn is_bazeliskrc_file_name(file_name: &str) -> bool {
+    file_name == ".bazeliskrc"
+        || (file_name.ends_with(".bazeliskrc") && file_name.len() > ".bazeliskrc".len())
 }
 
 pub fn load_builtins(path: impl AsRef<Path>) -> anyhow::Result<Builtins> {
@@ -223,8 +245,31 @@ mod tests {
     use std::fs;
     use std::io;
 
+    use super::APIContext;
+    use super::is_bazeliskrc_file_name;
+    use super::is_bazelrc_file_name;
     use super::is_build_file_name;
     use super::resolve_workspace;
+
+    #[test]
+    fn bazelrc_and_bazeliskrc_file_names() {
+        assert!(is_bazelrc_file_name(".bazelrc"));
+        assert!(is_bazelrc_file_name("ci.bazelrc"));
+        assert!(is_bazelrc_file_name(".bazelrc.user"));
+        assert!(!is_bazelrc_file_name("bazelrc"));
+        assert!(!is_bazelrc_file_name(".bazelrc."));
+        assert!(!is_bazelrc_file_name("foo.bazelrc.bak"));
+
+        assert!(is_bazeliskrc_file_name(".bazeliskrc"));
+        assert!(is_bazeliskrc_file_name("ci.bazeliskrc"));
+        assert!(!is_bazeliskrc_file_name("bazeliskrc"));
+        assert!(!is_bazeliskrc_file_name(".bazeliskrc.bak"));
+
+        assert!(APIContext::Bzl.is_starlark());
+        assert!(APIContext::Build.is_starlark());
+        assert!(!APIContext::Bazelrc.is_starlark());
+        assert!(!APIContext::Bazeliskrc.is_starlark());
+    }
 
     #[test]
     fn build_file_names() {

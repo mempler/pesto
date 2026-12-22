@@ -281,6 +281,15 @@ pub(crate) fn code_actions(
     range: TextRange,
 ) -> Option<Vec<CodeAction>> {
     let file = db.get_file(file_id)?;
+    match file.api_context(db) {
+        pesto_bazel::APIContext::Bazelrc => {
+            return crate::bazelrc::code_actions(db, file_id, range);
+        }
+        pesto_bazel::APIContext::Bazeliskrc => {
+            return crate::bazeliskrc::code_actions(db, file_id, range);
+        }
+        _ => {}
+    }
     let source = file.contents(db);
     let parse = parse(db, file);
     let root = parse.syntax(db);

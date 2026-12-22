@@ -84,7 +84,7 @@ pub struct CompletionItem {
     pub documentation: Option<String>,
     pub is_snippet: bool,
     pub additional_text_edits: Vec<TextEdit>,
-    relevance: CompletionRelevance,
+    pub(crate) relevance: CompletionRelevance,
 }
 
 impl std::fmt::Debug for CompletionItem {
@@ -110,7 +110,7 @@ fn format_doc(doc: Option<String>) -> Option<String> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum CompletionRelevance {
+pub(crate) enum CompletionRelevance {
     Ranked(u16),
     Parameter,
     VariableOrKeyword,
@@ -189,6 +189,7 @@ enum NameContext {
 struct NameRefContext {
     names: FxHashMap<Name, ScopeDef>,
     params: Vec<(Param, Type)>,
+    extra_kwarg_keys: Vec<(String, Type)>,
     is_in_def: bool,
     is_in_for: bool,
     is_lone_expr: bool,
@@ -265,6 +266,17 @@ pub(crate) fn completions(
     trigger_character: Option<String>,
     allow_snippets: bool,
 ) -> Option<Vec<CompletionItem>> {
+    if let Some(file) = db.get_file(pos.file_id) {
+        match file.api_context(db) {
+            APIContext::Bazelrc => {
+                return crate::bazelrc::completions(db, pos, trigger_character, allow_snippets);
+            }
+            APIContext::Bazeliskrc => {
+                return crate::bazeliskrc::completions(db, pos, trigger_character, allow_snippets);
+            }
+            _ => {}
+        }
+    }
     let ctx = CompletionContext::new(db, pos, trigger_character.clone())?;
     let mut items = Vec::new();
 
@@ -272,6 +284,7 @@ pub(crate) fn completions(
         CompletionAnalysis::NameRef(NameRefContext {
             names,
             params,
+            extra_kwarg_keys,
             is_lone_expr,
             is_in_def,
             is_in_for,
@@ -297,6 +310,21 @@ pub(crate) fn completions(
                     mode: Some(CompletionMode::InsertText(format!("{} = ", name.as_str()))),
                     detail: Some(ty.display(db).to_string()),
                     documentation: format_doc(param.doc(db)),
+                    is_snippet: false,
+                    relevance: CompletionRelevance::Parameter,
+                    filter_text: None,
+                    additional_text_edits: Vec::new(),
+                });
+            }
+
+            // Add completions for extra inferred **kwargs keys.
+            for (key, ty) in extra_kwarg_keys {
+                items.push(CompletionItem {
+                    label: format!("{key}="),
+                    kind: CompletionItemKind::Variable,
+                    mode: Some(CompletionMode::InsertText(format!("{key} = "))),
+                    detail: (!ty.is_unknown_or_any()).then(|| ty.display(db).to_string()),
+                    documentation: None,
                     is_snippet: false,
                     relevance: CompletionRelevance::Parameter,
                     filter_text: None,
@@ -565,12 +593,12 @@ pub(crate) fn completions(
             let file = db.get_file(file_id)?;
             let ty = sema.type_of_expr(file, &lhs)?;
 
-            for key in ty.known_keys(db)? {
+            for (key, val_ty) in ty.known_keys_with_tys(db)? {
                 items.push(CompletionItem {
                     label: key,
                     kind: CompletionItemKind::Constant,
                     mode: None,
-                    detail: None,
+                    detail: (!val_ty.is_unknown_or_any()).then(|| val_ty.display(db).to_string()),
                     documentation: None,
                     relevance: CompletionRelevance::VariableOrKeyword,
                     filter_text: None,
@@ -1430,13 +1458,46 @@ fn maybe_str_context(
         let load_stmt = ast::LoadStmt::cast(parent.parent()?)?;
         return Some(StringContext::LoadItem { file_id, load_stmt });
     } else if let Some(expr) = ast::LiteralExpr::cast(parent) {
-        if let Some(index_expr) = ast::IndexExpr::cast(expr.syntax().parent()?)
-            && index_expr.index() == Some(ast::Expression::Literal(expr.clone()))
-        {
-            return Some(StringContext::DictKey {
-                file_id,
-                lhs: index_expr.lhs()?,
-            });
+        if let Some(parent_node) = expr.syntax().parent() {
+            if let Some(index_expr) = ast::IndexExpr::cast(parent_node.clone())
+                && index_expr.index() == Some(ast::Expression::Literal(expr.clone()))
+            {
+                return Some(StringContext::DictKey {
+                    file_id,
+                    lhs: index_expr.lhs()?,
+                });
+            }
+            if let Some(simple_arg) = ast::SimpleArgument::cast(parent_node.clone())
+                && let Some(args_node) = simple_arg.syntax().parent().and_then(ast::Arguments::cast)
+                && args_node
+                    .arguments()
+                    .next()
+                    .is_some_and(|first| first.syntax() == simple_arg.syntax())
+                && let Some(call_expr) = args_node.syntax().parent().and_then(ast::CallExpr::cast)
+                && let Some(ast::Expression::Dot(dot_expr)) = call_expr.callee()
+                && dot_expr
+                    .field()
+                    .and_then(|f| f.name())
+                    .is_some_and(|tok| matches!(tok.text(), "get" | "pop" | "setdefault"))
+            {
+                return Some(StringContext::DictKey {
+                    file_id,
+                    lhs: dot_expr.expr()?,
+                });
+            }
+            if let Some(bin_expr) = ast::BinaryExpr::cast(parent_node)
+                && bin_expr
+                    .lhs()
+                    .is_some_and(|lhs| lhs == ast::Expression::Literal(expr.clone()))
+                && bin_expr
+                    .binary_op_info()
+                    .is_some_and(|(_, op)| matches!(op, ast::BinaryOp::MemberOp(_)))
+            {
+                return Some(StringContext::DictKey {
+                    file_id,
+                    lhs: bin_expr.rhs()?,
+                });
+            }
         }
 
         if db
@@ -1551,6 +1612,9 @@ impl CompletionContext {
         FilePosition { file_id, pos }: FilePosition,
         trigger_character: Option<String>,
     ) -> Option<Self> {
+        if matches!(trigger_character.as_deref(), Some("-" | "=" | "%")) {
+            return None;
+        }
         // Reparse the file with a dummy identifier inserted at the current offset.
         let sema = Semantics::new(db);
         let file = db.get_file(file_id)?;
@@ -1602,23 +1666,47 @@ impl CompletionContext {
                     .collect::<Vec<_>>()
             });
 
-            let params = args
+            let (params, extra_kwarg_keys) = args
                 .and_then(|arg| arg.syntax().parent())
                 .and_then(ast::CallExpr::cast)
                 .and_then(|expr| expr.callee())
                 .and_then(|expr| sema.type_of_expr(file, &expr))
-                .map_or_else(Vec::new, |ty| {
-                    ty.params(db)
-                        .into_iter()
-                        .filter_map(|(param, param_ty)| match param.name(db) {
-                            Some(name)
-                                if keyword_args.iter().all(|kwarg| kwarg != name.as_str()) =>
-                            {
-                                Some((param, param_ty))
+                .map_or_else(|| (Vec::new(), Vec::new()), |ty| {
+                    let mut seen: HashSet<String> = keyword_args.iter().cloned().collect();
+                    let direct_params = ty.params(db);
+                    let mut params = Vec::new();
+                    let mut kwarg_param_tys = Vec::new();
+                    for (param, param_ty) in direct_params {
+                        if param.is_kwargs_dict(db) {
+                            kwarg_param_tys.push(param_ty);
+                            continue;
+                        }
+                        if let Some(name) = param.name(db)
+                            && !name.is_missing()
+                            && seen.insert(name.as_str().to_string())
+                        {
+                            params.push((param, param_ty));
+                        }
+                    }
+                    for (param, param_ty) in ty.forwarded_kwargs_params(db) {
+                        if let Some(name) = param.name(db)
+                            && !name.is_missing()
+                            && seen.insert(name.as_str().to_string())
+                        {
+                            params.push((param, param_ty));
+                        }
+                    }
+                    let mut extra_kwarg_keys = Vec::new();
+                    for kw_ty in kwarg_param_tys {
+                        if let Some(keys) = kw_ty.known_keys_with_tys(db) {
+                            for (key, val_ty) in keys {
+                                if seen.insert(key.clone()) {
+                                    extra_kwarg_keys.push((key, val_ty));
+                                }
                             }
-                            _ => None,
-                        })
-                        .collect()
+                        }
+                    }
+                    (params, extra_kwarg_keys)
                 });
 
             let scope = sema.scope_for_offset(file, pos);
@@ -1684,6 +1772,7 @@ impl CompletionContext {
             CompletionAnalysis::NameRef(NameRefContext {
                 names: scope.names().collect(),
                 params,
+                extra_kwarg_keys,
                 is_in_def,
                 is_in_for,
                 is_lone_expr,
@@ -1926,8 +2015,8 @@ d = {"a": 1, "b": 2}
 d["$0"]
 "#,
             expect![[r#"
-                CompletionItem { label: "a", kind: Constant, mode: None, filter_text: None, detail: None, documentation: None, is_snippet: false, relevance: VariableOrKeyword }
-                CompletionItem { label: "b", kind: Constant, mode: None, filter_text: None, detail: None, documentation: None, is_snippet: false, relevance: VariableOrKeyword }
+                CompletionItem { label: "a", kind: Constant, mode: None, filter_text: None, detail: Some("int"), documentation: None, is_snippet: false, relevance: VariableOrKeyword }
+                CompletionItem { label: "b", kind: Constant, mode: None, filter_text: None, detail: Some("int"), documentation: None, is_snippet: false, relevance: VariableOrKeyword }
             "#]],
         );
     }

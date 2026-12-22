@@ -83,7 +83,7 @@ pub(crate) fn will_rename_files(db: &Database, renames: &[(String, String)]) -> 
         let Some(file) = db.get_file(fid) else {
             continue;
         };
-        if file.is_external(db) {
+        if file.is_external(db) || !file.api_context(db).is_starlark() {
             continue;
         }
         let current_pkg = db.resolve_file_label(fid).and_then(|label| {

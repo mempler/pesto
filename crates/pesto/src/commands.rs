@@ -14,7 +14,11 @@ pub(crate) struct InferenceOptions {
     #[clap(long = "disable_infer_ctx_attributes", default_value_t = false)]
     pub(crate) disable_infer_ctx_attributes: bool,
 
-    /// Use code-flow analysis during typechecking.
-    #[clap(long = "experimental_use_code_flow_analysis", default_value_t = false)]
+    /// Use code-flow analysis during typechecking (enabled by default).
+    #[clap(long = "experimental_use_code_flow_analysis", default_value_t = true)]
     pub(crate) use_code_flow_analysis: bool,
+
+    /// Disable code-flow analysis during typechecking.
+    #[clap(long = "disable_code_flow_analysis", default_value_t = false)]
+    pub(crate) disable_code_flow_analysis: bool,
 }

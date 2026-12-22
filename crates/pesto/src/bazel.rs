@@ -1,7 +1,10 @@
 use anyhow::anyhow;
 use log::debug;
 use log::info;
+use log::warn;
 use pesto_bazel::Builtins;
+use pesto_bazel::bazel_flags::FlagCatalog;
+use pesto_bazel::bazel_flags::decode_flags_as_proto;
 use pesto_bazel::client::BazelClient;
 use pesto_bazel::client::BazelInfo;
 
@@ -14,6 +17,34 @@ pub(crate) struct BazelContext {
     pub(crate) info: BazelInfo,
     pub(crate) rules: Builtins,
     pub(crate) bzlmod_enabled: bool,
+    pub(crate) flag_catalog: FlagCatalog,
+}
+
+pub(crate) fn fetch_flag_catalog(client: &dyn BazelClient) -> FlagCatalog {
+    match client.flags_as_proto() {
+        Ok(bytes) if bytes.is_empty() => {
+            debug!("`bazel help flags-as-proto` returned empty output");
+            FlagCatalog::empty()
+        }
+        Ok(bytes) => match decode_flags_as_proto(&bytes) {
+            Ok(catalog) => {
+                info!(
+                    "loaded {} Bazel flags across {} commands from `bazel help flags-as-proto`",
+                    catalog.len(),
+                    catalog.commands().len()
+                );
+                catalog
+            }
+            Err(err) => {
+                warn!("failed to decode `bazel help flags-as-proto`: {err}");
+                FlagCatalog::empty()
+            }
+        },
+        Err(err) => {
+            warn!("failed to run `bazel help flags-as-proto`: {err}");
+            FlagCatalog::empty()
+        }
+    }
 }
 
 fn parse_bazel_major_version(release: &str) -> Option<u32> {
@@ -22,7 +53,7 @@ fn parse_bazel_major_version(release: &str) -> Option<u32> {
     major.parse().ok()
 }
 
-fn is_bzlmod_enabled(release: &str, starlark_semantics: &str) -> bool {
+pub(crate) fn is_bzlmod_enabled(release: &str, starlark_semantics: &str) -> bool {
     let major_version = parse_bazel_major_version(release);
 
     // Bazel 9+ removed WORKSPACE support, so Bzlmod is always enabled.
@@ -54,6 +85,14 @@ fn is_bzlmod_enabled(release: &str, starlark_semantics: &str) -> bool {
 
 impl BazelContext {
     pub(crate) fn new(client: &dyn BazelClient) -> anyhow::Result<Self> {
+        Self::new_inner(client, true)
+    }
+
+    pub(crate) fn new_without_flags(client: &dyn BazelClient) -> anyhow::Result<Self> {
+        Self::new_inner(client, false)
+    }
+
+    fn new_inner(client: &dyn BazelClient, fetch_flags: bool) -> anyhow::Result<Self> {
         let info = client
             .info()
             .map_err(|err| anyhow!("failed to run `bazel info`: {err}"))?;
@@ -78,10 +117,18 @@ impl BazelContext {
         let rules = load_bazel_build_language(client)
             .map_err(|err| anyhow!("failed to run `bazel info build-language`: {err}"))?;
 
+        let flag_catalog = if fetch_flags {
+            debug!("fetching Bazel flags via `bazel help flags-as-proto`");
+            fetch_flag_catalog(client)
+        } else {
+            FlagCatalog::empty()
+        };
+
         Ok(Self {
             info,
             rules,
             bzlmod_enabled,
+            flag_catalog,
         })
     }
 }

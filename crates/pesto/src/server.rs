@@ -84,6 +84,7 @@ pub(crate) struct Server {
     pub(crate) connection: Connection,
     pub(crate) req_queue: ReqQueue<(), ()>,
     pub(crate) task_pool_handle: TaskPoolHandle<Task>,
+    pub(crate) bg_task_pool: TaskPool<Task>,
     pub(crate) document_manager: Arc<RwLock<DocumentManager>>,
     pub(crate) diagnostics_manager: DiagnosticsManager,
     pub(crate) analysis: Analysis,
@@ -103,12 +104,69 @@ pub(crate) struct Server {
     pub(crate) has_bazel_init_err: bool,
     pub(crate) is_reinitializing_bazel: bool,
     pub(crate) bzlmod_enabled: bool,
+    pub(crate) virtual_builtin_cache_dir: Arc<Path>,
 }
 
 pub(crate) struct ServerSnapshot {
     pub(crate) config: Arc<ServerConfig>,
     pub(crate) analysis_snapshot: AnalysisSnapshot,
     pub(crate) document_manager: Arc<RwLock<DocumentManager>>,
+    pub(crate) virtual_builtin_cache_dir: Arc<Path>,
+}
+
+impl ServerSnapshot {
+    pub(crate) fn virtual_path_for_uri(&self, uri: &lsp_types::Uri) -> Option<String> {
+        if let Some(vp) = crate::convert::virtual_path_from_url(uri) {
+            return Some(vp);
+        }
+        let path = crate::convert::path_buf_from_url(uri).ok()?;
+        let rel = path.strip_prefix(self.virtual_builtin_cache_dir.as_ref()).ok()?;
+        let mut segments = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(s) => segments.push(s.to_str()?.to_string()),
+                _ => return None,
+            }
+        }
+        (!segments.is_empty()).then(|| segments.join("/"))
+    }
+
+    pub(crate) fn materialize_virtual_builtin(
+        &self,
+        virtual_path: &str,
+        contents: &str,
+    ) -> Option<PathBuf> {
+        let mut target = self.virtual_builtin_cache_dir.to_path_buf();
+        for seg in virtual_path.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
+                return None;
+            }
+            target.push(seg);
+        }
+        let needs_write = match fs::read_to_string(&target) {
+            Ok(existing) => existing != contents,
+            Err(_) => true,
+        };
+        if needs_write {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).ok()?;
+            }
+            if target.exists() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o644));
+                }
+            }
+            fs::write(&target, contents).ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o444));
+            }
+        }
+        Some(target)
+    }
 }
 
 impl Server {
@@ -146,7 +204,7 @@ impl Server {
         // Determine Bazel configuration.
         let mut has_bazel_init_err = false;
         let bazel_client: Arc<dyn BazelClient> = Arc::new(BazelCLI::new(&bazel_path));
-        let bazel_cx = match BazelContext::new(&*bazel_client) {
+        let bazel_cx = match BazelContext::new_without_flags(&*bazel_client) {
             Ok(cx) => cx,
             Err(err) => {
                 has_bazel_init_err = true;
@@ -162,6 +220,10 @@ impl Server {
             bazel_cx,
             has_bazel_init_err,
         )?;
+
+        if !has_bazel_init_err {
+            server.refresh_flag_catalog();
+        }
 
         if send_init_progress {
             let message = if has_bazel_init_err {
@@ -196,9 +258,11 @@ impl Server {
         bazel_cx: BazelContext,
         mut has_bazel_init_err: bool,
     ) -> anyhow::Result<Self> {
-        // Create the task pool for processing incoming requests.
+        // Create separate pools for interactive LSP requests and blocking background I/O.
         let (task_pool_sender, task_pool_receiver) = crossbeam_channel::unbounded();
-        let task_pool = TaskPool::with_num_threads(task_pool_sender.clone(), 4)?;
+        let req_threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 8));
+        let task_pool = TaskPool::with_num_threads(task_pool_sender.clone(), req_threads)?;
+        let bg_task_pool = TaskPool::with_num_threads(task_pool_sender.clone(), 4)?;
         let task_pool_handle = TaskPoolHandle::new(task_pool_receiver, task_pool);
 
         // Query for all targets in the current workspace, to use for label completion.
@@ -235,7 +299,10 @@ impl Server {
             loader_copy,
             InferenceOptions {
                 infer_ctx_attributes: !config.args.inference_options.disable_infer_ctx_attributes,
-                use_code_flow_analysis: config.args.inference_options.use_code_flow_analysis,
+                use_code_flow_analysis: !config
+                    .args
+                    .inference_options
+                    .disable_code_flow_analysis,
                 ..Default::default()
             },
         );
@@ -247,6 +314,7 @@ impl Server {
         }
         analysis.set_all_workspace_targets(targets);
         analysis.set_builtin_defs(builtins, bazel_cx.rules);
+        analysis.set_flag_catalog(bazel_cx.flag_catalog);
 
         // Check for a prelude file. We skip verifying that `//tools/build_tools` is actually a package (i.e.
         // that it actually contains a `BUILD.bazel`) file for simplicity.
@@ -267,10 +335,14 @@ impl Server {
         }
 
         let workspace = bazel_cx.info.workspace.clone();
-        let bcr_client = Arc::new(BcrClient::new(
-            workspace.clone(),
-            !config.args.disable_bcr_network,
-        ));
+        let bcr_client = Arc::new(match config.bcr_cache_dir.clone() {
+            Some(cache_dir) => BcrClient::with_cache_dir(
+                workspace.clone(),
+                cache_dir,
+                !config.args.disable_bcr_network,
+            ),
+            None => BcrClient::new(workspace.clone(), !config.args.disable_bcr_network),
+        });
         analysis.set_module_registry(Arc::new(BcrModuleRegistry(Arc::clone(&bcr_client))));
 
         let disable_workspace_indexing = config.args.disable_workspace_indexing;
@@ -280,9 +352,11 @@ impl Server {
             connection,
             req_queue: Default::default(),
             task_pool_handle,
+            bg_task_pool,
             document_manager: Arc::new(RwLock::new(DocumentManager::new(
                 path_interner,
                 bazel_cx.info.workspace,
+                external_output_base.clone(),
             ))),
             diagnostics_manager: Default::default(),
             analysis,
@@ -305,12 +379,14 @@ impl Server {
             has_bazel_init_err,
             is_reinitializing_bazel: false,
             bzlmod_enabled: bazel_cx.bzlmod_enabled,
+            virtual_builtin_cache_dir: Arc::from(std::env::temp_dir().join("pesto-builtins")),
         };
 
         if server.bzlmod_enabled && workspace.is_dir() {
             let initial_modules = fs::read_to_string(workspace.join("MODULE.bazel"))
                 .map_or_default(|contents| extract_module_names_from_text(&contents));
             server.prefetch_bcr_metadata(initial_modules, Vec::new(), true);
+            server.spawn_repo_mapping_prefetch();
         }
 
         if !disable_workspace_indexing && workspace.is_dir() {
@@ -329,48 +405,70 @@ impl Server {
             config: Arc::clone(&self.config),
             analysis_snapshot: self.analysis.snapshot(),
             document_manager: Arc::clone(&self.document_manager),
+            virtual_builtin_cache_dir: Arc::clone(&self.virtual_builtin_cache_dir),
         }
     }
 
     pub(crate) fn process_changes(&mut self) -> (Vec<FileId>, bool) {
         let mut change = Change::default();
         let mut document_manager = self.document_manager.write();
-        let (has_opened_or_closed_documents, changes) = document_manager.take_changes();
-        let changed_file_ids = changes.iter().map(|(file_id, _)| *file_id).collect();
+        let (_has_opened_or_closed_documents, changes, opened_file_ids) =
+            document_manager.take_changes();
 
-        if changes.is_empty() && self.force_analysis_for_files.is_empty() {
-            return (changed_file_ids, has_opened_or_closed_documents);
+        if changes.is_empty() && opened_file_ids.is_empty() && self.force_analysis_for_files.is_empty() {
+            return (Vec::new(), false);
         }
 
         let mut prelude_file = None;
+        let mut files_to_analyze = FxHashSet::default();
+        let mut has_non_open_change = false;
 
-        for (file_id, change_kind) in changes {
-            let Some(document) = document_manager.get(file_id) else {
+        for (file_id, change_kind) in &changes {
+            let Some(document) = document_manager.get(*file_id) else {
                 continue;
             };
+            if matches!(document.source, crate::document::DocumentSource::Editor(_)) {
+                files_to_analyze.insert(*file_id);
+            } else {
+                has_non_open_change = true;
+            }
             match change_kind {
                 DocumentChangeKind::Create => {
                     if document.info.api_context == APIContext::Prelude {
-                        prelude_file = Some(file_id);
+                        prelude_file = Some(*file_id);
                     }
 
-                    change.create_file(file_id, document.info.clone(), document.contents.clone());
+                    change.create_file(*file_id, document.info.clone(), document.contents.clone());
                 }
                 DocumentChangeKind::Update => {
-                    change.update_file(file_id, document.contents.clone());
+                    change.update_file(*file_id, document.contents.clone());
                 }
             }
         }
 
-        drop(document_manager);
-
-        // Apply the change to our analyzer. This will cancel any affected active Salsa operations.
-        self.analysis.apply_change(change);
-        if let Some(prelude_file) = prelude_file {
-            self.analysis.set_bazel_prelude_file(prelude_file);
+        for file_id in opened_file_ids {
+            if document_manager.is_open(file_id) {
+                files_to_analyze.insert(file_id);
+            }
         }
 
-        (changed_file_ids, true)
+        if has_non_open_change {
+            files_to_analyze.extend(document_manager.open_file_ids());
+        }
+
+        drop(document_manager);
+
+        if !changes.is_empty() {
+            // Apply the change to our analyzer. This will cancel any affected active Salsa operations.
+            self.analysis.apply_change(change);
+            if let Some(prelude_file) = prelude_file {
+                self.analysis.set_bazel_prelude_file(prelude_file);
+            }
+        }
+
+        let files: Vec<FileId> = files_to_analyze.into_iter().collect();
+        let should_analyze = !files.is_empty();
+        (files, should_analyze)
     }
 
     pub(crate) fn send_request<R: lsp_types::request::Request>(&mut self, params: R::Params) {
@@ -414,26 +512,32 @@ impl Server {
 
         self.is_fetching_repos = true;
         self.fetched_repos.extend(repos.clone());
-        self.task_pool_handle.spawn_with_sender(move |sender| {
+        self.bg_task_pool.spawn_with_sender(move |sender| {
             sender
                 .send(Task::FetchExternalRepos(FetchExternalReposProgress::Begin(
                     repos.clone(),
                 )))
                 .unwrap();
 
-            let mut failed_repos = vec![];
-
-            for repo in &repos {
-                debug!("fetching external repository \"@@{repo}\"");
-                if let Err(err) = if bzlmod_enabled {
-                    bazel_client.fetch_repo(repo)
-                } else {
-                    bazel_client.null_query_external_repo_targets(repo)
-                } {
-                    failed_repos.push(repo.clone());
-                    error!("failed to fetch external repository \"@@{repo}\": {err}");
+            let failed_repos = if bzlmod_enabled {
+                let repo_list: Vec<String> = repos.iter().cloned().collect();
+                debug!("fetching external repositories: {repo_list:?}");
+                let failed = bazel_client.fetch_repos(&repo_list);
+                for repo in &failed {
+                    error!("failed to fetch external repository \"@@{repo}\"");
                 }
-            }
+                failed
+            } else {
+                let mut failed = Vec::new();
+                for repo in &repos {
+                    debug!("fetching external repository \"@@{repo}\"");
+                    if let Err(err) = bazel_client.null_query_external_repo_targets(repo) {
+                        failed.push(repo.clone());
+                        error!("failed to fetch external repository \"@@{repo}\": {err}");
+                    }
+                }
+                failed
+            };
 
             sender
                 .send(Task::FetchExternalRepos(FetchExternalReposProgress::End(
@@ -444,6 +548,26 @@ impl Server {
         });
     }
 
+    pub(crate) fn spawn_repo_mapping_prefetch(&self) {
+        if !self.bzlmod_enabled {
+            return;
+        }
+        let bazel_client = Arc::clone(&self.bazel_client);
+        self.bg_task_pool.spawn_with_sender(move |_| {
+            let Ok(root_mapping) = bazel_client.dump_repo_mapping("") else {
+                return;
+            };
+            let mut seen = FxHashSet::default();
+            let canonical_repos: Vec<String> = root_mapping
+                .into_values()
+                .filter(|repo| !repo.is_empty() && seen.insert(repo.clone()))
+                .collect();
+            if !canonical_repos.is_empty() {
+                bazel_client.prefetch_repo_mappings(&canonical_repos);
+            }
+        });
+    }
+
     pub(crate) fn spawn_workspace_indexing(
         &self,
         workspace: PathBuf,
@@ -451,12 +575,15 @@ impl Server {
     ) {
         let bazel_client = Arc::clone(&self.bazel_client);
         let bzlmod_enabled = self.bzlmod_enabled;
-        self.task_pool_handle.spawn(move || {
+        self.bg_task_pool.spawn(move || {
             let mut files = collect_workspace_starlark_files(&workspace);
             let ws_count = files.len();
             if bzlmod_enabled && external_output_base.is_dir() {
-                let ext_files =
-                    collect_external_repo_bzl_files(&*bazel_client, &external_output_base);
+                let ext_files = collect_external_repo_bzl_files(
+                    &*bazel_client,
+                    &workspace,
+                    &external_output_base,
+                );
                 let ext_count = ext_files.len();
                 files.extend(ext_files);
                 info!(
@@ -494,7 +621,7 @@ impl Server {
             );
         }
         let bazel_client = Arc::clone(&self.bazel_client);
-        self.task_pool_handle.spawn(move || {
+        self.bg_task_pool.spawn(move || {
             let res = BazelContext::new(&*bazel_client).map_err(|err| err.to_string());
             Task::BazelReinitialized(Box::new(res))
         });
@@ -521,7 +648,7 @@ impl Server {
         let bazel_client = Arc::clone(&self.bazel_client);
 
         self.is_refreshing_all_workspace_targets = true;
-        self.task_pool_handle.spawn_with_sender(move |sender| {
+        self.bg_task_pool.spawn_with_sender(move |sender| {
             sender
                 .send(Task::RefreshAllWorkspaceTargets(
                     RefreshAllWorkspaceTargetsProgress::Begin,
@@ -544,6 +671,14 @@ impl Server {
         });
     }
 
+    pub(crate) fn refresh_flag_catalog(&self) {
+        let bazel_client = Arc::clone(&self.bazel_client);
+        self.bg_task_pool.spawn(move || {
+            let catalog = crate::bazel::fetch_flag_catalog(&*bazel_client);
+            Task::FlagCatalogRefreshed(catalog)
+        });
+    }
+
     pub(crate) fn prefetch_bcr_metadata(
         &self,
         module_names: Vec<String>,
@@ -553,7 +688,7 @@ impl Server {
         let bcr_client = Arc::clone(&self.bcr_client);
         let bazel_client = Arc::clone(&self.bazel_client);
         let bzlmod_enabled = self.bzlmod_enabled;
-        self.task_pool_handle.spawn(move || {
+        self.bg_task_pool.spawn(move || {
             use rayon::prelude::*;
 
             bcr_client.refresh_module_index();
@@ -704,11 +839,15 @@ fn collect_workspace_starlark_files(workspace: &Path) -> Vec<(PathBuf, String)> 
 
 fn collect_external_repo_bzl_files(
     bazel_client: &dyn BazelClient,
+    workspace: &Path,
     external_output_base: &Path,
 ) -> Vec<(PathBuf, String)> {
     let Ok(mapping) = bazel_client.dump_repo_mapping("") else {
         return Vec::new();
     };
+    let canonical_workspace = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
     let mut seen_repos = FxHashSet::default();
     let mut files = Vec::new();
 
@@ -716,11 +855,22 @@ fn collect_external_repo_bzl_files(
         if files.len() >= MAX_EXTERNAL_INDEXED_FILES {
             break;
         }
-        if apparent.is_empty() || canonical.is_empty() || !seen_repos.insert(canonical.clone()) {
+        if apparent.is_empty()
+            || canonical.is_empty()
+            || canonical == "_main"
+            || canonical == "__main__"
+            || !seen_repos.insert(canonical.clone())
+        {
             continue;
         }
         let repo_dir = external_output_base.join(&canonical);
         if !repo_dir.is_dir() {
+            continue;
+        }
+        let canon_repo_dir = repo_dir.canonicalize().unwrap_or_else(|_| repo_dir.clone());
+        if !canonical_workspace.as_os_str().is_empty()
+            && canon_repo_dir.starts_with(&canonical_workspace)
+        {
             continue;
         }
         let walker = walkdir::WalkDir::new(&repo_dir)
@@ -758,7 +908,8 @@ fn collect_external_repo_bzl_files(
                 continue;
             }
             if let Ok(contents) = fs::read_to_string(path) {
-                files.push((path.to_path_buf(), contents));
+                let canon_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                files.push((canon_path, contents));
             }
         }
     }
@@ -782,4 +933,32 @@ fn load_bazel_prelude(workspace: impl AsRef<Path>) -> anyhow::Result<(PathBuf, S
     let prelude = workspace.as_ref().join("tools/build_rules/prelude_bazel");
     let contents = fs::read_to_string(&prelude)?;
     Ok((prelude, contents))
+}
+
+#[cfg(test)]
+mod builtin_audit_tests {
+    use super::*;
+
+    #[test]
+    fn test_audit_builtin_pb_type_refs() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let loader = Arc::new(DefaultFileLoader::new(
+            Arc::new(BazelCLI::default()),
+            Arc::new(PathInterner::default()),
+            PathBuf::from("/workspace"),
+            None,
+            PathBuf::from("/output_base/external"),
+            tx,
+            true,
+        ));
+        let mut analysis = Analysis::new(loader, InferenceOptions::default());
+        analysis.set_builtin_defs(load_bazel_builtins(), Builtins::default());
+        let unresolved = analysis.audit_builtin_type_refs();
+        assert!(
+            unresolved.is_empty(),
+            "found {} unresolved builtin type refs:\n{}",
+            unresolved.len(),
+            unresolved.join("\n")
+        );
+    }
 }

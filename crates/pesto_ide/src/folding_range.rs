@@ -51,6 +51,13 @@ fn is_foldable_node(node: &SyntaxNode) -> bool {
 
 pub(crate) fn folding_ranges(db: &Database, file_id: FileId) -> Option<Vec<FoldingRange>> {
     let file = db.get_file(file_id)?;
+    match file.api_context(db) {
+        pesto_bazel::APIContext::Bazelrc => return crate::bazelrc::folding_ranges(db, file_id),
+        pesto_bazel::APIContext::Bazeliskrc => {
+            return crate::bazeliskrc::folding_ranges(db, file_id);
+        }
+        _ => {}
+    }
     let parse = parse(db, file);
     let root = parse.syntax(db);
     let line_index = line_index(db, file);

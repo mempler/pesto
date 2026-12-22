@@ -59,8 +59,13 @@ pub struct DocumentSymbol {
 }
 
 pub(crate) fn document_symbols(db: &Database, file_id: FileId) -> Option<Vec<DocumentSymbol>> {
-    let sema = Semantics::new(db);
     let file = db.get_file(file_id)?;
+    match file.api_context(db) {
+        APIContext::Bazelrc => return crate::bazelrc::document_symbols(db, file_id),
+        APIContext::Bazeliskrc => return crate::bazeliskrc::document_symbols(db, file_id),
+        _ => {}
+    }
+    let sema = Semantics::new(db);
     let scope = sema.scope_for_module(file);
     let mut symbols = scope
         .names()

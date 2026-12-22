@@ -83,6 +83,15 @@ pub(crate) fn semantic_tokens(
     range: Option<TextRange>,
 ) -> Option<Vec<SemanticToken>> {
     let file = db.get_file(file_id)?;
+    match file.api_context(db) {
+        pesto_bazel::APIContext::Bazelrc => {
+            return crate::bazelrc::semantic_tokens(db, file_id, range);
+        }
+        pesto_bazel::APIContext::Bazeliskrc => {
+            return crate::bazeliskrc::semantic_tokens(db, file_id, range);
+        }
+        _ => {}
+    }
     let sema = Semantics::new(db);
     let parse = sema.parse(file);
     let root = parse.syntax(db);

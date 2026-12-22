@@ -15,13 +15,16 @@ Pesto is a Language Server (LSP), Debug Adapter (DAP), and CLI typechecker for B
 | `*.cquery`, `*.query.bzl` | `cquery` Starlark output formatters |
 | `tools/build_rules/prelude_bazel` | Prelude file |
 | `WORKSPACE`, `WORKSPACE.bazel`, `WORKSPACE.bzlmod` | Legacy workspace files |
+| `.bazelrc`, `*.bazelrc`, `.bazelrc.*` | Bazel rc configuration (live flags via `bazel help flags-as-proto`) |
+| `.bazeliskrc`, `*.bazeliskrc` | Bazelisk configuration |
 
 ## Capabilities
 
-- **Analysis & Diagnostics**: Error-resilient incremental parsing, type inference with rule `ctx` attribute inference (enabled by default), PEP 484 type comments, optional code-flow analysis, validation of `struct`s, providers, rules, and call arguments, plus optional `buildifier` lint diagnostics.
+- **Analysis & Diagnostics**: Error-resilient incremental parsing, type inference with rule `ctx` attribute inference and code-flow analysis with type-guard narrowing (both enabled by default), PEP 484 type comments, validation of `struct`s, providers, rules, and call arguments, plus optional `buildifier` lint diagnostics.
 - **Navigation & Refactoring**: Go to definition, declaration, and type definition; find references; rename with `prepareRename`; call hierarchy; document and workspace symbols; document links; linked editing ranges; `willRenameFiles` updates to `load()` labels; quick fixes and organize imports.
 - **Editor Assistance**: Completions (variables, builtins, attributes, provider/struct fields, optional workspace labels, snippets), hover documentation, signature help, semantic tokens, inlay hints, folding and selection ranges, document highlights, `BUILD` CodeLens (`Build`/`Test`/reference counts), and `buildifier` formatting.
-- **Bzlmod & Bazel 8/9**: Bazel Central Registry (BCR) metadata prefetching, module/version completions, hover docs, and diagnostics for `MODULE.bazel` / `*.MODULE.bazel`, `MODULE.bazel.lock` watching, automatic external repository fetching, and repo-mapping cache invalidation on save/change.
+- **Bzlmod & Bazel 8/9**: Bazel Central Registry (BCR) metadata prefetching, module/version completions, hover docs, and diagnostics for `MODULE.bazel` / `*.MODULE.bazel`, `MODULE.bazel.lock` watching, automatic external repository fetching (including during `pesto check`), nested local repository support, batched background repo-mapping cache prefetching, and invalidation on save/change.
+- **`.bazelrc` & `.bazeliskrc`**: First-class parsing, diagnostics, completions, hover docs, go to definition, document links, document symbols, config rename, semantic tokens, folding ranges, and quick fixes. Bazel commands and flags are fetched dynamically via `bazel help flags-as-proto` (never hardcoded) and refreshed when `.bazeliskrc` or `.bazelversion` changes.
 - **Starlark Debugger (DAP)**: `pesto dap` adapts the Debug Adapter Protocol over stdio or TCP to Bazel's `--experimental_skylark_debug` server.
 
 ## Installation
@@ -109,7 +112,7 @@ Subcommands:
 | `--disable_workspace_indexing` | `false` | Disable background indexing of workspace Starlark files. |
 | `--disable_bcr_network` | `false` | Disable network requests to the Bazel Central Registry. |
 | `--disable_infer_ctx_attributes` | `false` | Disable inference of rule `ctx.attr` fields (enabled by default). |
-| `--experimental_use_code_flow_analysis` | `false` | Enable code-flow analysis during type checking. |
+| `--disable_code_flow_analysis` | `false` | Disable code-flow analysis and type-guard narrowing (enabled by default; `--experimental_use_code_flow_analysis` is still accepted for compatibility). |
 | `--experimental_enable_label_completions` | `false` | Enable workspace target label completions (queries all targets). |
 | `--experimental_goto_definition_skip_re_exports` | `false` | Skip re-exported `load()` statements on Go to Definition. |
 | `--analysis_debounce_interval <MS>` | `250` | Wait time after an edit before re-running diagnostics. |
@@ -117,8 +120,10 @@ Subcommands:
 
 ### `pesto check` Example
 
+`pesto check` automatically fetches missing external repositories (disable with `--no_fetch`), accepts `--bazel_path <PATH>` and `--disable_code_flow_analysis`, and checks files across nested local repositories:
+
 ```sh
-pesto check --experimental_use_code_flow_analysis .
+pesto check .
 ```
 
 ### PEP 484 Type Comments
@@ -175,11 +180,7 @@ For interactive extension debugging in VS Code, run `Run and Debug > Run Extensi
 
 ## Known Limitations
 
-- Type guards are not implemented.
-- Type checking can emit false positives where Bazel's generated builtin definitions are incomplete or inaccurate; some checks are downgraded to warnings for this reason.
-- Type checking and Go to Definition for external repositories require those repositories to be fetched in the Bazel output base (`bazel fetch //...`).
-- Nested local repositories are not yet supported.
-- First-time analysis of a file under Bzlmod can be slower while `bazel mod dump_repo_mappings` populates the repo-mapping cache.
+- Brand-new, experimental, or custom Bazel APIs that are not yet present in the bundled `builtin.pb` can be supplemented with `--stub_paths`.
 
 ## License
 

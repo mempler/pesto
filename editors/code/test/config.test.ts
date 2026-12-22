@@ -18,7 +18,7 @@ function defaultServerConfig(): PestoServerConfig {
     workspaceIndexingEnable: true,
     bcrNetworkEnable: true,
     inferCtxAttributesEnable: true,
-    useCodeFlowAnalysisEnable: false,
+    useCodeFlowAnalysisEnable: true,
     enableLabelCompletions: false,
     gotoDefinitionSkipReExports: false,
     analysisDebounceInterval: 250,
@@ -64,7 +64,7 @@ describe('buildServerArgs', () => {
       workspaceIndexingEnable: false,
       bcrNetworkEnable: false,
       inferCtxAttributesEnable: false,
-      useCodeFlowAnalysisEnable: true,
+      useCodeFlowAnalysisEnable: false,
       enableLabelCompletions: true,
       gotoDefinitionSkipReExports: true,
       analysisDebounceInterval: 100,
@@ -84,7 +84,7 @@ describe('buildServerArgs', () => {
       '--disable_workspace_indexing',
       '--disable_bcr_network',
       '--disable_infer_ctx_attributes',
-      '--experimental_use_code_flow_analysis',
+      '--disable_code_flow_analysis',
       '--experimental_enable_label_completions',
       '--experimental_goto_definition_skip_re_exports',
       '--analysis_debounce_interval',
@@ -120,13 +120,13 @@ describe('buildCheckArgs', () => {
   it('builds check command with inference flags, stubs, and paths', () => {
     const cfg = defaultServerConfig();
     cfg.inferCtxAttributesEnable = false;
-    cfg.useCodeFlowAnalysisEnable = true;
+    cfg.useCodeFlowAnalysisEnable = false;
     cfg.stubPaths = ['${workspaceFolder}/stubs'];
 
     assert.deepEqual(buildCheckArgs(cfg, ['${workspaceFolder}/pkg', ''], '/ws', '/home/u'), [
       'check',
       '--disable_infer_ctx_attributes',
-      '--experimental_use_code_flow_analysis',
+      '--disable_code_flow_analysis',
       '--stub_paths',
       '/ws/stubs',
       '/ws/pkg',

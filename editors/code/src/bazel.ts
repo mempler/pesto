@@ -45,6 +45,21 @@ export function isBuildFileName(fileName: string): boolean {
   return false;
 }
 
+export function isBazelrcFileName(fileName: string): boolean {
+  return (
+    fileName === '.bazelrc' ||
+    (fileName.endsWith('.bazelrc') && fileName.length > '.bazelrc'.length) ||
+    (fileName.startsWith('.bazelrc.') && fileName.length > '.bazelrc.'.length)
+  );
+}
+
+export function isBazeliskrcFileName(fileName: string): boolean {
+  return (
+    fileName === '.bazeliskrc' ||
+    (fileName.endsWith('.bazeliskrc') && fileName.length > '.bazeliskrc'.length)
+  );
+}
+
 function isIdentStart(ch: string): boolean {
   const code = ch.charCodeAt(0);
   return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;

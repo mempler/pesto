@@ -8,6 +8,7 @@ use def::scope;
 use def::scope::FunctionDef;
 use def::scope::ParameterDef;
 use def::scope::module_scopes;
+use pesto_bazel::APIContext;
 use pesto_bazel::Builtins;
 use pesto_common::Diagnostic;
 use pesto_common::Diagnostics;
@@ -28,15 +29,28 @@ use typeck::FieldInner;
 use typeck::Macro;
 use typeck::Provider;
 use typeck::Rule;
+use typeck::RuleKind;
 use typeck::RuleParam;
 use typeck::Subrule;
 use typeck::Substitution;
 use typeck::TagClass;
 use typeck::TagParam;
 use typeck::Tuple;
+use typeck::builtins::APIGlobals;
 use typeck::builtins::BuiltinFunction;
+use typeck::builtins::BuiltinFunctionParam;
+use typeck::builtins::BuiltinProvider;
+use typeck::builtins::builtin_globals;
+use typeck::builtins::builtin_providers_query;
 use typeck::builtins::builtin_types;
+use typeck::builtins::common_attributes_query;
+use typeck::intrinsics::IntrinsicClass;
 use typeck::intrinsics::IntrinsicFunction;
+use typeck::intrinsics::IntrinsicFunctionParam;
+use typeck::intrinsics::intrinsic_field_types;
+use typeck::intrinsics::intrinsic_functions;
+use typeck::intrinsics::intrinsic_types;
+use typeck::resolve_builtin_type_ref;
 use typeck::resolve_type_ref;
 use typeck::with_tcx;
 
@@ -55,6 +69,7 @@ pub use crate::typeck::TyContext;
 use crate::typeck::TyKind;
 use crate::typeck::TypeRef;
 pub use crate::typeck::builtins::BuiltinDefs;
+pub use crate::typeck::builtins::audit_builtin_type_refs;
 
 mod def;
 mod display;
@@ -85,24 +100,24 @@ pub struct Jar(
     BuiltinDefs,
     BuiltinFunction,
     typeck::builtins::BuiltinGlobals,
-    typeck::builtins::BuiltinProvider,
+    BuiltinProvider,
     typeck::builtins::BuiltinProviders,
     typeck::builtins::BuiltinType,
     typeck::builtins::BuiltinTypes,
     typeck::builtins::builtin_globals_query,
-    typeck::builtins::builtin_providers_query,
+    builtin_providers_query,
     typeck::builtins::builtin_types_query,
     typeck::builtins::CommonAttributes,
-    typeck::builtins::common_attributes_query,
+    common_attributes_query,
     typeck::fallback_label_type,
     typeck::intrinsics::Intrinsics,
-    typeck::intrinsics::IntrinsicClass,
+    IntrinsicClass,
     typeck::intrinsics::IntrinsicFieldTypes,
     IntrinsicFunction,
     typeck::intrinsics::IntrinsicFunctions,
-    typeck::intrinsics::intrinsic_types,
-    typeck::intrinsics::intrinsic_field_types,
-    typeck::intrinsics::intrinsic_functions,
+    intrinsic_types,
+    intrinsic_field_types,
+    intrinsic_functions,
 );
 
 /// Documentation for the `Target` type defined by Bazel.
@@ -130,9 +145,592 @@ pub struct Semantics<'a> {
     pub db: &'a dyn Db,
 }
 
+/// Context bucket for global Bazel builtins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BuiltinGlobalContext {
+    Bzl,
+    Module,
+    Repo,
+    Workspace,
+    Cquery,
+    Vendor,
+}
+
+impl BuiltinGlobalContext {
+    pub fn doc_url(self, symbol: &str) -> String {
+        let page = match self {
+            Self::Bzl => "bzl",
+            Self::Module => "module",
+            Self::Repo => "repo",
+            Self::Workspace => "workspace",
+            Self::Cquery => "cquery",
+            Self::Vendor => "vendor",
+        };
+        format!("https://bazel.build/rules/lib/globals/{page}#{symbol}")
+    }
+}
+
+/// Logical destination for a builtin Bazel or Starlark symbol.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum BuiltinTarget {
+    GlobalFunction {
+        context: BuiltinGlobalContext,
+        name: String,
+        param: Option<String>,
+    },
+    GlobalVariable {
+        context: BuiltinGlobalContext,
+        name: String,
+    },
+    IntrinsicFunction {
+        name: String,
+        param: Option<String>,
+    },
+    Type {
+        name: String,
+        member: Option<String>,
+        param: Option<String>,
+    },
+    Provider {
+        name: String,
+        field: Option<String>,
+        param: Option<String>,
+    },
+    CommonRuleAttribute {
+        is_repository: bool,
+        name: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltinParamInfo {
+    pub name: String,
+    pub type_display: String,
+    pub default_value: Option<String>,
+    pub doc: String,
+    pub is_args_list: bool,
+    pub is_kwargs_dict: bool,
+    pub is_mandatory: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltinFuncInfo {
+    pub name: String,
+    pub parent_type: Option<String>,
+    pub params: Vec<BuiltinParamInfo>,
+    pub ret_type_display: String,
+    pub doc: String,
+    pub doc_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltinFieldInfo {
+    pub name: String,
+    pub type_display: String,
+    pub doc: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltinTypeInfo {
+    pub name: String,
+    pub doc: String,
+    pub doc_url: Option<String>,
+    pub fields: Vec<BuiltinFieldInfo>,
+    pub methods: Vec<BuiltinFuncInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltinProviderInfo {
+    pub name: String,
+    pub doc: String,
+    pub doc_url: Option<String>,
+    pub params: Vec<BuiltinParamInfo>,
+    pub fields: Vec<BuiltinFieldInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltinGlobalsInfo {
+    pub functions: Vec<BuiltinFuncInfo>,
+    pub variables: Vec<BuiltinFieldInfo>,
+}
+
+fn builtin_type_doc_url(name: &str) -> String {
+    let section = match name {
+        "attr" | "native" => "toplevel",
+        "string" | "list" | "dict" | "bool" | "int" | "float" | "range" | "tuple" => "core",
+        _ => "builtins",
+    };
+    format!("https://bazel.build/rules/lib/{section}/{name}")
+}
+
+fn builtin_member_doc_url(parent: &str, member: &str) -> String {
+    format!("{}#{member}", builtin_type_doc_url(parent))
+}
+
+fn builtin_provider_doc_url(name: &str) -> String {
+    format!("https://bazel.build/rules/lib/providers/{name}")
+}
+
+fn normalize_builtin_type_name(name: &str) -> &str {
+    match name {
+        "str" => "string",
+        other => other,
+    }
+}
+
+fn is_intrinsic_type_name(name: &str) -> bool {
+    matches!(
+        normalize_builtin_type_name(name),
+        "string" | "bytes" | "list" | "dict" | "struct" | "Attribute" | "bool" | "int" | "float" | "range" | "tuple"
+    )
+}
+
+fn intrinsic_class_for_name(db: &dyn Db, name: &str) -> Option<IntrinsicClass> {
+    let intrinsics = intrinsic_types(db);
+    match normalize_builtin_type_name(name) {
+        "string" => Some(intrinsics.string_base_class(db)),
+        "bytes" => Some(intrinsics.bytes_base_class(db)),
+        "list" => Some(intrinsics.list_base_class(db)),
+        "dict" => Some(intrinsics.dict_base_class(db)),
+        "depset" => Some(intrinsics.depset_base_class(db)),
+        _ => None,
+    }
+}
+
+fn find_intrinsic_method_parent(db: &dyn Db, func: IntrinsicFunction) -> Option<&'static str> {
+    let name = func.name(db);
+    if intrinsic_functions(db).functions(db).get(&name).copied() == Some(func) {
+        return None;
+    }
+    let intrinsics = intrinsic_types(db);
+    for (class_name, class) in [
+        ("string", intrinsics.string_base_class(db)),
+        ("bytes", intrinsics.bytes_base_class(db)),
+        ("list", intrinsics.list_base_class(db)),
+        ("dict", intrinsics.dict_base_class(db)),
+        ("depset", intrinsics.depset_base_class(db)),
+    ] {
+        let subst = Substitution::new_identity(class.num_vars(db));
+        for binder in intrinsic_field_types(db, class).field_tys(db) {
+            let ty = binder.substitute(&subst);
+            if matches!(ty.kind(), TyKind::IntrinsicFunction(f, _) if *f == func) {
+                return Some(class_name);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_global_context_for_file(
+    db: &dyn Db,
+    file: File,
+    name: &str,
+    is_func: bool,
+) -> BuiltinGlobalContext {
+    let globals = builtin_globals(db);
+    let contains = |api: &APIGlobals| {
+        if is_func {
+            api.functions.contains_key(name)
+        } else {
+            api.variables.contains_key(name)
+        }
+    };
+    match file.api_context(db) {
+        APIContext::Repo => BuiltinGlobalContext::Repo,
+        APIContext::Cquery => BuiltinGlobalContext::Cquery,
+        APIContext::Vendor => BuiltinGlobalContext::Vendor,
+        APIContext::Module => {
+            if contains(globals.bzlmod_globals(db)) {
+                BuiltinGlobalContext::Module
+            } else {
+                BuiltinGlobalContext::Bzl
+            }
+        }
+        APIContext::Workspace => {
+            if contains(globals.workspace_globals(db)) {
+                BuiltinGlobalContext::Workspace
+            } else {
+                BuiltinGlobalContext::Bzl
+            }
+        }
+        _ => BuiltinGlobalContext::Bzl,
+    }
+}
+
+fn builtin_param_info(param: &BuiltinFunctionParam) -> BuiltinParamInfo {
+    match param {
+        BuiltinFunctionParam::Simple {
+            name,
+            type_ref,
+            doc,
+            default_value,
+            is_mandatory,
+            ..
+        } => BuiltinParamInfo {
+            name: name.as_str().to_string(),
+            type_display: type_ref.to_string(),
+            default_value: default_value.clone(),
+            doc: doc.clone(),
+            is_args_list: false,
+            is_kwargs_dict: false,
+            is_mandatory: *is_mandatory,
+        },
+        BuiltinFunctionParam::ArgsList {
+            name,
+            type_ref,
+            doc,
+        } => BuiltinParamInfo {
+            name: name.as_str().to_string(),
+            type_display: type_ref.to_string(),
+            default_value: None,
+            doc: doc.clone(),
+            is_args_list: true,
+            is_kwargs_dict: false,
+            is_mandatory: false,
+        },
+        BuiltinFunctionParam::KwargsDict {
+            name,
+            type_ref,
+            doc,
+        } => BuiltinParamInfo {
+            name: name.as_str().to_string(),
+            type_display: type_ref.to_string(),
+            default_value: None,
+            doc: doc.clone(),
+            is_args_list: false,
+            is_kwargs_dict: true,
+            is_mandatory: false,
+        },
+    }
+}
+
+fn builtin_func_info(
+    db: &dyn Db,
+    func: BuiltinFunction,
+    global_ctx: Option<BuiltinGlobalContext>,
+) -> BuiltinFuncInfo {
+    let name = func.name(db).as_str().to_string();
+    let parent_type = func.parent_type(db).clone();
+    let doc_url = match (&parent_type, global_ctx) {
+        (Some(parent), _) => Some(builtin_member_doc_url(parent, &name)),
+        (None, Some(ctx)) => Some(ctx.doc_url(&name)),
+        (None, None) => Some(BuiltinGlobalContext::Bzl.doc_url(&name)),
+    };
+    BuiltinFuncInfo {
+        name,
+        parent_type,
+        params: func.params(db).iter().map(builtin_param_info).collect(),
+        ret_type_display: func.ret_type_ref(db).to_string(),
+        doc: func.doc(db).clone(),
+        doc_url,
+    }
+}
+
+fn intrinsic_func_info(
+    db: &dyn Db,
+    func: IntrinsicFunction,
+    parent_type: Option<&str>,
+) -> BuiltinFuncInfo {
+    let name = func.name(db).as_str().to_string();
+    let raw_params = func.params(db);
+    let positional_count = raw_params
+        .iter()
+        .filter(|p| matches!(p, IntrinsicFunctionParam::Positional { .. }))
+        .count();
+    let params = raw_params
+        .iter()
+        .enumerate()
+        .map(|(idx, param)| match param {
+            IntrinsicFunctionParam::Positional { ty, optional } => BuiltinParamInfo {
+                name: if positional_count == 1 {
+                    "x".to_string()
+                } else {
+                    format!("x{idx}")
+                },
+                type_display: ty.display(db).to_string(),
+                default_value: optional.then(|| "None".to_string()),
+                doc: String::new(),
+                is_args_list: false,
+                is_kwargs_dict: false,
+                is_mandatory: !*optional,
+            },
+            IntrinsicFunctionParam::Keyword {
+                name,
+                ty,
+                deprecated,
+            } => BuiltinParamInfo {
+                name: name.as_str().to_string(),
+                type_display: ty.display(db).to_string(),
+                default_value: Some("None".to_string()),
+                doc: if *deprecated {
+                    "Deprecated.".to_string()
+                } else {
+                    String::new()
+                },
+                is_args_list: false,
+                is_kwargs_dict: false,
+                is_mandatory: false,
+            },
+            IntrinsicFunctionParam::ArgsList { ty } => BuiltinParamInfo {
+                name: "args".to_string(),
+                type_display: ty.display(db).to_string(),
+                default_value: None,
+                doc: String::new(),
+                is_args_list: true,
+                is_kwargs_dict: false,
+                is_mandatory: false,
+            },
+            IntrinsicFunctionParam::KwargsDict => BuiltinParamInfo {
+                name: "kwargs".to_string(),
+                type_display: "Any".to_string(),
+                default_value: None,
+                doc: String::new(),
+                is_args_list: false,
+                is_kwargs_dict: true,
+                is_mandatory: false,
+            },
+        })
+        .collect();
+    let doc_url = parent_type.map_or_else(
+        || Some(format!("https://bazel.build/rules/lib/globals/all#{name}")),
+        |parent| Some(builtin_member_doc_url(parent, &name)),
+    );
+    BuiltinFuncInfo {
+        name,
+        parent_type: parent_type.map(ToString::to_string),
+        params,
+        ret_type_display: func.ret_ty(db).display(db).to_string(),
+        doc: func.doc(db).clone(),
+        doc_url,
+    }
+}
+
+fn intrinsic_class_methods(db: &dyn Db, class_name: &str, class: IntrinsicClass) -> Vec<BuiltinFuncInfo> {
+    let subst = Substitution::new_identity(class.num_vars(db));
+    let mut methods: Vec<BuiltinFuncInfo> = intrinsic_field_types(db, class)
+        .field_tys(db)
+        .iter()
+        .filter_map(|binder| {
+            let ty = binder.substitute(&subst);
+            match ty.kind() {
+                TyKind::IntrinsicFunction(func, _) => {
+                    Some(intrinsic_func_info(db, *func, Some(class_name)))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    methods.sort_by(|a, b| a.name.cmp(&b.name));
+    methods
+}
+
+fn intrinsic_type_doc(name: &str) -> &'static str {
+    match name {
+        "string" => "An immutable sequence of Unicode characters (or code units).",
+        "bytes" => "An immutable sequence of bytes (integers in 0..255).",
+        "list" => "A mutable, ordered sequence of values.",
+        "dict" => "A mutable mapping from hashable keys to values.",
+        "struct" => "An immutable container with named fields created by `struct(...)`.",
+        "Attribute" => "A rule attribute descriptor returned by functions on `attr`.",
+        "bool" => "A Boolean value (`True` or `False`).",
+        "int" => "An arbitrary-precision signed integer.",
+        "float" => "A 64-bit IEEE 754 floating-point number.",
+        "range" => "An immutable sequence of integers produced by `range(...)`.",
+        "tuple" => "An immutable, ordered sequence of values.",
+        _ => "",
+    }
+}
+
+fn builtin_provider_info(db: &dyn Db, bp: BuiltinProvider) -> BuiltinProviderInfo {
+    let name = bp.name(db).as_str().to_string();
+    let doc_url = Some(builtin_provider_doc_url(&name));
+    let mut fields: Vec<BuiltinFieldInfo> = bp
+        .fields(db)
+        .iter()
+        .map(|f| BuiltinFieldInfo {
+            name: f.name.as_str().to_string(),
+            type_display: f.type_ref.to_string(),
+            doc: f.doc.clone(),
+        })
+        .collect();
+    fields.sort_by(|a, b| a.name.cmp(&b.name));
+    BuiltinProviderInfo {
+        name,
+        doc: bp.doc(db).clone(),
+        doc_url,
+        params: bp.params(db).iter().map(builtin_param_info).collect(),
+        fields,
+    }
+}
+
 impl<'a> Semantics<'a> {
     pub fn new(db: &'a dyn Db) -> Self {
         Self { db }
+    }
+
+    pub fn builtin_globals_info(&self, context: BuiltinGlobalContext) -> BuiltinGlobalsInfo {
+        let globals = builtin_globals(self.db);
+        let api = match context {
+            BuiltinGlobalContext::Bzl => globals.bzl_globals(self.db),
+            BuiltinGlobalContext::Module => globals.bzlmod_globals(self.db),
+            BuiltinGlobalContext::Repo => globals.repo_globals(self.db),
+            BuiltinGlobalContext::Workspace => globals.workspace_globals(self.db),
+            BuiltinGlobalContext::Cquery => globals.cquery_globals(self.db),
+            BuiltinGlobalContext::Vendor => globals.vendor_globals(self.db),
+        };
+        let mut functions: Vec<BuiltinFuncInfo> = api
+            .functions
+            .values()
+            .map(|func| builtin_func_info(self.db, *func, Some(context)))
+            .collect();
+        functions.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut variables: Vec<BuiltinFieldInfo> = api
+            .variables
+            .iter()
+            .map(|(name, type_ref)| BuiltinFieldInfo {
+                name: name.clone(),
+                type_display: type_ref.to_string(),
+                doc: String::new(),
+            })
+            .collect();
+        variables.sort_by(|a, b| a.name.cmp(&b.name));
+        BuiltinGlobalsInfo {
+            functions,
+            variables,
+        }
+    }
+
+    pub fn intrinsic_functions_info(&self) -> Vec<BuiltinFuncInfo> {
+        let mut functions: Vec<BuiltinFuncInfo> = intrinsic_functions(self.db)
+            .functions(self.db)
+            .values()
+            .map(|func| intrinsic_func_info(self.db, *func, None))
+            .collect();
+        functions.sort_by(|a, b| a.name.cmp(&b.name));
+        functions
+    }
+
+    pub fn builtin_type_info(&self, name: &str) -> Option<BuiltinTypeInfo> {
+        let normalized = normalize_builtin_type_name(name);
+        if normalized == "Target" {
+            let mut fields: Vec<BuiltinFieldInfo> = Ty::target()
+                .fields(self.db)
+                .into_iter()
+                .flatten()
+                .map(|(field, ty)| BuiltinFieldInfo {
+                    name: field.name(self.db).as_str().to_string(),
+                    type_display: ty.display(self.db).to_string(),
+                    doc: field.doc(self.db),
+                })
+                .collect();
+            fields.sort_by(|a, b| a.name.cmp(&b.name));
+            return Some(BuiltinTypeInfo {
+                name: "Target".to_string(),
+                doc: TARGET_DOC.to_string(),
+                doc_url: Some(builtin_type_doc_url("Target")),
+                fields,
+                methods: Vec::new(),
+            });
+        }
+        if normalized == "depset" {
+            let doc = builtin_types(self.db)
+                .types(self.db)
+                .get("depset")
+                .and_then(|ty| match ty.kind() {
+                    TyKind::BuiltinType(bt, _) => Some(bt.doc(self.db).clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| "A specialized set data structure supporting efficient merging.".to_string());
+            let class = intrinsic_types(self.db).depset_base_class(self.db);
+            return Some(BuiltinTypeInfo {
+                name: "depset".to_string(),
+                doc,
+                doc_url: Some(builtin_type_doc_url("depset")),
+                fields: Vec::new(),
+                methods: intrinsic_class_methods(self.db, "depset", class),
+            });
+        }
+        if let Some(ty) = builtin_types(self.db).types(self.db).get(normalized)
+            && let TyKind::BuiltinType(bt, _) = ty.kind()
+        {
+            let mut fields: Vec<BuiltinFieldInfo> = bt
+                .fields(self.db)
+                .iter()
+                .map(|f| BuiltinFieldInfo {
+                    name: f.name.as_str().to_string(),
+                    type_display: f.type_ref.to_string(),
+                    doc: f.doc.clone(),
+                })
+                .collect();
+            fields.sort_by(|a, b| a.name.cmp(&b.name));
+            let mut methods: Vec<BuiltinFuncInfo> = bt
+                .methods(self.db)
+                .iter()
+                .map(|m| builtin_func_info(self.db, *m, None))
+                .collect();
+            methods.sort_by(|a, b| a.name.cmp(&b.name));
+            return Some(BuiltinTypeInfo {
+                name: bt.name(self.db).as_str().to_string(),
+                doc: bt.doc(self.db).clone(),
+                doc_url: Some(builtin_type_doc_url(bt.name(self.db).as_str())),
+                fields,
+                methods,
+            });
+        }
+        if is_intrinsic_type_name(normalized) {
+            let methods = intrinsic_class_for_name(self.db, normalized)
+                .map_or_default(|class| intrinsic_class_methods(self.db, normalized, class));
+            return Some(BuiltinTypeInfo {
+                name: normalized.to_string(),
+                doc: intrinsic_type_doc(normalized).to_string(),
+                doc_url: Some(builtin_type_doc_url(normalized)),
+                fields: Vec::new(),
+                methods,
+            });
+        }
+        None
+    }
+
+    pub fn builtin_provider_info(&self, name: &str) -> Option<BuiltinProviderInfo> {
+        let defs = self.db.get_builtin_defs();
+        let bp = builtin_providers_query(self.db, defs)
+            .providers(self.db)
+            .get(name)
+            .copied()?;
+        Some(builtin_provider_info(self.db, bp))
+    }
+
+    pub fn common_rule_attributes_info(&self, is_repository: bool) -> Vec<BuiltinFieldInfo> {
+        let common = common_attributes_query(self.db);
+        let attrs = if is_repository {
+            common.repository(self.db)
+        } else {
+            common.build(self.db)
+        };
+        attrs
+            .iter()
+            .map(|(name, attr)| BuiltinFieldInfo {
+                name: name.as_str().to_string(),
+                type_display: attr.expected_ty(self.db).display(self.db).to_string(),
+                doc: attr.doc.map_or_default(|d| d.value(self.db).to_string()),
+            })
+            .collect()
+    }
+
+    pub fn resolve_builtin_type_or_provider_target(&self, name: &str) -> Option<BuiltinTarget> {
+        if let Some(provider) = self.builtin_provider_info(name) {
+            return Some(BuiltinTarget::Provider {
+                name: provider.name,
+                field: None,
+                param: None,
+            });
+        }
+        let info = self.builtin_type_info(name)?;
+        Some(BuiltinTarget::Type {
+            name: info.name,
+            member: None,
+            param: None,
+        })
     }
 
     pub fn builtin_type_names(&self) -> Vec<(String, String)> {
@@ -509,7 +1107,7 @@ impl Type {
         matches!(
             self.ty.kind(),
             TyKind::Rule(Rule {
-                kind: typeck::RuleKind::Repository,
+                kind: RuleKind::Repository,
                 ..
             })
         )
@@ -541,6 +1139,27 @@ impl Type {
                 .map(|(name, _)| name.value(db).to_string())
                 .collect()
         })
+    }
+
+    pub fn known_keys_with_tys(&self, db: &dyn Db) -> Option<Vec<(String, Self)>> {
+        self.ty.known_keys().map(|known_keys| {
+            known_keys
+                .iter()
+                .map(|(name, ty)| (name.value(db).to_string(), ty.widen().into()))
+                .collect()
+        })
+    }
+
+    pub fn forwarded_kwargs_params(&self, db: &dyn Db) -> Vec<(Param, Self)> {
+        match self.ty.kind() {
+            TyKind::Function(def) => with_tcx(db, |tcx| {
+                tcx.forwarded_kwargs_params(def)
+                    .into_iter()
+                    .map(|(p, t)| (p, t.into()))
+                    .collect()
+            }),
+            _ => Vec::new(),
+        }
     }
 
     pub fn dict_value_ty(&self) -> Option<Self> {
@@ -636,6 +1255,244 @@ impl Type {
 
     pub fn is_builtin_namespace(&self) -> bool {
         matches!(self.ty.kind(), TyKind::BuiltinType(_, _))
+    }
+
+    pub fn rule_attrs_source(&self, db: &dyn Db) -> Option<InFile<ast::DictExpr>> {
+        let attrs_expr = match self.ty.kind() {
+            TyKind::Struct(Some(typeck::Struct::RuleAttributes { attrs, .. })) => attrs.expr?,
+            _ => return None,
+        };
+        source_map(db, attrs_expr.file)
+            .expr_map_back
+            .get(&attrs_expr.value)
+            .and_then(|ptr| ptr.clone().cast::<ast::DictExpr>())
+            .and_then(|ptr| {
+                Some(InFile {
+                    file: attrs_expr.file,
+                    value: ptr.try_to_node(&parse(db, attrs_expr.file).syntax(db))?,
+                })
+            })
+    }
+
+    pub fn rule_attr_source(&self, _db: &dyn Db, attr_name: &str) -> Option<InFile<SyntaxNodePtr>> {
+        let TyKind::Struct(Some(typeck::Struct::RuleAttributes { attrs, .. })) = self.ty.kind()
+        else {
+            return None;
+        };
+        attrs.attrs.iter().find_map(|(name, attr)| {
+            (name.as_str() == attr_name).then(|| attr.as_ref()?.source.clone())?
+        })
+    }
+
+    pub fn ctx_rule_attr_source(
+        &self,
+        _db: &dyn Db,
+        attr_name: &str,
+    ) -> Option<InFile<SyntaxNodePtr>> {
+        let TyKind::BuiltinType(_, Some(typeck::TyData::Attributes(_, attrs))) = self.ty.kind()
+        else {
+            return None;
+        };
+        attrs.attrs.iter().find_map(|(name, attr)| {
+            (name.as_str() == attr_name).then(|| attr.as_ref()?.source.clone())?
+        })
+    }
+
+    pub fn builtin_type_target(&self, db: &dyn Db) -> Option<BuiltinTarget> {
+        match self.ty.kind() {
+            TyKind::BuiltinType(bt, _) => Some(BuiltinTarget::Type {
+                name: bt.name(db).as_str().to_string(),
+                member: None,
+                param: None,
+            }),
+            TyKind::Provider(Provider::Builtin(bp))
+            | TyKind::ProviderInstance(Provider::Builtin(bp))
+            | TyKind::ProviderRawConstructor(_, Provider::Builtin(bp)) => {
+                Some(BuiltinTarget::Provider {
+                    name: bp.name(db).as_str().to_string(),
+                    field: None,
+                    param: None,
+                })
+            }
+            TyKind::Target => Some(BuiltinTarget::Type {
+                name: "Target".to_string(),
+                member: None,
+                param: None,
+            }),
+            TyKind::Depset(_) => Some(BuiltinTarget::Type {
+                name: "depset".to_string(),
+                member: None,
+                param: None,
+            }),
+            TyKind::String(_) | TyKind::StringElems => Some(BuiltinTarget::Type {
+                name: "string".to_string(),
+                member: None,
+                param: None,
+            }),
+            TyKind::Bytes | TyKind::BytesElems => Some(BuiltinTarget::Type {
+                name: "bytes".to_string(),
+                member: None,
+                param: None,
+            }),
+            TyKind::List(_) => Some(BuiltinTarget::Type {
+                name: "list".to_string(),
+                member: None,
+                param: None,
+            }),
+            TyKind::Dict(_, _, _) => Some(BuiltinTarget::Type {
+                name: "dict".to_string(),
+                member: None,
+                param: None,
+            }),
+            TyKind::Struct(_) => Some(BuiltinTarget::Type {
+                name: "struct".to_string(),
+                member: None,
+                param: None,
+            }),
+            TyKind::Attribute(_) => Some(BuiltinTarget::Type {
+                name: "Attribute".to_string(),
+                member: None,
+                param: None,
+            }),
+            TyKind::Bool(_) => Some(BuiltinTarget::Type {
+                name: "bool".to_string(),
+                member: None,
+                param: None,
+            }),
+            TyKind::Int(_) => Some(BuiltinTarget::Type {
+                name: "int".to_string(),
+                member: None,
+                param: None,
+            }),
+            TyKind::Float => Some(BuiltinTarget::Type {
+                name: "float".to_string(),
+                member: None,
+                param: None,
+            }),
+            TyKind::Range => Some(BuiltinTarget::Type {
+                name: "range".to_string(),
+                member: None,
+                param: None,
+            }),
+            TyKind::Tuple(_) => Some(BuiltinTarget::Type {
+                name: "tuple".to_string(),
+                member: None,
+                param: None,
+            }),
+            TyKind::BuiltinFunction(func) => {
+                if let Some(parent) = func.parent_type(db) {
+                    Some(BuiltinTarget::Type {
+                        name: parent.clone(),
+                        member: Some(func.name(db).as_str().to_string()),
+                        param: None,
+                    })
+                } else {
+                    Some(BuiltinTarget::GlobalFunction {
+                        context: BuiltinGlobalContext::Bzl,
+                        name: func.name(db).as_str().to_string(),
+                        param: None,
+                    })
+                }
+            }
+            TyKind::IntrinsicFunction(func, _) => {
+                if let Some(parent) = find_intrinsic_method_parent(db, *func) {
+                    Some(BuiltinTarget::Type {
+                        name: parent.to_string(),
+                        member: Some(func.name(db).as_str().to_string()),
+                        param: None,
+                    })
+                } else {
+                    Some(BuiltinTarget::IntrinsicFunction {
+                        name: func.name(db).as_str().to_string(),
+                        param: None,
+                    })
+                }
+            }
+            TyKind::Union(tys) => tys
+                .iter()
+                .filter(|t| !matches!(t.kind(), TyKind::None))
+                .find_map(|t| Self { ty: t.clone() }.builtin_type_target(db)),
+            _ => None,
+        }
+    }
+
+    pub fn builtin_member_target(&self, db: &dyn Db, member_name: &str) -> Option<BuiltinTarget> {
+        match self.ty.kind() {
+            TyKind::BuiltinType(bt, _) => {
+                let has_member = bt
+                    .fields(db)
+                    .iter()
+                    .any(|f| f.name.as_str() == member_name)
+                    || bt
+                        .methods(db)
+                        .iter()
+                        .any(|m| m.name(db).as_str() == member_name);
+                has_member.then(|| BuiltinTarget::Type {
+                    name: bt.name(db).as_str().to_string(),
+                    member: Some(member_name.to_string()),
+                    param: None,
+                })
+            }
+            TyKind::ProviderInstance(Provider::Builtin(bp)) => bp
+                .fields(db)
+                .iter()
+                .any(|f| f.name.as_str() == member_name)
+                .then(|| BuiltinTarget::Provider {
+                    name: bp.name(db).as_str().to_string(),
+                    field: Some(member_name.to_string()),
+                    param: None,
+                }),
+            TyKind::Target => self
+                .fields(db)
+                .iter()
+                .any(|(f, _)| f.name(db).as_str() == member_name)
+                .then(|| BuiltinTarget::Type {
+                    name: "Target".to_string(),
+                    member: Some(member_name.to_string()),
+                    param: None,
+                }),
+            TyKind::Depset(_) | TyKind::String(_) | TyKind::Bytes | TyKind::List(_) | TyKind::Dict(_, _, _) => {
+                let type_name = match self.ty.kind() {
+                    TyKind::Depset(_) => "depset",
+                    TyKind::String(_) => "string",
+                    TyKind::Bytes => "bytes",
+                    TyKind::List(_) => "list",
+                    TyKind::Dict(_, _, _) => "dict",
+                    _ => unreachable!(),
+                };
+                let class = intrinsic_class_for_name(db, type_name)?;
+                class
+                    .fields(db)
+                    .iter()
+                    .any(|f| f.name.as_str() == member_name)
+                    .then(|| BuiltinTarget::Type {
+                        name: type_name.to_string(),
+                        member: Some(member_name.to_string()),
+                        param: None,
+                    })
+            }
+            TyKind::Struct(Some(typeck::Struct::RuleAttributes { rule_kind, .. })) => {
+                let common = common_attributes_query(db);
+                let is_repository = matches!(rule_kind, RuleKind::Repository);
+                let attrs = if is_repository {
+                    common.repository(db)
+                } else {
+                    common.build(db)
+                };
+                attrs
+                    .iter()
+                    .any(|(n, _)| n.as_str() == member_name)
+                    .then(|| BuiltinTarget::CommonRuleAttribute {
+                        is_repository,
+                        name: member_name.to_string(),
+                    })
+            }
+            TyKind::Union(tys) => tys
+                .iter()
+                .filter(|t| !matches!(t.kind(), TyKind::None))
+                .find_map(|t| Self { ty: t.clone() }.builtin_member_target(db, member_name)),
+            _ => None,
+        }
     }
 
     pub fn definition_source(&self, db: &dyn Db) -> Option<InFile<SyntaxNodePtr>> {
@@ -784,6 +1641,19 @@ impl Callable {
         self.ty(db).params(db)
     }
 
+    pub fn forwarded_kwargs_params(&self, db: &dyn Db) -> Vec<(Param, Type)> {
+        self.ty(db).forwarded_kwargs_params(db)
+    }
+
+    pub fn forwarded_rule_attrs_sources(&self, db: &dyn Db) -> Vec<InFile<ast::DictExpr>> {
+        match &self.0 {
+            CallableInner::HirDef(def) => {
+                with_tcx(db, |tcx| tcx.forwarded_rule_attrs_sources(def))
+            }
+            _ => Vec::new(),
+        }
+    }
+
     pub fn ty(&self, db: &dyn Db) -> Type {
         match &self.0 {
             CallableInner::HirDef(def) => TyKind::Function(def.clone()).intern(),
@@ -859,6 +1729,26 @@ impl Callable {
         matches!(self.0, CallableInner::Macro(_))
     }
 
+    pub fn provider_fields_source(&self, db: &dyn Db) -> Option<InFile<ast::DictExpr>> {
+        let fields_expr = match &self.0 {
+            CallableInner::Provider(Provider::Custom(provider))
+            | CallableInner::ProviderRawConstructor(_, Provider::Custom(provider)) => {
+                provider.fields.as_ref()?.expr?
+            }
+            _ => return None,
+        };
+        source_map(db, fields_expr.file)
+            .expr_map_back
+            .get(&fields_expr.value)
+            .and_then(|ptr| ptr.clone().cast::<ast::DictExpr>())
+            .and_then(|ptr| {
+                Some(InFile {
+                    file: fields_expr.file,
+                    value: ptr.try_to_node(&parse(db, fields_expr.file).syntax(db))?,
+                })
+            })
+    }
+
     pub fn rule_attrs_source(&self, db: &dyn Db) -> Option<InFile<ast::DictExpr>> {
         let attrs_expr = match &self.0 {
             CallableInner::Rule(rule) => rule.attrs.as_ref()?.expr?,
@@ -929,6 +1819,97 @@ enum CallableInner {
 /// crate-internal data types.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Param(pub(crate) ParamInner);
+
+impl Param {
+    pub fn builtin_target(&self, db: &dyn Db, file: File) -> Option<BuiltinTarget> {
+        match &self.0 {
+            ParamInner::BuiltinParam { parent, index } => {
+                let param_name = parent.params(db).get(*index)?.name().as_str().to_string();
+                let func_name = parent.name(db).as_str().to_string();
+                if let Some(parent_ty) = parent.parent_type(db) {
+                    Some(BuiltinTarget::Type {
+                        name: parent_ty.clone(),
+                        member: Some(func_name),
+                        param: Some(param_name),
+                    })
+                } else {
+                    let context = resolve_global_context_for_file(db, file, &func_name, true);
+                    Some(BuiltinTarget::GlobalFunction {
+                        context,
+                        name: func_name,
+                        param: Some(param_name),
+                    })
+                }
+            }
+            ParamInner::IntrinsicParam { parent, index } => {
+                let func_name = parent.name(db).as_str().to_string();
+                let raw_params = parent.params(db);
+                let param = raw_params.get(*index)?;
+                let positional_count = raw_params
+                    .iter()
+                    .filter(|p| matches!(p, IntrinsicFunctionParam::Positional { .. }))
+                    .count();
+                let param_name = match param {
+                    IntrinsicFunctionParam::Keyword { name, .. } => name.as_str().to_string(),
+                    IntrinsicFunctionParam::Positional { .. } => {
+                        if positional_count == 1 {
+                            "x".to_string()
+                        } else {
+                            format!("x{index}")
+                        }
+                    }
+                    IntrinsicFunctionParam::ArgsList { .. } => "args".to_string(),
+                    IntrinsicFunctionParam::KwargsDict => "kwargs".to_string(),
+                };
+                if let Some(parent_ty) = find_intrinsic_method_parent(db, *parent) {
+                    Some(BuiltinTarget::Type {
+                        name: parent_ty.to_string(),
+                        member: Some(func_name),
+                        param: Some(param_name),
+                    })
+                } else {
+                    Some(BuiltinTarget::IntrinsicFunction {
+                        name: func_name,
+                        param: Some(param_name),
+                    })
+                }
+            }
+            ParamInner::ProviderParam {
+                provider: Provider::Builtin(bp),
+                index,
+            } => {
+                let param_name = bp.params(db).get(*index)?.name().as_str().to_string();
+                Some(BuiltinTarget::Provider {
+                    name: bp.name(db).as_str().to_string(),
+                    field: None,
+                    param: Some(param_name),
+                })
+            }
+            ParamInner::RuleParam(RuleParam::BuiltinKeyword(kind, index)) => {
+                let name = common_attributes_query(db)
+                    .get(db, kind.clone(), *index)
+                    .0
+                    .as_str()
+                    .to_string();
+                Some(BuiltinTarget::CommonRuleAttribute {
+                    is_repository: matches!(kind, RuleKind::Repository),
+                    name,
+                })
+            }
+            ParamInner::RuleParam(RuleParam::Keyword { name, attr }) if attr.source.is_none() => {
+                common_attributes_query(db)
+                    .build(db)
+                    .iter()
+                    .any(|(n, _)| n == name)
+                    .then(|| BuiltinTarget::CommonRuleAttribute {
+                        is_repository: false,
+                        name: name.as_str().to_string(),
+                    })
+            }
+            _ => None,
+        }
+    }
+}
 
 /// Reperesents parameters for different types of callables.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1054,6 +2035,84 @@ impl ScopeDef {
             Self::Callable(it) => it.is_user_defined(),
             Self::Variable(it) => it.is_user_defined(),
             _ => true,
+        }
+    }
+
+    pub fn builtin_target(&self, db: &dyn Db, file: File, name: &str) -> Option<BuiltinTarget> {
+        match self {
+            Self::Callable(Callable(CallableInner::BuiltinFunction(func))) => {
+                let func_name = func.name(db).as_str().to_string();
+                if let Some(parent) = func.parent_type(db) {
+                    Some(BuiltinTarget::Type {
+                        name: parent.clone(),
+                        member: Some(func_name),
+                        param: None,
+                    })
+                } else {
+                    let context = resolve_global_context_for_file(db, file, &func_name, true);
+                    Some(BuiltinTarget::GlobalFunction {
+                        context,
+                        name: func_name,
+                        param: None,
+                    })
+                }
+            }
+            Self::Callable(Callable(CallableInner::IntrinsicFunction(func, _))) => {
+                let func_name = func.name(db).as_str().to_string();
+                if let Some(parent) = find_intrinsic_method_parent(db, *func) {
+                    Some(BuiltinTarget::Type {
+                        name: parent.to_string(),
+                        member: Some(func_name),
+                        param: None,
+                    })
+                } else {
+                    Some(BuiltinTarget::IntrinsicFunction {
+                        name: func_name,
+                        param: None,
+                    })
+                }
+            }
+            Self::Callable(Callable(CallableInner::Provider(Provider::Builtin(bp)))) => {
+                Some(BuiltinTarget::Provider {
+                    name: bp.name(db).as_str().to_string(),
+                    field: None,
+                    param: None,
+                })
+            }
+            Self::Variable(var) if !var.is_user_defined() => {
+                let context = resolve_global_context_for_file(db, file, name, false);
+                let globals = builtin_globals(db);
+                let api = match context {
+                    BuiltinGlobalContext::Bzl => globals.bzl_globals(db),
+                    BuiltinGlobalContext::Module => globals.bzlmod_globals(db),
+                    BuiltinGlobalContext::Repo => globals.repo_globals(db),
+                    BuiltinGlobalContext::Workspace => globals.workspace_globals(db),
+                    BuiltinGlobalContext::Cquery => globals.cquery_globals(db),
+                    BuiltinGlobalContext::Vendor => globals.vendor_globals(db),
+                };
+                if let Some(type_ref) = api.variables.get(name) {
+                    if let TypeRef::Provider(bp) = type_ref {
+                        return Some(BuiltinTarget::Provider {
+                            name: bp.name(db).as_str().to_string(),
+                            field: None,
+                            param: None,
+                        });
+                    }
+                    let (ty, _) = resolve_builtin_type_ref(db, type_ref);
+                    if let TyKind::BuiltinType(bt, _) = ty.kind() {
+                        return Some(BuiltinTarget::Type {
+                            name: bt.name(db).as_str().to_string(),
+                            member: None,
+                            param: None,
+                        });
+                    }
+                }
+                Some(BuiltinTarget::GlobalVariable {
+                    context,
+                    name: name.to_string(),
+                })
+            }
+            _ => None,
         }
     }
 }

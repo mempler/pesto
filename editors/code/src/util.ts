@@ -8,10 +8,22 @@ import {
 } from './config.js';
 
 export const STARLARK_LANGUAGE_ID = 'starlark';
+export const BAZELRC_LANGUAGE_ID = 'bazelrc';
+export const BAZELISKRC_LANGUAGE_ID = 'bazeliskrc';
+
+export const PESTO_LANGUAGE_IDS = [
+  STARLARK_LANGUAGE_ID,
+  BAZELRC_LANGUAGE_ID,
+  BAZELISKRC_LANGUAGE_ID,
+] as const;
 
 export const STARLARK_DOCUMENT_SELECTOR: vscode.DocumentFilter[] = [
   { scheme: 'file', language: STARLARK_LANGUAGE_ID },
 ];
+
+export const PESTO_DOCUMENT_SELECTOR: vscode.DocumentFilter[] = PESTO_LANGUAGE_IDS.map(
+  (language) => ({ scheme: 'file', language }),
+);
 
 export type StarlarkDocument = vscode.TextDocument & {
   languageId: typeof STARLARK_LANGUAGE_ID;
@@ -29,6 +41,17 @@ export function isStarlarkTextEditor(
   textEditor: vscode.TextEditor,
 ): textEditor is StarlarkTextEditor {
   return isStarlarkDocument(textEditor.document);
+}
+
+export function isPestoDocument(document: vscode.TextDocument): boolean {
+  return (
+    document.uri.scheme === 'file' &&
+    (PESTO_LANGUAGE_IDS as readonly string[]).includes(document.languageId)
+  );
+}
+
+export function isPestoTextEditor(textEditor: vscode.TextEditor): boolean {
+  return isPestoDocument(textEditor.document);
 }
 
 export function isAgentManaged(): boolean {
@@ -57,7 +80,7 @@ export function readPestoConfig(scope?: vscode.ConfigurationScope): PestoConfig 
       workspaceIndexingEnable: cfg.get<boolean>('workspaceIndexing.enable', true),
       bcrNetworkEnable: cfg.get<boolean>('bcrNetwork.enable', true),
       inferCtxAttributesEnable: cfg.get<boolean>('inferCtxAttributes.enable', true),
-      useCodeFlowAnalysisEnable: cfg.get<boolean>('useCodeFlowAnalysis.enable', false),
+      useCodeFlowAnalysisEnable: cfg.get<boolean>('useCodeFlowAnalysis.enable', true),
       enableLabelCompletions: cfg.get<boolean>('enableLabelCompletions', false),
       gotoDefinitionSkipReExports: cfg.get<boolean>('gotoDefinitionSkipReExports', false),
       analysisDebounceInterval: cfg.get<number>(

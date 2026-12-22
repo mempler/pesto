@@ -124,6 +124,13 @@ fn is_bazel_label(s: &str) -> bool {
 
 pub(crate) fn document_links(db: &Database, file_id: FileId) -> Option<Vec<DocumentLink>> {
     let file = db.get_file(file_id)?;
+    match file.api_context(db) {
+        pesto_bazel::APIContext::Bazelrc => return crate::bazelrc::document_links(db, file_id),
+        pesto_bazel::APIContext::Bazeliskrc => {
+            return crate::bazeliskrc::document_links(db, file_id);
+        }
+        _ => {}
+    }
     let parse = parse(db, file);
     let root = parse.syntax(db);
     let mut links = Vec::new();

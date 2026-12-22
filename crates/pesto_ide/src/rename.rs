@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use pesto_common::Db as _;
 use pesto_common::FileId;
 use pesto_syntax::TextRange;
 
@@ -38,6 +39,13 @@ fn is_valid_bazel_target_name(name: &str) -> bool {
 }
 
 pub(crate) fn prepare_rename(db: &Database, pos: FilePosition) -> Option<(TextRange, String)> {
+    if let Some(file) = db.get_file(pos.file_id) {
+        match file.api_context(db) {
+            pesto_bazel::APIContext::Bazelrc => return crate::bazelrc::prepare_rename(db, pos),
+            pesto_bazel::APIContext::Bazeliskrc => return None,
+            _ => {}
+        }
+    }
     if let Some(res) = find_symbol_occurrences(db, pos, false, false) {
         return Some((res.target_range, res.name.as_str().to_string()));
     }
@@ -50,6 +58,13 @@ pub(crate) fn rename(
     pos: FilePosition,
     new_name: &str,
 ) -> Result<Option<FileEdits>, String> {
+    if let Some(file) = db.get_file(pos.file_id) {
+        match file.api_context(db) {
+            pesto_bazel::APIContext::Bazelrc => return crate::bazelrc::rename(db, pos, new_name),
+            pesto_bazel::APIContext::Bazeliskrc => return Ok(None),
+            _ => {}
+        }
+    }
     if let Some(local_res) = find_symbol_occurrences(db, pos, false, false) {
         if !is_valid_starlark_ident(new_name) {
             return Err(format!("\"{new_name}\" is not a valid Starlark identifier"));

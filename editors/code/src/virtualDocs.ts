@@ -1,9 +1,10 @@
 import * as vscode from 'vscode';
 import { PestoClientManager } from './client.js';
-import { isStarlarkDocument, isStarlarkTextEditor } from './util.js';
+import { isPestoDocument, isPestoTextEditor } from './util.js';
 
 export const HIR_SCHEME = 'pesto-hir';
 export const SYNTAX_TREE_SCHEME = 'pesto-syntax-tree';
+export const BUILTIN_SCHEME = 'pesto-builtin';
 
 const HIR_URI = vscode.Uri.parse(`${HIR_SCHEME}://hir/hir.txt`);
 const SYNTAX_TREE_URI = vscode.Uri.parse(`${SYNTAX_TREE_SCHEME}://syntaxtree/tree.rast`);
@@ -19,7 +20,7 @@ export class PestoInspectionProvider implements vscode.TextDocumentContentProvid
 
   constructor(private readonly clientManager: PestoClientManager) {
     const activeEditor = vscode.window.activeTextEditor;
-    if (activeEditor && isStarlarkTextEditor(activeEditor)) {
+    if (activeEditor && isPestoTextEditor(activeEditor)) {
       this.lastStarlarkUri = activeEditor.document.uri;
     }
 
@@ -28,14 +29,14 @@ export class PestoInspectionProvider implements vscode.TextDocumentContentProvid
       vscode.workspace.registerTextDocumentContentProvider(HIR_SCHEME, this),
       vscode.workspace.registerTextDocumentContentProvider(SYNTAX_TREE_SCHEME, this),
       vscode.window.onDidChangeActiveTextEditor((editor) => {
-        if (editor && isStarlarkTextEditor(editor)) {
+        if (editor && isPestoTextEditor(editor)) {
           this.lastStarlarkUri = editor.document.uri;
           this.emitter.fire(HIR_URI);
           this.emitter.fire(SYNTAX_TREE_URI);
         }
       }),
       vscode.workspace.onDidChangeTextDocument((event) => {
-        if (!isStarlarkDocument(event.document)) {
+        if (!isPestoDocument(event.document)) {
           return;
         }
         if (
@@ -96,14 +97,14 @@ export class PestoInspectionProvider implements vscode.TextDocumentContentProvid
 
   private captureActiveStarlarkUri(): void {
     const activeEditor = vscode.window.activeTextEditor;
-    if (activeEditor && isStarlarkTextEditor(activeEditor)) {
+    if (activeEditor && isPestoTextEditor(activeEditor)) {
       this.lastStarlarkUri = activeEditor.document.uri;
     }
   }
 
   private resolveTargetUri(): vscode.Uri | undefined {
     const activeEditor = vscode.window.activeTextEditor;
-    if (activeEditor && isStarlarkTextEditor(activeEditor)) {
+    if (activeEditor && isPestoTextEditor(activeEditor)) {
       this.lastStarlarkUri = activeEditor.document.uri;
       return activeEditor.document.uri;
     }
@@ -125,6 +126,51 @@ export class PestoInspectionProvider implements vscode.TextDocumentContentProvid
       clearTimeout(this.debounceTimer);
       this.debounceTimer = undefined;
     }
+    for (const disposable of this.disposables) {
+      disposable.dispose();
+    }
+  }
+}
+
+export class PestoBuiltinProvider implements vscode.TextDocumentContentProvider, vscode.Disposable {
+  private readonly emitter = new vscode.EventEmitter<vscode.Uri>();
+  readonly onDidChange = this.emitter.event;
+  private readonly disposables: vscode.Disposable[] = [];
+
+  constructor(private readonly clientManager: PestoClientManager) {
+    this.disposables.push(
+      this.emitter,
+      vscode.workspace.registerTextDocumentContentProvider(BUILTIN_SCHEME, this),
+    );
+  }
+
+  async provideTextDocumentContent(
+    uri: vscode.Uri,
+    token: vscode.CancellationToken,
+  ): Promise<string> {
+    const client = this.clientManager.getClientForUri(
+      vscode.window.activeTextEditor?.document.uri,
+    );
+    if (!client) {
+      return '# Pesto language server is not running.\n';
+    }
+    const result = await client.sendRequest<string | null>(
+      'pesto/virtualDocument',
+      { uri: uri.toString() },
+      token,
+    );
+    return result ?? '';
+  }
+
+  refreshOpenDocuments(): void {
+    for (const doc of vscode.workspace.textDocuments) {
+      if (doc.uri.scheme === BUILTIN_SCHEME) {
+        this.emitter.fire(doc.uri);
+      }
+    }
+  }
+
+  dispose(): void {
     for (const disposable of this.disposables) {
       disposable.dispose();
     }

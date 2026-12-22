@@ -450,7 +450,7 @@ def foo(a, b, *args, d, **kwargs):
 foo(1, 2, 3, 4, d=5, e=6)
 "#,
         expect![[r#"
-            46..49 "foo": def foo(a: int, b: int, *args, d: int, **kwargs) -> None
+            46..49 "foo": def foo(a: int, b: int, *args, d: int, **kwargs: int) -> None
             50..51 "1": Literal[1]
             53..54 "2": Literal[2]
             56..57 "3": Literal[3]
@@ -472,7 +472,7 @@ def foo(*args, **kwargs):
 foo(1, 2, a=3, b=4)
 "#,
         expect![[r#"
-            37..40 "foo": def foo(*args, **kwargs) -> None
+            37..40 "foo": def foo(*args, **kwargs: int) -> None
             41..42 "1": Literal[1]
             44..45 "2": Literal[2]
             49..50 "3": Literal[3]
@@ -610,12 +610,12 @@ bar = dict(d = 4, e = "five", f = 6.)
 baz = dict()
 "#,
         expect![[r#"
-            1..4 "foo": dict[string, Unknown]
+            1..4 "foo": dict[string, int]
             7..11 "dict": def dict(x0: dict[Unknown, Unknown] | Iterable[Iterable[Any]] = None, **kwargs) -> dict[Unknown, Unknown]
             16..17 "1": Literal[1]
             23..24 "2": Literal[2]
             30..31 "3": Literal[3]
-            7..32 "dict(a = 1, b = 2, c = 3)": dict[string, Unknown]
+            7..32 "dict(a = 1, b = 2, c = 3)": dict[string, int]
             33..36 "bar": dict[string, Unknown]
             39..43 "dict": def dict(x0: dict[Unknown, Unknown] | Iterable[Iterable[Any]] = None, **kwargs) -> dict[Unknown, Unknown]
             48..49 "4": Literal[4]
@@ -2413,7 +2413,7 @@ def f():
             33..40 "1, 2, 3": tuple[Literal[1], Literal[2], Literal[3]]
             50..51 "x": Literal["one"]
             54..59 "\"one\"": Literal["one"]
-            64..65 "x": string | int
+            64..65 "x": int | string
         "#]],
     );
 }
@@ -2482,7 +2482,7 @@ def baz():
             255..256 "x": Literal[2]
             259..260 "2": Literal[2]
             265..270 "print": def print(*args: Any, sep: string = None) -> None
-            271..272 "x": Literal[2]
+            271..272 "x": int
             265..273 "print(x)": None
             278..279 "_": Literal[123]
             282..285 "123": Literal[123]
@@ -3616,7 +3616,7 @@ def foo():
             43..48 "range": def range(x0: int, x1: int = None, x2: int = None) -> range
             49..51 "10": Literal[10]
             43..52 "range(10)": range
-            65..70 "found": Literal[False]
+            65..70 "found": bool
             101..102 "i": int
             106..107 "5": Literal[5]
             101..107 "i == 5": bool
@@ -3765,4 +3765,1141 @@ def outer() -> int:
     assert_eq!(ret_errors.len(), 1, "{diagnostics:#?}");
     assert!(ret_errors[0].message.contains("Literal[\"oops\"]"));
     assert!(ret_errors[0].message.contains("\"int\""));
+}
+
+#[test]
+fn test_type_guards_none_truthiness_and_early_exit() {
+    let mut builder = TestDatabaseBuilder::default();
+    builder.add_function("fail");
+    builder.add_function("type");
+    let mut db = builder.build();
+    let file = db.create_file(
+        FileId(0),
+        FileInfo {
+            api_context: APIContext::Bzl,
+            is_external: false,
+        },
+        r#"
+def none_branches(x):
+    # type: (int | None) -> int
+    if x != None:
+        pos = x
+        return pos
+    else:
+        neg = x
+        return 0
+
+def truthiness(x):
+    # type: (string | None) -> string
+    if x:
+        truthy = x
+        return truthy
+    if not x:
+        return ""
+    return x
+
+def early_return(x):
+    # type: (int | None) -> int
+    if x == None:
+        return 0
+    after_ret = x
+    return after_ret + 1
+
+def early_fail(x):
+    # type: (int | None) -> int
+    if x == None:
+        fail("missing")
+    after_fail = x
+    return after_fail + 1
+
+def reassign_none(x):
+    # type: (string | None) -> string
+    if x == None:
+        x = "default"
+    merged = x
+    return merged
+
+def or_fallback(opt_str, opt_none):
+    # type: (string | None, string | None) -> None
+    with_default = opt_str or "default"
+    still_opt = opt_none or None
+    _ = (with_default, still_opt)
+"#
+        .to_string(),
+    );
+    let sema = crate::Semantics::new(&db);
+    let module = sema.parse(file).tree(&db);
+    let find_var_ty = |name: &str| {
+        module
+            .syntax()
+            .descendants()
+            .filter_map(pesto_syntax::ast::AssignStmt::cast)
+            .find_map(|assign| match assign.lhs()? {
+                pesto_syntax::ast::Expression::Name(n)
+                    if n.name().is_some_and(|t| t.text() == name) =>
+                {
+                    sema.type_of_expr(file, &pesto_syntax::ast::Expression::Name(n))
+                        .map(|t| t.display(&db).to_string())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("variable `{name}` not found"))
+    };
+
+    assert_eq!(find_var_ty("pos"), "int");
+    assert_eq!(find_var_ty("neg"), "None");
+    assert_eq!(find_var_ty("truthy"), "string");
+    assert_eq!(find_var_ty("after_ret"), "int");
+    assert_eq!(find_var_ty("after_fail"), "int");
+    assert_eq!(find_var_ty("merged"), "string");
+    assert_eq!(find_var_ty("with_default"), "string");
+    assert_eq!(find_var_ty("still_opt"), "string | None");
+}
+
+#[test]
+fn test_type_guards_type_call_compound_ternary_comp_and_loop() {
+    let mut builder = TestDatabaseBuilder::default();
+    builder.add_function("type");
+    let mut db = builder.build();
+    let file = db.create_file(
+        FileId(0),
+        FileInfo {
+            api_context: APIContext::Bzl,
+            is_external: false,
+        },
+        r#"
+def exhaustive(x):
+    # type: (int | string | None) -> int
+    if type(x) == "string":
+        is_str = x
+        return 1
+    elif type(x) != "int":
+        is_none = x
+        return 2
+    else:
+        is_int = x
+        return is_int
+
+def type_in_and_unknown(x, u):
+    # type: (list[int] | tuple[string, ...] | int, Unknown) -> None
+    if type(x) in ("list", "tuple"):
+        seq = x
+        _ = seq
+    if type(u) == "string":
+        narrowed_u = u
+        _ = narrowed_u
+
+def compound(x):
+    # type: (int | string | None) -> None
+    if x != None and type(x) == "string":
+        and_str = x
+        _ = and_str
+    if not (x == None or type(x) == "int"):
+        demorgan_str = x
+        _ = demorgan_str
+
+def ternary_and_comp(x, xs):
+    # type: (string | None, list[int | None]) -> None
+    t = (x if x != None else "")
+    _ = t
+    ys = [v + 1 for v in xs if v != None]
+    _ = ys
+    for item in xs:
+        if item != None:
+            loop_item = item
+            _ = loop_item
+"#
+        .to_string(),
+    );
+    let sema = crate::Semantics::new(&db);
+    let module = sema.parse(file).tree(&db);
+    let find_var_ty = |name: &str| {
+        module
+            .syntax()
+            .descendants()
+            .filter_map(pesto_syntax::ast::AssignStmt::cast)
+            .find_map(|assign| match assign.lhs()? {
+                pesto_syntax::ast::Expression::Name(n)
+                    if n.name().is_some_and(|t| t.text() == name) =>
+                {
+                    sema.type_of_expr(file, &pesto_syntax::ast::Expression::Name(n))
+                        .map(|t| t.display(&db).to_string())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("variable `{name}` not found"))
+    };
+
+    assert_eq!(find_var_ty("is_str"), "string");
+    assert_eq!(find_var_ty("is_none"), "None");
+    assert_eq!(find_var_ty("is_int"), "int");
+    assert_eq!(find_var_ty("seq"), "list[int] | tuple[string, ...]");
+    assert_eq!(find_var_ty("narrowed_u"), "string");
+    assert_eq!(find_var_ty("and_str"), "string");
+    assert_eq!(find_var_ty("demorgan_str"), "string");
+    assert_eq!(find_var_ty("t"), "string");
+    assert_eq!(find_var_ty("ys"), "list[int]");
+    assert_eq!(find_var_ty("loop_item"), "int");
+}
+
+#[test]
+fn test_dynamic_providers_and_indexable_builtins() {
+    let mut builder = TestDatabaseBuilder::default();
+    builder.add_type(FixtureType::new("File", vec![], vec![]));
+    builder.add_type(FixtureType::new("Label", vec![], vec![]));
+    builder.add_type(FixtureType::new("OutputGroupInfo", vec![], vec![]));
+    builder.add_type(FixtureType::new("ToolchainInfo", vec![], vec![]));
+    builder.add_type(FixtureType::new("ExecGroupContext", vec![], vec![]));
+    builder.add_type(FixtureType::new("ToolchainContext", vec![], vec![]));
+    builder.add_type(FixtureType::new("ExecGroupCollection", vec![], vec![]));
+    builder.add_global("OutputGroupInfo", "OutputGroupInfo");
+    builder.add_global("ToolchainInfo", "ToolchainInfo");
+    builder.add_function("Label");
+    let mut db = builder.build();
+
+    let file = db.create_file(
+        FileId(0),
+        FileInfo {
+            api_context: APIContext::Bzl,
+            is_external: false,
+        },
+        r#"
+def check_builtins(t, toolchains, exec_groups):
+    # type: (Target, ToolchainContext, ExecGroupCollection) -> None
+    og = t[OutputGroupInfo].my_group
+    has_tc = "//a:b" in toolchains
+    tc_str = toolchains["//a:b"]
+    tc_lbl = toolchains[Label("//a:b")]
+    custom = tc_str.custom_field
+    has_eg = "foo" in exec_groups
+    eg = exec_groups["foo"]
+    made_tc = ToolchainInfo(compiler = "gcc")
+    _ = (og, has_tc, tc_str, tc_lbl, custom, has_eg, eg, made_tc)
+"#
+        .to_string(),
+    );
+    let diagnostics = db.gcx.with_tcx(&db, |tcx| tcx.diagnostics_for_file(file));
+    assert!(
+        diagnostics.is_empty(),
+        "unexpected false-positive diagnostics: {diagnostics:#?}"
+    );
+
+    let sema = crate::Semantics::new(&db);
+    let module = sema.parse(file).tree(&db);
+    let find_var_ty = |name: &str| {
+        module
+            .syntax()
+            .descendants()
+            .filter_map(pesto_syntax::ast::AssignStmt::cast)
+            .find_map(|assign| match assign.lhs()? {
+                pesto_syntax::ast::Expression::Name(n)
+                    if n.name().is_some_and(|t| t.text() == name) =>
+                {
+                    sema.type_of_expr(file, &pesto_syntax::ast::Expression::Name(n))
+                        .map(|t| t.display(&db).to_string())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("variable `{name}` not found"))
+    };
+    assert_eq!(find_var_ty("og"), "depset[File]");
+    assert_eq!(find_var_ty("tc_str"), "ToolchainInfo | None");
+    assert_eq!(find_var_ty("tc_lbl"), "ToolchainInfo | None");
+    assert_eq!(find_var_ty("eg"), "ExecGroupContext");
+    assert_eq!(find_var_ty("has_tc"), "bool");
+    assert_eq!(find_var_ty("has_eg"), "bool");
+}
+
+#[test]
+fn test_kwargs_body_inference() {
+    let mut builder = TestDatabaseBuilder::default();
+    builder.set_inference_options(InferenceOptions {
+        allow_unused_definitions: true,
+        ..Default::default()
+    });
+    let mut db = builder.build();
+    let file = db.create_file(
+        FileId(0),
+        FileInfo {
+            api_context: APIContext::Bzl,
+            is_external: false,
+        },
+        r#"
+def assign_keys(**kwargs):
+    kwargs["a"] = 1
+    kwargs["b"] = 2
+    val_a = kwargs["a"]
+    return val_a
+
+def dict_defaults(**kwargs):
+    t = kwargs.get("timeout", 30)
+    f = kwargs.pop("flag", False)
+    tags = kwargs.setdefault("tags", ["a"])
+    return (t, f, tags)
+
+def binop_key(**kwargs):
+    x = kwargs["x"] + 1
+    return x
+
+def iter_values(**kwargs):
+    total = 0
+    for v in kwargs.values():
+        total += v
+    return total
+
+def take_int_dict(d):
+    # type: (dict[string, int]) -> None
+    pass
+
+def forwarded_to_typed(**kwargs):
+    take_int_dict(kwargs)
+
+def stardoc_kwargs(**kwargs):
+    """
+    Args:
+        **kwargs (dict[str, int]): Integer options.
+    """
+    pass
+"#
+        .to_string(),
+    );
+    let sema = crate::Semantics::new(&db);
+    let module = sema.parse(file).tree(&db);
+    let find_fn = |name: &str| {
+        module
+            .statements()
+            .find_map(|stmt| match stmt {
+                pesto_syntax::ast::Statement::Def(def)
+                    if def
+                        .name()
+                        .and_then(|n| n.name())
+                        .is_some_and(|t| t.text() == name) =>
+                {
+                    sema.callable_for_def(file, def)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("function `{name}` not found"))
+    };
+    let find_var_ty = |name: &str| {
+        module
+            .syntax()
+            .descendants()
+            .filter_map(pesto_syntax::ast::AssignStmt::cast)
+            .find_map(|assign| match assign.lhs()? {
+                pesto_syntax::ast::Expression::Name(n)
+                    if n.name().is_some_and(|t| t.text() == name) =>
+                {
+                    sema.type_of_expr(file, &pesto_syntax::ast::Expression::Name(n))
+                        .map(|t| t.display(&db).to_string())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("variable `{name}` not found"))
+    };
+
+    assert_eq!(
+        find_fn("assign_keys").ty(&db).display(&db).to_string(),
+        "def assign_keys(**kwargs: int) -> int"
+    );
+    assert_eq!(find_var_ty("val_a"), "int");
+    assert_eq!(find_var_ty("t"), "int");
+    assert_eq!(find_var_ty("f"), "bool");
+    assert_eq!(find_var_ty("tags"), "list[string]");
+    assert_eq!(find_var_ty("x"), "int");
+    assert_eq!(
+        find_fn("iter_values").ty(&db).display(&db).to_string(),
+        "def iter_values(**kwargs: int) -> int"
+    );
+    assert_eq!(
+        find_fn("forwarded_to_typed")
+            .ty(&db)
+            .display(&db)
+            .to_string(),
+        "def forwarded_to_typed(**kwargs: int) -> None"
+    );
+    assert_eq!(
+        find_fn("stardoc_kwargs").ty(&db).display(&db).to_string(),
+        "def stardoc_kwargs(**kwargs: int) -> None"
+    );
+}
+
+#[test]
+fn test_kwargs_caller_and_unpack_inference() {
+    let mut builder = TestDatabaseBuilder::default();
+    builder.add_function("struct");
+    builder.set_inference_options(InferenceOptions {
+        allow_unused_definitions: true,
+        ..Default::default()
+    });
+    let mut db = builder.build();
+    let file = db.create_file(
+        FileId(0),
+        FileInfo {
+            api_context: APIContext::Bzl,
+            is_external: false,
+        },
+        r#"
+def homo(**kwargs):
+    return kwargs
+
+homo(a = 1, b = 2)
+
+def mixed(**kwargs):
+    return kwargs
+
+mixed(a = 1, b = "x")
+
+def unpack_caller(**kwargs):
+    return kwargs
+
+d_int = {"k": 10}
+unpack_caller(**d_int)
+
+def make_dict(**kwargs):
+    return dict(**kwargs)
+
+make_dict(a = 1, b = 2)
+
+cfg = {"host": "localhost", "port": 8080}
+s = struct(a = 1, **cfg)
+s_host = s.host
+s_port = s.port
+s_a = s.a
+"#
+        .to_string(),
+    );
+    let sema = crate::Semantics::new(&db);
+    let module = sema.parse(file).tree(&db);
+    let find_fn = |name: &str| {
+        module
+            .statements()
+            .find_map(|stmt| match stmt {
+                pesto_syntax::ast::Statement::Def(def)
+                    if def
+                        .name()
+                        .and_then(|n| n.name())
+                        .is_some_and(|t| t.text() == name) =>
+                {
+                    sema.callable_for_def(file, def)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let find_var_ty = |name: &str| {
+        module
+            .syntax()
+            .descendants()
+            .filter_map(pesto_syntax::ast::AssignStmt::cast)
+            .find_map(|assign| match assign.lhs()? {
+                pesto_syntax::ast::Expression::Name(n)
+                    if n.name().is_some_and(|t| t.text() == name) =>
+                {
+                    sema.type_of_expr(file, &pesto_syntax::ast::Expression::Name(n))
+                        .map(|t| t.display(&db).to_string())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    assert_eq!(
+        find_fn("homo").ty(&db).display(&db).to_string(),
+        "def homo(**kwargs: int) -> dict[string, int]"
+    );
+    assert_eq!(
+        find_fn("mixed").ty(&db).display(&db).to_string(),
+        "def mixed(**kwargs: int | string) -> dict[string, int | string]"
+    );
+    assert_eq!(
+        find_fn("unpack_caller").ty(&db).display(&db).to_string(),
+        "def unpack_caller(**kwargs: int) -> dict[string, int]"
+    );
+    assert_eq!(
+        find_fn("make_dict").ty(&db).display(&db).to_string(),
+        "def make_dict(**kwargs: int) -> dict[string, int]"
+    );
+    assert_eq!(find_var_ty("s_host"), "Literal[\"localhost\"]");
+    assert_eq!(find_var_ty("s_port"), "Literal[8080]");
+    assert_eq!(find_var_ty("s_a"), "Literal[1]");
+}
+
+#[test]
+fn test_kwargs_forwarding_and_dict_methods() {
+    let mut builder = TestDatabaseBuilder::default();
+    builder.add_function("rule");
+    builder.add_type(FixtureType::new("attr", vec![], vec!["label_list", "string"]));
+    builder.add_global("attr", "attr");
+    builder.set_inference_options(InferenceOptions {
+        allow_unused_definitions: true,
+        ..Default::default()
+    });
+    let mut db = builder.build();
+    let file = db.create_file(
+        FileId(0),
+        FileInfo {
+            api_context: APIContext::Bzl,
+            is_external: false,
+        },
+        r#"
+def _impl(ctx):
+    pass
+
+my_rule = rule(
+    implementation = _impl,
+    attrs = {
+        "srcs": attr.label_list(),
+        "greeting": attr.string(),
+    },
+)
+
+def wrap(name, **kwargs):
+    s_idx = kwargs["srcs"]
+    s_get = kwargs.get("srcs")
+    s_pop = kwargs.pop("srcs", [])
+    s_copy = dict(kwargs)["srcs"]
+    _ = (s_idx, s_get, s_pop, s_copy)
+    my_rule(name = name, **kwargs)
+
+def rec_a(**kwargs):
+    rec_b(**kwargs)
+
+def rec_b(**kwargs):
+    rec_a(**kwargs)
+"#
+        .to_string(),
+    );
+    let sema = crate::Semantics::new(&db);
+    let module = sema.parse(file).tree(&db);
+    let find_fn = |name: &str| {
+        module
+            .statements()
+            .find_map(|stmt| match stmt {
+                pesto_syntax::ast::Statement::Def(def)
+                    if def
+                        .name()
+                        .and_then(|n| n.name())
+                        .is_some_and(|t| t.text() == name) =>
+                {
+                    sema.callable_for_def(file, def)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let find_var_ty = |name: &str| {
+        module
+            .syntax()
+            .descendants()
+            .filter_map(pesto_syntax::ast::AssignStmt::cast)
+            .find_map(|assign| match assign.lhs()? {
+                pesto_syntax::ast::Expression::Name(n)
+                    if n.name().is_some_and(|t| t.text() == name) =>
+                {
+                    sema.type_of_expr(file, &pesto_syntax::ast::Expression::Name(n))
+                        .map(|t| t.display(&db).to_string())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    assert_eq!(find_var_ty("s_idx"), "list[Label]");
+    assert_eq!(find_var_ty("s_get"), "list[Label] | None");
+    assert_eq!(find_var_ty("s_pop"), "list[Label]");
+    assert_eq!(find_var_ty("s_copy"), "list[Label]");
+    assert_eq!(
+        find_fn("wrap").ty(&db).display(&db).to_string(),
+        "def wrap(name: string, **kwargs) -> None"
+    );
+    // Recursive kwargs forwarding must terminate cleanly.
+    assert_eq!(
+        find_fn("rec_a").ty(&db).display(&db).to_string(),
+        "def rec_a(**kwargs) -> None"
+    );
+}
+
+#[test]
+fn test_kwargs_call_site_diagnostics() {
+    let mut builder = TestDatabaseBuilder::default();
+    builder.add_function("rule");
+    builder.add_type(FixtureType::new("attr", vec![], vec!["label_list", "string"]));
+    builder.add_global("attr", "attr");
+    builder.set_inference_options(InferenceOptions {
+        allow_unused_definitions: true,
+        ..Default::default()
+    });
+    let mut db = builder.build();
+    let file = db.create_file(
+        FileId(0),
+        FileInfo {
+            api_context: APIContext::Bzl,
+            is_external: false,
+        },
+        r#"
+def _impl(ctx):
+    pass
+
+my_rule = rule(
+    implementation = _impl,
+    attrs = {
+        "srcs": attr.label_list(),
+        "greeting": attr.string(),
+    },
+)
+
+def f_int_x(x, **kwargs):
+    # type: (int, **Any) -> None
+    pass
+
+def f_only_x(x):
+    # type: (int) -> None
+    pass
+
+def f_int_kw(**kwargs):
+    # type: (**int) -> None
+    pass
+
+def wrap_direct(name, **kwargs):
+    my_rule(name = name, **kwargs)
+
+def wrap_pop(name, **kwargs):
+    srcs = kwargs.pop("srcs", None)
+    my_rule(name = name, srcs = srcs or [], **kwargs)
+
+def caller():
+    extra = {}
+    f_int_x(**123)
+    f_int_x(**{1: "a"})
+    f_int_x(x = "bad", **extra)
+    f_only_x(**{"x": "bad"})
+    f_only_x(**{"unknown": 1})
+    f_int_kw(**{"a": "bad"})
+    wrap_direct(name = "t", srcs = 123)
+    wrap_pop(name = "t2", srcs = 123)
+"#
+        .to_string(),
+    );
+    let diagnostics = db.gcx.with_tcx(&db, |tcx| tcx.diagnostics_for_file(file));
+    let messages: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("cannot be unpacked as keyword arguments")),
+        "expected non-dict unpack diagnostic, got: {messages:#?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("Unpacked dictionary keys must be of type \"string\"")),
+        "expected non-string key diagnostic, got: {messages:#?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("cannot be assigned to parameter of type \"int\"")),
+        "expected int mismatch diagnostic, got: {messages:#?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("Unexpected keyword argument \"unknown\"")),
+        "expected unexpected kwarg diagnostic, got: {messages:#?}"
+    );
+    let label_list_errors = messages
+        .iter()
+        .filter(|m| m.contains("cannot be assigned to parameter of type \"list[Label]\""))
+        .count();
+    assert_eq!(
+        label_list_errors, 1,
+        "expected exactly 1 forwarded srcs error (wrap_direct only, not wrap_pop), got: {messages:#?}"
+    );
+}
+
+#[test]
+fn test_list_tuple_dict_pair_constructors() {
+    let mut builder = TestDatabaseBuilder::default();
+    builder.add_function("select");
+    builder.set_inference_options(InferenceOptions {
+        allow_unused_definitions: true,
+        ..Default::default()
+    });
+    let mut db = builder.build();
+    let file = db.create_file(
+        FileId(0),
+        FileInfo {
+            api_context: APIContext::Bzl,
+            is_external: false,
+        },
+        r#"
+xs = list({"a": 1, "b": 2}.values())
+ys = list(range(3))
+zs = list()
+ts = tuple(["a", "b"])
+t_empty = tuple()
+t_fixed = tuple((1, "a"))
+d_from_items = dict({"a": 1, "b": 2}.items())
+d_empty = dict()
+"#
+        .to_string(),
+    );
+    let sema = crate::Semantics::new(&db);
+    let module = sema.parse(file).tree(&db);
+    let find_var_ty = |name: &str| {
+        module
+            .syntax()
+            .descendants()
+            .filter_map(pesto_syntax::ast::AssignStmt::cast)
+            .find_map(|assign| match assign.lhs()? {
+                pesto_syntax::ast::Expression::Name(n)
+                    if n.name().is_some_and(|t| t.text() == name) =>
+                {
+                    sema.type_of_expr(file, &pesto_syntax::ast::Expression::Name(n))
+                        .map(|t| t.display(&db).to_string())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    assert_eq!(find_var_ty("xs"), "list[int]");
+    assert_eq!(find_var_ty("ys"), "list[int]");
+    assert_eq!(find_var_ty("zs"), "list[Unknown]");
+    assert_eq!(find_var_ty("ts"), "tuple[string, ...]");
+    assert_eq!(find_var_ty("t_empty"), "tuple[]");
+    assert_eq!(find_var_ty("t_fixed"), "tuple[Literal[1], Literal[\"a\"]]");
+    assert_eq!(find_var_ty("d_from_items"), "dict[string, int]");
+    assert_eq!(find_var_ty("d_empty"), "dict[Unknown, Unknown]");
+}
+
+#[test]
+fn test_type_call_narrowing_and_aug_add_and_stardoc_refinement() {
+    let mut builder = TestDatabaseBuilder::default();
+    builder.add_function("fail");
+    builder.set_inference_options(InferenceOptions {
+        allow_unused_definitions: true,
+        ..Default::default()
+    });
+    let mut db = builder.build();
+    let file = db.create_file(
+        FileId(0),
+        FileInfo {
+            api_context: APIContext::Bzl,
+            is_external: false,
+        },
+        r#"
+def narrow_tuple(key):
+    if type(key) == type(()):
+        in_tuple = key
+        return in_tuple
+    else:
+        in_other = key
+        return in_other
+
+_ = narrow_tuple(("a", "b"))
+_ = narrow_tuple("c")
+
+def accumulate(items):
+    out = list(items)
+    out += ["extra"]
+    return out
+
+_ = accumulate(["a", "b"])
+
+def take_list(xs):
+    """Takes a list.
+
+    Args:
+        xs (list): Items to process.
+    """
+    return xs
+
+_ = take_list(["x"])
+"#
+        .to_string(),
+    );
+    let sema = crate::Semantics::new(&db);
+    let module = sema.parse(file).tree(&db);
+    let find_var_ty = |name: &str| {
+        module
+            .syntax()
+            .descendants()
+            .filter_map(pesto_syntax::ast::AssignStmt::cast)
+            .find_map(|assign| match assign.lhs()? {
+                pesto_syntax::ast::Expression::Name(n)
+                    if n.name().is_some_and(|t| t.text() == name) =>
+                {
+                    sema.type_of_expr(file, &pesto_syntax::ast::Expression::Name(n))
+                        .map(|t| t.display(&db).to_string())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let find_fn_ty = |name: &str| {
+        module
+            .statements()
+            .find_map(|stmt| match stmt {
+                pesto_syntax::ast::Statement::Def(def)
+                    if def
+                        .name()
+                        .and_then(|n| n.name())
+                        .is_some_and(|t| t.text() == name) =>
+                {
+                    sema.callable_for_def(file, def)
+                        .map(|c| c.ty(&db).display(&db).to_string())
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    assert_eq!(find_var_ty("in_tuple"), "tuple[string, string]");
+    assert_eq!(find_var_ty("in_other"), "string");
+    assert_eq!(find_var_ty("out"), "list[string]");
+    assert_eq!(
+        find_fn_ty("accumulate"),
+        "def accumulate(items: list[string]) -> list[string]"
+    );
+    assert_eq!(
+        find_fn_ty("take_list"),
+        "def take_list(xs: list[string]) -> list[string]"
+    );
+}
+
+#[test]
+fn test_rules_rust_all_crate_deps_type_resolution() {
+    let mut builder = TestDatabaseBuilder::default();
+    builder.add_function("select");
+    builder.add_function("struct");
+    builder.add_function("fail");
+    builder.add_function("Label");
+    builder.add_type(FixtureType::new("Label", vec![], vec![]));
+    builder.add_type(FixtureType::new(
+        "native",
+        vec![],
+        vec!["package_name"],
+    ));
+    builder.add_global("native", "native");
+    builder.set_inference_options(InferenceOptions {
+        allow_unused_definitions: true,
+        ..Default::default()
+    });
+    let mut db = builder.build();
+
+    let selects_src = r#"
+def _with_or(input_dict, no_match_error = ""):
+    return select(_with_or_dict(input_dict), no_match_error = no_match_error)
+
+def _with_or_dict(input_dict):
+    output_dict = {}
+    for (key, value) in input_dict.items():
+        if type(key) == type(()):
+            for config_setting in key:
+                if config_setting in output_dict.keys():
+                    fail("key %s appears multiple times" % config_setting)
+                output_dict[config_setting] = value
+        else:
+            if key in output_dict.keys():
+                fail("key %s appears multiple times" % key)
+            output_dict[key] = value
+    return output_dict
+
+selects = struct(
+    with_or = _with_or,
+    with_or_dict = _with_or_dict,
+)
+"#;
+
+    let mut conditions = String::from("_CONDITIONS = {\n");
+    for i in 0..40 {
+        if i % 5 == 0 {
+            let _ = writeln!(conditions, "    \"empty-{i}\": [],");
+        } else {
+            let _ = writeln!(
+                conditions,
+                "    \"target-{i}\": [\"@rules_rust//rust/platform:target-{i}\"],"
+            );
+        }
+    }
+    conditions.push_str("}\n");
+
+    let crates_src = format!(
+        r#"
+load("@bazel_skylib//lib:selects.bzl", "selects")
+
+_COMMON_CONDITION = ""
+
+def _flatten_dependency_maps(all_dependency_maps):
+    """Flatten a list of dependency maps into one dictionary.
+
+    Args:
+        all_dependency_maps (list): A list of dicts as described above
+
+    Returns:
+        dict: A dictionary as described above
+    """
+    dependencies = {{}}
+
+    for workspace_deps_map in all_dependency_maps:
+        for pkg_name, conditional_deps_map in workspace_deps_map.items():
+            if pkg_name not in dependencies:
+                non_frozen_map = dict()
+                for key, values in conditional_deps_map.items():
+                    non_frozen_map.update({{key: dict(values.items())}})
+                dependencies.setdefault(pkg_name, non_frozen_map)
+                continue
+
+            for condition, deps_map in conditional_deps_map.items():
+                if condition not in dependencies[pkg_name]:
+                    dependencies[pkg_name].setdefault(condition, dict(deps_map.items()))
+                    continue
+
+                for crate_name, crate_label in deps_map.items():
+                    dependencies[pkg_name][condition].update({{crate_name: crate_label}})
+
+    return dependencies
+
+def all_crate_deps(
+        normal = False,
+        normal_dev = False,
+        proc_macro = False,
+        package_name = None):
+    if package_name == None:
+        package_name = native.package_name()
+    pkg_after = package_name
+
+    all_dependency_maps = []
+    if normal:
+        all_dependency_maps.append(_NORMAL_DEPENDENCIES)
+    if normal_dev:
+        all_dependency_maps.append(_NORMAL_DEV_DEPENDENCIES)
+    if proc_macro:
+        all_dependency_maps.append(_PROC_MACRO_DEPENDENCIES)
+
+    if not all_dependency_maps:
+        all_dependency_maps.append(_NORMAL_DEPENDENCIES)
+
+    dependencies = _flatten_dependency_maps(all_dependency_maps).pop(pkg_after, None)
+
+    if not dependencies:
+        if dependencies == None:
+            fail("Tried to get all_crate_deps for package " + pkg_after)
+        else:
+            return []
+
+    deps_after = dependencies
+    crate_deps = list(deps_after.pop(_COMMON_CONDITION, {{}}).values())
+    for condition, deps in deps_after.items():
+        cond_var = condition
+        deps_var = deps
+        cond_tuple = tuple(_CONDITIONS[cond_var])
+        selected = selects.with_or({{
+            cond_tuple: deps_var.values(),
+            "//conditions:default": [],
+        }})
+        crate_deps += selected
+
+    return crate_deps
+
+def aliases(
+        normal = False,
+        package_name = None):
+    if package_name == None:
+        package_name = native.package_name()
+    all_aliases_maps = []
+    if normal:
+        all_aliases_maps.append(_NORMAL_ALIASES)
+    if not all_aliases_maps:
+        all_aliases_maps.append(_NORMAL_ALIASES)
+    res = _flatten_dependency_maps(all_aliases_maps).pop(package_name, None)
+    if not res:
+        return dict()
+    common_items = res.pop(_COMMON_CONDITION, {{}}).items()
+    return dict(common_items)
+
+_NORMAL_DEPENDENCIES = {{
+    "pkg_a": {{
+        _COMMON_CONDITION: {{
+            "anyhow": Label("@crates//anyhow-1.0.0"),
+        }},
+    }},
+    "pkg_empty": {{
+    }},
+}}
+
+_NORMAL_DEV_DEPENDENCIES = {{
+    "pkg_empty": {{
+    }},
+    "pkg_a": {{
+        _COMMON_CONDITION: {{
+            "expect-test": Label("@crates//expect-test-1.5.1"),
+        }},
+    }},
+}}
+
+_PROC_MACRO_DEPENDENCIES = {{
+    "pkg_a": {{
+    }},
+    "pkg_empty": {{
+    }},
+}}
+
+_NORMAL_ALIASES = {{
+    "pkg_a": {{
+        _COMMON_CONDITION: {{
+            Label("@crates//salsa-2022-0.1.0"): "salsa",
+        }},
+    }},
+    "pkg_empty": {{
+    }},
+}}
+
+{conditions}
+"#
+    );
+
+    db.create_file(
+        FileId(0),
+        FileInfo {
+            api_context: APIContext::Bzl,
+            is_external: true,
+        },
+        selects_src.to_string(),
+    );
+    db.register_load("@bazel_skylib//lib:selects.bzl", FileId(0));
+    let crates_file = db.create_file(
+        FileId(1),
+        FileInfo {
+            api_context: APIContext::Bzl,
+            is_external: true,
+        },
+        crates_src,
+    );
+
+    let sema = crate::Semantics::new(&db);
+    let module = sema.parse(crates_file).tree(&db);
+    let find_var_ty = |name: &str| {
+        module
+            .syntax()
+            .descendants()
+            .filter_map(pesto_syntax::ast::AssignStmt::cast)
+            .find_map(|assign| match assign.lhs()? {
+                pesto_syntax::ast::Expression::Name(n)
+                    if n.name().is_some_and(|t| t.text() == name) =>
+                {
+                    sema.type_of_expr(crates_file, &pesto_syntax::ast::Expression::Name(n))
+                        .map(|t| t.display(&db).to_string())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("variable `{name}` not found"))
+    };
+    let find_fn_ret_ty = |name: &str| {
+        module
+            .statements()
+            .find_map(|stmt| match stmt {
+                pesto_syntax::ast::Statement::Def(def)
+                    if def
+                        .name()
+                        .and_then(|n| n.name())
+                        .is_some_and(|t| t.text() == name) =>
+                {
+                    sema.callable_for_def(crates_file, def)
+                        .map(|c| c.ret_ty(&db).display(&db).to_string())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("function `{name}` not found"))
+    };
+
+    let find_var_ty_in = |fn_name: &str, name: &str| {
+        let def = module
+            .statements()
+            .find_map(|stmt| match stmt {
+                pesto_syntax::ast::Statement::Def(def)
+                    if def
+                        .name()
+                        .and_then(|n| n.name())
+                        .is_some_and(|t| t.text() == fn_name) =>
+                {
+                    Some(def)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("function `{fn_name}` not found"));
+        def.syntax()
+            .descendants()
+            .filter_map(pesto_syntax::ast::AssignStmt::cast)
+            .find_map(|assign| match assign.lhs()? {
+                pesto_syntax::ast::Expression::Name(n)
+                    if n.name().is_some_and(|t| t.text() == name) =>
+                {
+                    sema.type_of_expr(crates_file, &pesto_syntax::ast::Expression::Name(n))
+                        .map(|t| t.display(&db).to_string())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("variable `{name}` not found in `{fn_name}`"))
+    };
+
+    assert_eq!(
+        find_var_ty("_NORMAL_DEPENDENCIES"),
+        "dict[string, dict[string, dict[string, Label]]]"
+    );
+    assert_eq!(
+        find_var_ty("_NORMAL_DEV_DEPENDENCIES"),
+        "dict[string, dict[string, dict[string, Label]]]"
+    );
+    assert_eq!(
+        find_var_ty("_NORMAL_ALIASES"),
+        "dict[string, dict[string, dict[Label, string]]]"
+    );
+    assert_eq!(find_var_ty("_CONDITIONS"), "dict[string, list[string]]");
+
+    assert_eq!(
+        find_var_ty_in("all_crate_deps", "all_dependency_maps"),
+        "list[dict[string, dict[string, dict[string, Label]]]]"
+    );
+    assert_eq!(
+        find_var_ty_in("all_crate_deps", "dependencies"),
+        "dict[string, dict[string, Label]] | None"
+    );
+    assert_eq!(
+        find_var_ty_in("all_crate_deps", "deps_after"),
+        "dict[string, dict[string, Label]]"
+    );
+    assert_eq!(find_var_ty_in("all_crate_deps", "crate_deps"), "list[Label]");
+    assert_eq!(find_var_ty_in("all_crate_deps", "cond_var"), "string");
+    assert_eq!(
+        find_var_ty_in("all_crate_deps", "deps_var"),
+        "dict[string, Label]"
+    );
+    assert_eq!(
+        find_var_ty_in("all_crate_deps", "cond_tuple"),
+        "tuple[string, ...]"
+    );
+    assert_eq!(find_var_ty_in("all_crate_deps", "selected"), "list[Label]");
+    assert_eq!(find_fn_ret_ty("all_crate_deps"), "list[Label]");
+    assert_eq!(find_fn_ret_ty("aliases"), "dict[Label, string]");
+
+    let flattened_deps_ty = find_var_ty_in("_flatten_dependency_maps", "dependencies");
+    assert!(
+        !flattened_deps_ty.contains("Unknown") && !flattened_deps_ty.contains("Any"),
+        "expected no Unknown/Any in `_flatten_dependency_maps.dependencies`, got: {flattened_deps_ty}"
+    );
+    assert!(
+        flattened_deps_ty.contains("Label") && flattened_deps_ty.contains("string"),
+        "expected Label and string in `_flatten_dependency_maps.dependencies`, got: {flattened_deps_ty}"
+    );
+
+    let diagnostics = db
+        .gcx
+        .with_tcx(&db, |tcx| tcx.diagnostics_for_file(crates_file));
+    assert!(
+        diagnostics.is_empty(),
+        "expected zero diagnostics on crates.bzl fixture, got: {diagnostics:#?}"
+    );
 }

@@ -264,19 +264,35 @@ impl BuiltinFunction {
                 branch_ty.unwrap_or(TyKind::Unknown)
             }
             (None, "struct") => {
-                let fields = args
-                    .filter_map(|(arg, ty)| match arg {
-                        Argument::Keyword { name, .. } => Some((name.clone(), ty.clone())),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice();
+                let mut fields: Vec<(Name, Ty)> = Vec::new();
+                let mut insert_or_replace = |name: Name, ty: Ty| {
+                    if let Some((_, existing)) = fields.iter_mut().find(|(n, _)| *n == name) {
+                        *existing = ty;
+                    } else {
+                        fields.push((name, ty));
+                    }
+                };
+                for (arg, ty) in args {
+                    match arg {
+                        Argument::Keyword { name, .. } => {
+                            insert_or_replace(name.clone(), ty.clone());
+                        }
+                        Argument::UnpackedDict { .. } => {
+                            if let TyKind::Dict(_, _, Some(lit)) = ty.kind() {
+                                for (k, v) in &lit.known_keys {
+                                    insert_or_replace(Name::from_str(k.value(db)), v.clone());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 TyKind::Struct(Some(Struct::Inline {
                     call_expr: InFile {
                         file,
                         value: call_expr,
                     },
-                    fields,
+                    fields: fields.into_boxed_slice(),
                 }))
             }
             (None, "provider") => {
@@ -529,6 +545,14 @@ impl BuiltinFunction {
                     }
                 }
 
+                let source = source_map(db, file)
+                    .expr_map_back
+                    .get(&call_expr)
+                    .map(|ptr| InFile {
+                        file,
+                        value: ptr.syntax_node_ptr(),
+                    });
+
                 TyKind::Attribute(Some(Attribute::new(
                     match attr {
                         "bool" => AttributeKind::Bool,
@@ -557,6 +581,7 @@ impl BuiltinFunction {
                             value: text_range,
                         })
                     }),
+                    source,
                 )))
             }
 
@@ -717,6 +742,7 @@ impl BuiltinFunction {
                                                     )),
                                                     *is_mandatory,
                                                     None,
+                                                    None,
                                                 )),
                                             ));
                                         }
@@ -741,6 +767,7 @@ impl BuiltinFunction {
                             )),
                             true,
                             None,
+                            None,
                         )),
                     ),
                     (
@@ -752,6 +779,7 @@ impl BuiltinFunction {
                                 "Controls visibility of targets declared by this macro.".into(),
                             )),
                             false,
+                            None,
                             None,
                         )),
                     ),
@@ -1089,16 +1117,22 @@ pub(crate) fn builtin_types_query(db: &dyn Db, defs: BuiltinDefs) -> BuiltinType
         }
 
         let indexable_by = match type_.name.as_str() {
-            "ToolchainContext" => Some(("string", "ToolchainInfo")),
-            // TODO(withered-magic): Audit Bazel docs for other indexable builtin types.
+            "ToolchainContext" => Some((
+                TypeRef::Union(vec![
+                    TypeRef::Name(Name::new_inline("string"), None),
+                    TypeRef::Name(Name::new_inline("Label"), None),
+                ]),
+                TypeRef::Union(vec![
+                    TypeRef::Name(Name::new_inline("ToolchainInfo"), None),
+                    TypeRef::Name(Name::new_inline("None"), None),
+                ]),
+            )),
+            "ExecGroupCollection" => Some((
+                TypeRef::Name(Name::new_inline("string"), None),
+                TypeRef::Name(Name::new_inline("ExecGroupContext"), None),
+            )),
             _ => None,
-        }
-        .map(|(expected_index_ty, return_ty)| {
-            (
-                TypeRef::Name(Name::new_inline(expected_index_ty), None),
-                TypeRef::Name(Name::new_inline(return_ty), None),
-            )
-        });
+        };
 
         types.insert(
             type_.name.clone(),
@@ -1181,6 +1215,13 @@ fn builtin_param(param: &Param) -> BuiltinFunctionParam {
 fn builtin_provider(db: &dyn Db, ty: &Type, callable: Option<&Callable>) -> BuiltinProvider {
     let params = match callable {
         Some(callable) => callable.param.iter().map(builtin_param).collect(),
+        None if matches!(ty.name.as_str(), "ToolchainInfo" | "OutputGroupInfo") => {
+            vec![BuiltinFunctionParam::KwargsDict {
+                name: Name::new_inline("kwargs"),
+                type_ref: TypeRef::Unknown,
+                doc: String::new(),
+            }]
+        }
         None => ty
             .field
             .iter()
@@ -1277,6 +1318,7 @@ pub(crate) fn common_attributes_query(db: &dyn Db) -> CommonAttributes {
                             db,
                             attr.default_value.into_boxed_str(),
                         ))),
+                        source: None,
                     },
                 )
             })
@@ -1742,60 +1784,121 @@ fn maybe_strip_iterable_or_dict(type_ref: TypeRef) -> TypeRef {
     }
 }
 
+fn normalize_singular_type_name(name: &str) -> &str {
+    match name.trim() {
+        "String" | "strings" | "str" => "string",
+        "integer" | "Integer" | "ints" => "int",
+        "Boolean" | "boolean" | "bools" => "bool",
+        "label" | "Labels" | "labels" => "Label",
+        "Files" | "files" => "File",
+        "Targets" | "targets" => "Target",
+        "Providers" | "providers" | "provider" | "Provider" => "Provider",
+        "Infos" | "infos" | "Info" | "NativeInfo" => "Info",
+        "entries" => "entry",
+        "directories" => "directory",
+        "dictionaries" | "Dictionary" => "dict",
+        "sequences" | "Sequence" => "Sequence",
+        "lists" | "List" => "list",
+        "tuples" => "tuple",
+        "depsets" | "Depset" => "depset",
+        "transitions" => "transition",
+        "NoneType" => "None",
+        "Actions" => "actions",
+        "anything" | "Object" | "object" | "unbound" => "Any",
+        other => other,
+    }
+}
+
 fn parse_type_ref(text: &str) -> TypeRef {
     let text = normalize_doc(text, true);
     let mut type_refs = text
         .split("; or ")
+        .flat_map(|part| part.split(", or "))
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
         .map(|part| {
-            let mut parts = part.split(" of ");
-            match (
-                parts.next(),
-                parts.next().map(|element| {
-                    if let Some(stripped) = element.strip_suffix('s') {
-                        stripped
+            // Preserve nested generics like "sequence of sequences of providers"
+            // and "dict of strings to list of Labels".
+            if let Some((head, tail)) = part.split_once(" of ") {
+                let tail_trimmed = tail.trim();
+                let head_trimmed = head.trim();
+                if matches!(
+                    head_trimmed,
+                    "Dict" | "dict" | "dicts" | "Dictionary" | "dictionaries"
+                ) && let Some((k, v)) = tail_trimmed.split_once(" to ")
+                {
+                    let k = k.trim();
+                    let k = normalize_singular_type_name(k.strip_suffix('s').unwrap_or(k));
+                    let v = v.trim();
+                    return TypeRef::Name(
+                        Name::new_inline("dict"),
+                        Some(vec![parse_type_ref(k), parse_type_ref(v)].into_boxed_slice()),
+                    );
+                }
+                let elem_ref = if tail_trimmed.contains(" of ") {
+                    parse_type_ref(tail_trimmed)
+                } else {
+                    let singular = if let Some(s) = tail_trimmed.strip_suffix("ies") {
+                        match tail_trimmed {
+                            "dictionaries" => "dict",
+                            "directories" => "directory",
+                            "entries" => "entry",
+                            _ => s,
+                        }
+                    } else if let Some(stripped) = tail_trimmed.strip_suffix('s') {
+                        match tail_trimmed {
+                            "bytes" | "actions" | "runfiles" => tail_trimmed,
+                            _ => stripped,
+                        }
                     } else {
-                        element
+                        tail_trimmed
+                    };
+                    parse_type_ref(singular)
+                };
+                return match head_trimmed {
+                    "Iterable" | "iterable" | "iterables" | "set" | "sets" => {
+                        TypeRef::Name(Name::new_inline("Iterable"), Some(vec![elem_ref].into_boxed_slice()))
                     }
-                }),
-            ) {
-                (Some("Iterable" | "iterable"), element) => {
-                    type_ref_with_single_arg("Iterable", element)
-                }
-                (Some("Sequence" | "sequence"), element) => {
-                    type_ref_with_single_arg("Sequence", element)
-                }
-                (Some("List" | "list"), element) => type_ref_with_single_arg("list", element),
-                (Some("Depset" | "depset"), Some(element)) => {
-                    type_ref_with_single_arg("depset", Some(element))
-                }
-                (Some("Depset" | "depset"), None) => TypeRef::from_str_opt("depset"),
-                (Some("Dict" | "dict" | "Dictionary"), element) => {
-                    if let Some((key, val)) = element.and_then(|e| e.split_once(" to ")) {
-                        let key = key.strip_suffix('s').unwrap_or(key);
+                    "Sequence" | "sequence" | "sequences" => {
+                        TypeRef::Name(Name::new_inline("Sequence"), Some(vec![elem_ref].into_boxed_slice()))
+                    }
+                    "List" | "list" | "lists" => {
+                        TypeRef::Name(Name::new_inline("list"), Some(vec![elem_ref].into_boxed_slice()))
+                    }
+                    "tuple" | "Tuple" | "tuples" => {
+                        TypeRef::Name(
+                            Name::new_inline("tuple"),
+                            Some(vec![elem_ref, TypeRef::Ellipsis].into_boxed_slice()),
+                        )
+                    }
+                    "Depset" | "depset" | "depsets" => {
+                        TypeRef::Name(Name::new_inline("depset"), Some(vec![elem_ref].into_boxed_slice()))
+                    }
+                    "Dict" | "dict" | "dicts" | "Dictionary" | "dictionaries" => {
                         TypeRef::Name(
                             Name::new_inline("dict"),
-                            Some(vec![parse_type_ref(key), parse_type_ref(val)].into_boxed_slice()),
-                        )
-                    } else {
-                        TypeRef::Name(
-                            Name::new_inline("dict"),
-                            Some(
-                                vec![
-                                    TypeRef::from_str_opt("string"),
-                                    element.map_or(TypeRef::Unknown, parse_type_ref),
-                                ]
-                                .into_boxed_slice(),
-                            ),
+                            Some(vec![TypeRef::from_str_opt("string"), elem_ref].into_boxed_slice()),
                         )
                     }
+                    other => TypeRef::from_str_opt(normalize_singular_type_name(other)),
+                };
+            }
+
+            let normalized = normalize_singular_type_name(part);
+            match normalized {
+                "Iterable" | "iterable" | "set" => {
+                    type_ref_with_single_arg("Iterable", None)
                 }
-                (Some("String"), _) => TypeRef::from_str_opt("string"),
-                (Some("Boolean" | "boolean"), _) => TypeRef::from_str_opt("bool"),
-                (Some("label"), _) => TypeRef::from_str_opt("Label"),
-                // Quick hack to normalize `NoneType`.
-                (Some("NoneType"), _) => TypeRef::from_str_opt("None"),
-                (Some(name), _) => TypeRef::from_str_opt(name),
-                _ => TypeRef::Unknown,
+                "Sequence" | "sequence" => type_ref_with_single_arg("Sequence", None),
+                "list" => type_ref_with_single_arg("list", None),
+                "depset" => TypeRef::from_str_opt("depset"),
+                "dict" => TypeRef::Name(
+                    Name::new_inline("dict"),
+                    Some(
+                        vec![TypeRef::from_str_opt("string"), TypeRef::Unknown].into_boxed_slice(),
+                    ),
+                ),
+                other => TypeRef::from_str_opt(other),
             }
         })
         .collect::<Vec<_>>();
@@ -1962,6 +2065,90 @@ fn attrs_from_dict_literal(db: &dyn Db, lit: &DictLiteral, allow_none: bool) -> 
     }
 }
 
+pub fn audit_builtin_type_refs(db: &dyn Db) -> Vec<String> {
+    let mut unresolved = std::collections::BTreeSet::new();
+    let check_ref = |source: &str, type_ref: &TypeRef, unresolved: &mut std::collections::BTreeSet<String>| {
+        let (_, errs) = crate::typeck::resolve_builtin_type_ref(db, type_ref);
+        for err in errs {
+            unresolved.insert(format!("{err} (from {source}: {type_ref})"));
+        }
+    };
+    let check_fn = |label: &str, func: &BuiltinFunction, unresolved: &mut std::collections::BTreeSet<String>| {
+        for param in func.params(db) {
+            let param_ref = match param {
+                BuiltinFunctionParam::Simple { type_ref, .. }
+                | BuiltinFunctionParam::ArgsList { type_ref, .. }
+                | BuiltinFunctionParam::KwargsDict { type_ref, .. } => type_ref,
+            };
+            check_ref(label, param_ref, unresolved);
+        }
+        check_ref(label, func.ret_type_ref(db), unresolved);
+    };
+
+    let globals = builtin_globals(db);
+    for (name, api) in [
+        ("bzl", globals.bzl_globals(db)),
+        ("module", globals.bzlmod_globals(db)),
+        ("repo", globals.repo_globals(db)),
+        ("workspace", globals.workspace_globals(db)),
+        ("cquery", globals.cquery_globals(db)),
+        ("vendor", globals.vendor_globals(db)),
+    ] {
+        for (fn_name, func) in &api.functions {
+            check_fn(&format!("{name}.{fn_name}"), func, &mut unresolved);
+        }
+        for (var_name, type_ref) in &api.variables {
+            check_ref(&format!("{name}.{var_name}"), type_ref, &mut unresolved);
+        }
+    }
+
+    let types = builtin_types(db);
+    for (ty_name, ty) in types.types(db) {
+        match ty.kind() {
+            TyKind::BuiltinType(bt, _) => {
+                for field in bt.fields(db) {
+                    check_ref(
+                        &format!("{ty_name}.{}", field.name.as_str()),
+                        &field.type_ref,
+                        &mut unresolved,
+                    );
+                }
+                for method in bt.methods(db) {
+                    check_fn(
+                        &format!("{ty_name}.{}", method.name(db).as_str()),
+                        method,
+                        &mut unresolved,
+                    );
+                }
+                if let Some((idx_ty, ret_ty)) = bt.indexable_by(db) {
+                    check_ref(&format!("{ty_name}[idx]"), &idx_ty, &mut unresolved);
+                    check_ref(&format!("{ty_name}[ret]"), &ret_ty, &mut unresolved);
+                }
+            }
+            TyKind::ProviderInstance(Provider::Builtin(p)) => {
+                for field in p.fields(db) {
+                    check_ref(
+                        &format!("{ty_name}.{}", field.name.as_str()),
+                        &field.type_ref,
+                        &mut unresolved,
+                    );
+                }
+                for param in p.params(db) {
+                    let param_ref = match param {
+                        BuiltinFunctionParam::Simple { type_ref, .. }
+                        | BuiltinFunctionParam::ArgsList { type_ref, .. }
+                        | BuiltinFunctionParam::KwargsDict { type_ref, .. } => type_ref,
+                    };
+                    check_ref(&format!("{ty_name}()"), param_ref, &mut unresolved);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    unresolved.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2007,6 +2194,30 @@ mod tests {
         assert_eq!(
             normalize_doc_text("<pre>x = 1 &lt; 2</pre>"),
             "```\nx = 1 < 2\n```"
+        );
+    }
+
+    #[test]
+    fn test_parse_type_ref_nested_and_aliases() {
+        assert_eq!(
+            parse_type_ref("sequence of providers; or sequence of sequences of providers").to_string(),
+            "Sequence[Provider] | Sequence[Sequence[Provider]]"
+        );
+        assert_eq!(
+            parse_type_ref("dict of strings to list of Labels").to_string(),
+            "dict[string, list[Label]]"
+        );
+        assert_eq!(
+            parse_type_ref("tuple of strings").to_string(),
+            "tuple[string, ...]"
+        );
+        assert_eq!(
+            parse_type_ref("bool, or integer, or unbound").to_string(),
+            "bool | int | Any"
+        );
+        assert_eq!(
+            parse_type_ref("set of Files").to_string(),
+            "Iterable[File]"
         );
     }
 }

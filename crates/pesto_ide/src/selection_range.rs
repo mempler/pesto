@@ -20,6 +20,15 @@ pub(crate) fn selection_ranges(
     positions: Vec<TextSize>,
 ) -> Option<Vec<SelectionRange>> {
     let file = db.get_file(file_id)?;
+    match file.api_context(db) {
+        pesto_bazel::APIContext::Bazelrc => {
+            return crate::bazelrc::selection_ranges(db, file_id, positions);
+        }
+        pesto_bazel::APIContext::Bazeliskrc => {
+            return crate::bazeliskrc::selection_ranges(db, file_id, positions);
+        }
+        _ => {}
+    }
     let parse = parse(db, file);
     let root = parse.syntax(db);
     let mut results = Vec::with_capacity(positions.len());

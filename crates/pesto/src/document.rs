@@ -82,23 +82,32 @@ pub(crate) struct DocumentManager {
     documents: HashMap<FileId, Document>,
     has_closed_or_opened_documents: bool,
     changed_file_ids: Vec<(FileId, DocumentChangeKind)>,
+    opened_file_ids: Vec<FileId>,
     path_interner: Arc<PathInterner>,
     workspace: PathBuf,
+    external_output_base: PathBuf,
 }
 
 impl DocumentManager {
-    pub(crate) fn new(path_interner: Arc<PathInterner>, workspace: PathBuf) -> Self {
+    pub(crate) fn new(
+        path_interner: Arc<PathInterner>,
+        workspace: PathBuf,
+        external_output_base: PathBuf,
+    ) -> Self {
         Self {
             documents: Default::default(),
             has_closed_or_opened_documents: false,
             changed_file_ids: Default::default(),
+            opened_file_ids: Default::default(),
             path_interner,
             workspace,
+            external_output_base,
         }
     }
 
-    pub(crate) fn update_workspace(&mut self, workspace: PathBuf) {
+    pub(crate) fn update_workspace(&mut self, workspace: PathBuf, external_output_base: PathBuf) {
         self.workspace = workspace;
+        self.external_output_base = external_output_base;
     }
 
     pub(crate) fn open(&mut self, path: PathBuf, version: i32, contents: String) {
@@ -113,23 +122,41 @@ impl DocumentManager {
             is_external,
         };
         let file_id = self.path_interner.intern_path(path);
-        self.documents
-            .insert(file_id, Document::new(contents, info, Some(version)));
-        self.changed_file_ids
-            .push((file_id, DocumentChangeKind::Create));
+        if let Some(doc) = self.documents.get_mut(&file_id) {
+            doc.source = DocumentSource::Editor(version);
+            doc.info = info;
+            if doc.contents != contents {
+                doc.contents = contents;
+                self.changed_file_ids
+                    .push((file_id, DocumentChangeKind::Update));
+            } else {
+                self.opened_file_ids.push(file_id);
+            }
+        } else {
+            self.documents
+                .insert(file_id, Document::new(contents, info, Some(version)));
+            self.changed_file_ids
+                .push((file_id, DocumentChangeKind::Create));
+        }
     }
 
     fn workspace_for_path(&self, path: &Path) -> (PathBuf, bool) {
-        if path.starts_with(&self.workspace) {
-            return (self.workspace.clone(), false);
-        }
         if let Ok(Some((root, _))) = pesto_bazel::resolve_workspace(path) {
-            let is_external = path.components().any(|c| c.as_os_str() == "external")
-                && root.starts_with(&self.workspace).eq(&false)
-                && path.to_string_lossy().contains("/external/");
+            let is_external = is_inside_dir(path, &self.external_output_base)
+                || (!self.workspace.as_os_str().is_empty()
+                    && !is_inside_dir(path, &self.workspace));
             return (root, is_external);
         }
+        if is_inside_dir(path, &self.workspace) {
+            return (self.workspace.clone(), false);
+        }
         (self.workspace.clone(), true)
+    }
+
+    pub(crate) fn is_open(&self, file_id: FileId) -> bool {
+        self.documents
+            .get(&file_id)
+            .is_some_and(|doc| matches!(doc.source, DocumentSource::Editor(_)))
     }
 
     pub(crate) fn indexed_build_files(&self) -> Vec<(FileId, PathBuf, String)> {
@@ -142,6 +169,22 @@ impl DocumentManager {
                 } else {
                     None
                 }
+            })
+            .collect()
+    }
+
+    pub(crate) fn rc_file_ids(&self) -> Vec<FileId> {
+        self.documents
+            .iter()
+            .filter_map(|(&file_id, doc)| (!doc.info.api_context.is_starlark()).then_some(file_id))
+            .collect()
+    }
+
+    pub(crate) fn open_file_ids(&self) -> Vec<FileId> {
+        self.documents
+            .iter()
+            .filter_map(|(&file_id, doc)| {
+                matches!(doc.source, DocumentSource::Editor(_)).then_some(file_id)
             })
             .collect()
     }
@@ -164,11 +207,18 @@ impl DocumentManager {
         }
     }
 
-    pub(crate) fn take_changes(&mut self) -> (bool, Vec<(FileId, DocumentChangeKind)>) {
+    pub(crate) fn take_changes(
+        &mut self,
+    ) -> (bool, Vec<(FileId, DocumentChangeKind)>, Vec<FileId>) {
         let changed_documents = mem::take(&mut self.changed_file_ids);
+        let opened_documents = mem::take(&mut self.opened_file_ids);
         let has_opened_or_closed_documents = self.has_closed_or_opened_documents;
         self.has_closed_or_opened_documents = false;
-        (has_opened_or_closed_documents, changed_documents)
+        (
+            has_opened_or_closed_documents,
+            changed_documents,
+            opened_documents,
+        )
     }
 
     pub(crate) fn get(&self, file_id: FileId) -> Option<&Document> {
@@ -184,7 +234,8 @@ impl DocumentManager {
     }
 
     pub(crate) fn label_for_path(&self, path: &Path) -> Option<String> {
-        let rel = path.strip_prefix(&self.workspace).ok()?;
+        let root = self.workspace_for_path(path).0;
+        let rel = path.strip_prefix(&root).ok()?;
         let file_name = rel.file_name()?.to_str()?;
         let dir = rel
             .parent()
@@ -265,12 +316,22 @@ struct LoaderWorkspaceInfo {
     bzlmod_enabled: bool,
 }
 
+struct NestedWorkspace {
+    workspace: PathBuf,
+    workspace_name: Option<String>,
+    external_output_base: PathBuf,
+    bzlmod_enabled: bool,
+    bazel_client: Arc<dyn BazelClient>,
+}
+
 pub(crate) struct DefaultFileLoader {
     bazel_client: Arc<dyn BazelClient>,
     interner: Arc<PathInterner>,
     info: RwLock<LoaderWorkspaceInfo>,
     cached_load_results: DashMap<String, PathBuf>,
     reverse_repo_map: RwLock<Option<FxHashMap<String, String>>>,
+    local_repo_roots: RwLock<Option<Vec<(PathBuf, String)>>>,
+    nested_workspaces: DashMap<PathBuf, Option<Arc<NestedWorkspace>>>,
     fetch_repo_sender: Sender<Task>,
 }
 
@@ -295,6 +356,8 @@ impl DefaultFileLoader {
             }),
             cached_load_results: Default::default(),
             reverse_repo_map: RwLock::new(None),
+            local_repo_roots: RwLock::new(None),
+            nested_workspaces: Default::default(),
             fetch_repo_sender,
         }
     }
@@ -314,11 +377,140 @@ impl DefaultFileLoader {
         };
         self.cached_load_results.clear();
         *self.reverse_repo_map.write() = None;
+        *self.local_repo_roots.write() = None;
+        self.nested_workspaces.clear();
     }
 
     pub(crate) fn clear_repo_map_cache(&self) {
         self.cached_load_results.clear();
         *self.reverse_repo_map.write() = None;
+        *self.local_repo_roots.write() = None;
+        self.nested_workspaces.clear();
+    }
+
+    pub(crate) fn clear_load_cache(&self) {
+        self.cached_load_results.clear();
+        *self.local_repo_roots.write() = None;
+    }
+
+    fn local_repo_for_path(&self, path: &Path) -> Option<(PathBuf, String)> {
+        let find_match = |roots: &[(PathBuf, String)], candidate: &Path| {
+            roots
+                .iter()
+                .find(|(root, _)| candidate.starts_with(root))
+                .cloned()
+        };
+
+        let canonical_candidate = path.canonicalize().ok();
+        if let Some(roots) = self.local_repo_roots.read().as_ref() {
+            if let Some(hit) = find_match(roots, path) {
+                return Some(hit);
+            }
+            if let Some(canon) = canonical_candidate.as_deref() {
+                return find_match(roots, canon);
+            }
+            return None;
+        }
+
+        let (external_output_base, workspace) = {
+            let info = self.info.read();
+            (info.external_output_base.clone(), info.workspace.clone())
+        };
+        let canonical_ext = external_output_base
+            .canonicalize()
+            .unwrap_or_else(|_| external_output_base.clone());
+        let canonical_workspace = workspace
+            .canonicalize()
+            .unwrap_or_else(|_| workspace.clone());
+        let mut roots = Vec::new();
+        if let Ok(entries) = fs::read_dir(&external_output_base) {
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if name == "_main" || name == "__main__" {
+                    continue;
+                }
+                let Ok(target) = entry.path().canonicalize() else {
+                    continue;
+                };
+                if target == canonical_workspace || target == workspace {
+                    continue;
+                }
+                if !target.starts_with(&canonical_ext) && target.is_dir() {
+                    roots.push((target, name));
+                }
+            }
+        }
+        // Sort longest prefix first so nested local repos inside other local repos match tightly.
+        roots.sort_by(|a, b| {
+            b.0.components()
+                .count()
+                .cmp(&a.0.components().count())
+                .then_with(|| b.0.as_os_str().len().cmp(&a.0.as_os_str().len()))
+        });
+
+        let found = find_match(&roots, path).or_else(|| {
+            canonical_candidate
+                .as_deref()
+                .and_then(|canon| find_match(&roots, canon))
+        });
+        *self.local_repo_roots.write() = Some(roots);
+        found
+    }
+
+    fn standalone_nested_root(&self, from_path: &Path) -> Option<PathBuf> {
+        let (workspace, external_output_base) = {
+            let info = self.info.read();
+            (info.workspace.clone(), info.external_output_base.clone())
+        };
+        if is_inside_dir(from_path, &external_output_base) || !is_inside_dir(from_path, &workspace)
+        {
+            return None;
+        }
+        if self.local_repo_for_path(from_path).is_some() {
+            return None;
+        }
+        pesto_bazel::resolve_workspace(from_path)
+            .ok()
+            .flatten()
+            .map(|(root, _)| root)
+            .filter(|root| is_strictly_inside_workspace(root, &workspace))
+    }
+
+    fn nested_workspace_for_root(&self, root: &Path) -> Option<Arc<NestedWorkspace>> {
+        let (outer_workspace, external_output_base) = {
+            let info = self.info.read();
+            (info.workspace.clone(), info.external_output_base.clone())
+        };
+        if !is_strictly_inside_workspace(root, &outer_workspace)
+            || is_inside_dir(root, &external_output_base)
+        {
+            return None;
+        }
+        if self.local_repo_for_path(root).is_some() {
+            return None;
+        }
+        if let Some(entry) = self.nested_workspaces.get(root) {
+            return entry.clone();
+        }
+        let exe = self.bazel_client.executable()?.to_path_buf();
+        let nested_client: Arc<dyn BazelClient> =
+            Arc::new(pesto_bazel::client::BazelCLI::with_working_dir(exe, root));
+        let nested = nested_client.info().ok().map(|info| {
+            let bzlmod_enabled =
+                crate::bazel::is_bzlmod_enabled(&info.release, &info.starlark_semantics);
+            Arc::new(NestedWorkspace {
+                workspace: info.workspace,
+                workspace_name: info.workspace_name,
+                external_output_base: info.output_base.join("external"),
+                bzlmod_enabled,
+                bazel_client: nested_client,
+            })
+        });
+        self.nested_workspaces
+            .insert(root.to_path_buf(), nested.clone());
+        nested
     }
 
     fn apparent_repo_for_canonical(&self, canonical: &str) -> Option<String> {
@@ -419,11 +611,58 @@ impl DefaultFileLoader {
                 info.bzlmod_enabled,
             )
         };
+        let from_path = self.interner.lookup_by_file_id(from);
+        let standalone_nested_root = self.standalone_nested_root(&from_path);
         let repo_kind = label.kind();
         let mut canonical_repo_res = None;
         let (root, package) = match &repo_kind {
+            RepoKind::Apparent | RepoKind::Canonical
+                if label.repo().is_empty() && standalone_nested_root.is_some() =>
+            {
+                (standalone_nested_root.unwrap(), PathBuf::new())
+            }
+            RepoKind::Apparent | RepoKind::Canonical if standalone_nested_root.is_some() => {
+                let nested_root = standalone_nested_root.unwrap();
+                let Some(nested) = self.nested_workspace_for_root(&nested_root) else {
+                    return Ok(None);
+                };
+                match &repo_kind {
+                    RepoKind::Apparent if nested.bzlmod_enabled => {
+                        let canonical_repo = nested
+                            .bazel_client
+                            .resolve_repo_from_mapping(label.repo(), "")?;
+                        match canonical_repo {
+                            Some(canonical_repo) => (
+                                if canonical_repo.is_empty() {
+                                    nested.workspace.clone()
+                                } else {
+                                    canonical_repo_res = Some(canonical_repo.clone());
+                                    nested.external_output_base.join(canonical_repo)
+                                },
+                                PathBuf::new(),
+                            ),
+                            None => {
+                                bail!(
+                                    "Could not resolve repository \"@{}\" from nested workspace repository mapping",
+                                    label.repo()
+                                )
+                            }
+                        }
+                    }
+                    _ => {
+                        canonical_repo_res = Some(label.repo().to_string());
+                        if nested.workspace_name.as_deref() == Some(label.repo()) {
+                            (nested.workspace.clone(), PathBuf::new())
+                        } else {
+                            (
+                                nested.external_output_base.join(label.repo()),
+                                PathBuf::new(),
+                            )
+                        }
+                    }
+                }
+            }
             RepoKind::Apparent if bzlmod_enabled => {
-                let from_path = self.interner.lookup_by_file_id(from);
                 let Some(from_repo) = self.repo_for_path(&from_path) else {
                     return Ok(None);
                 };
@@ -465,7 +704,6 @@ impl DefaultFileLoader {
             }
             RepoKind::Current => {
                 // Find the Bazel workspace root.
-                let from_path = self.interner.lookup_by_file_id(from);
                 match pesto_bazel::resolve_workspace(from_path)? {
                     Some(root) => root,
                     None => {
@@ -529,21 +767,25 @@ impl DefaultFileLoader {
     }
 
     fn repo_for_path(&self, path: &Path) -> Option<String> {
-        let info = self.info.read();
-        match path.strip_prefix(&info.external_output_base) {
-            Ok(stripped) => stripped
+        let (external_output_base, workspace) = {
+            let info = self.info.read();
+            (info.external_output_base.clone(), info.workspace.clone())
+        };
+        if let Ok(stripped) = path.strip_prefix(&external_output_base) {
+            return stripped
                 .components()
                 .next()
                 .as_ref()
                 .and_then(|component| component.as_os_str().to_str())
-                .map(str::to_string),
-            Err(_) => {
-                if path.starts_with(&info.workspace) {
-                    Some(String::new())
-                } else {
-                    None
-                }
-            }
+                .map(str::to_string);
+        }
+        if let Some((_, canonical)) = self.local_repo_for_path(path) {
+            return Some(canonical);
+        }
+        if path.starts_with(&workspace) {
+            Some(String::new())
+        } else {
+            None
         }
     }
 }
@@ -564,10 +806,44 @@ impl FileLoader for DefaultFileLoader {
             }
         } else {
             if label.target().is_empty() {
+                if let Some(canonical_repo) = resolved_label.canonical_repo
+                    && !self
+                        .info
+                        .read()
+                        .external_output_base
+                        .join(&canonical_repo)
+                        .try_exists()
+                        .ok()
+                        .unwrap_or_default()
+                {
+                    let _ = self.fetch_repo_sender.send(Task::FetchExternalRepoRequest(
+                        FetchExternalRepoRequest {
+                            file_id: from,
+                            repo: canonical_repo,
+                        },
+                    ));
+                }
                 return Ok(None);
             }
 
             let Some(build_file) = find_build_file(&resolved_label.resolved_path) else {
+                if let Some(canonical_repo) = resolved_label.canonical_repo
+                    && !self
+                        .info
+                        .read()
+                        .external_output_base
+                        .join(&canonical_repo)
+                        .try_exists()
+                        .ok()
+                        .unwrap_or_default()
+                {
+                    let _ = self.fetch_repo_sender.send(Task::FetchExternalRepoRequest(
+                        FetchExternalRepoRequest {
+                            file_id: from,
+                            repo: canonical_repo,
+                        },
+                    ));
+                }
                 return Ok(None);
             };
             let path = resolved_label.resolved_path.join(build_file);
@@ -605,22 +881,21 @@ impl FileLoader for DefaultFileLoader {
         }
 
         let repo_kind = label.kind();
-        let (resolved_path, canonical_repo) =
+        let (uncanon_path, canonical_repo, from_cache) =
             if let Some(path) = self.read_cache_result(&repo_kind, path, from) {
-                (path, None)
+                (path, None, true)
             } else {
                 let Some(res) = self.resolve_label(&label, from)? else {
                     return Ok(None);
                 };
                 let resolved_path = res.resolved_path.join(label.target());
-                self.record_cache_result(&repo_kind, path, from, resolved_path.clone());
-                (resolved_path, res.canonical_repo)
+                (resolved_path, res.canonical_repo, false)
             };
 
         // Compute `is_external` before canonicalizing so vendored external repos keep
         // their external classification even when symlinks resolve into the workspace.
-        let is_external = !resolved_path.starts_with(&self.info.read().workspace);
-        let resolved_path = resolved_path.canonicalize().unwrap_or(resolved_path);
+        let is_external = !uncanon_path.starts_with(&self.info.read().workspace);
+        let resolved_path = uncanon_path.canonicalize().unwrap_or_else(|_| uncanon_path.clone());
         let api_context = if is_scl {
             APIContext::Scl
         } else {
@@ -632,6 +907,9 @@ impl FileLoader for DefaultFileLoader {
         };
 
         let (file_id, contents) = self.maybe_intern_file(resolved_path, from, canonical_repo)?;
+        if !from_cache {
+            self.record_cache_result(&repo_kind, path, from, uncanon_path);
+        }
         Ok(Some(LoadFileResult {
             file_id,
             info,
@@ -664,22 +942,49 @@ impl FileLoader for DefaultFileLoader {
             )
         };
 
+        let standalone_nested_root = self.standalone_nested_root(&from_path);
+
         if !label.has_leading_slashes()
             && !label.is_relative()
             && err != Some(ParseError::InvalidRepo)
         {
             return Ok(match label.kind() {
-                RepoKind::Apparent if bzlmod_enabled => Some(
-                    self.bazel_client
-                        .repo_mapping_keys("")?
-                        .into_iter()
-                        .map(|repo| LoadItemCandidate {
-                            kind: LoadItemCandidateKind::Directory,
-                            path: repo,
-                            replace_trailing_slash: false,
-                        })
-                        .collect(),
-                ),
+                RepoKind::Apparent if standalone_nested_root.is_some() => {
+                    let nested_root = standalone_nested_root.unwrap();
+                    let Some(nested) = self.nested_workspace_for_root(&nested_root) else {
+                        return Ok(None);
+                    };
+                    if nested.bzlmod_enabled {
+                        Some(
+                            nested
+                                .bazel_client
+                                .repo_mapping_keys("")?
+                                .into_iter()
+                                .map(|repo| LoadItemCandidate {
+                                    kind: LoadItemCandidateKind::Directory,
+                                    path: repo,
+                                    replace_trailing_slash: false,
+                                })
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    }
+                }
+                RepoKind::Apparent if bzlmod_enabled => {
+                    let from_repo = self.repo_for_path(&from_path).unwrap_or_default();
+                    Some(
+                        self.bazel_client
+                            .repo_mapping_keys(&from_repo)?
+                            .into_iter()
+                            .map(|repo| LoadItemCandidate {
+                                kind: LoadItemCandidateKind::Directory,
+                                path: repo,
+                                replace_trailing_slash: false,
+                            })
+                            .collect(),
+                    )
+                }
                 RepoKind::Canonical | RepoKind::Apparent => Some(
                     fs::read_dir(&external_output_base)?
                         .filter_map(|entry| {
@@ -703,6 +1008,41 @@ impl FileLoader for DefaultFileLoader {
 
         let mut canonical_repo_for_fetch = None;
         match label.kind() {
+            RepoKind::Apparent | RepoKind::Canonical
+                if label.repo().is_empty() && standalone_nested_root.is_some() =>
+            {
+                root = standalone_nested_root.unwrap();
+            }
+            RepoKind::Apparent | RepoKind::Canonical if standalone_nested_root.is_some() => {
+                let nested_root = standalone_nested_root.unwrap();
+                let Some(nested) = self.nested_workspace_for_root(&nested_root) else {
+                    return Ok(None);
+                };
+                match label.kind() {
+                    RepoKind::Apparent if nested.bzlmod_enabled => {
+                        let Some(canonical_repo) = nested
+                            .bazel_client
+                            .resolve_repo_from_mapping(label.repo(), "")?
+                        else {
+                            return Ok(None);
+                        };
+                        root = if canonical_repo.is_empty() {
+                            nested.workspace.clone()
+                        } else {
+                            canonical_repo_for_fetch = Some(canonical_repo.clone());
+                            nested.external_output_base.join(canonical_repo)
+                        };
+                    }
+                    _ => {
+                        root = if nested.workspace_name.as_deref() == Some(label.repo()) {
+                            nested.workspace.clone()
+                        } else {
+                            canonical_repo_for_fetch = Some(label.repo().to_string());
+                            nested.external_output_base.join(label.repo())
+                        };
+                    }
+                }
+            }
             RepoKind::Apparent if bzlmod_enabled => {
                 let Some(from_repo) = self.repo_for_path(&from_path) else {
                     return Ok(None);
@@ -795,11 +1135,10 @@ impl FileLoader for DefaultFileLoader {
     fn resolve_build_file(&self, file_id: FileId) -> Option<String> {
         let path = self.interner.lookup_by_file_id(file_id);
         let workspace = self.info.read().workspace.clone();
-        let rel = if let Ok(rel) = path.strip_prefix(&workspace) {
-            rel.to_path_buf()
-        } else {
-            let (ws_root, _) = pesto_bazel::resolve_workspace(&path).ok()??;
+        let rel = if let Ok(Some((ws_root, _))) = pesto_bazel::resolve_workspace(&path) {
             path.strip_prefix(&ws_root).ok()?.to_path_buf()
+        } else {
+            path.strip_prefix(&workspace).ok()?.to_path_buf()
         };
         if pesto_bazel::is_build_file_name(&rel.file_name()?.to_string_lossy()) {
             Some(rel.parent()?.to_string_lossy().to_string())
@@ -814,6 +1153,32 @@ impl FileLoader for DefaultFileLoader {
             let info = self.info.read();
             (info.workspace.clone(), info.external_output_base.clone())
         };
+        if let Some((repo_root, canonical)) = self.local_repo_for_path(&path) {
+            let canon_path = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let rel = canon_path
+                .strip_prefix(&repo_root)
+                .or_else(|_| path.strip_prefix(&repo_root))
+                .ok()?;
+            let file_name = rel.file_name()?.to_str()?;
+            let dir = rel
+                .parent()
+                .map_or_default(|p| p.to_string_lossy().replace(MAIN_SEPARATOR, "/"));
+            return Some(match self.apparent_repo_for_canonical(&canonical) {
+                Some(apparent) => format!("@{apparent}//{dir}:{file_name}"),
+                None => format!("@@{canonical}//{dir}:{file_name}"),
+            });
+        }
+        if !is_inside_dir(&path, &external_output_base)
+            && let Ok(Some((ws_root, _))) = pesto_bazel::resolve_workspace(&path)
+            && is_strictly_inside_workspace(&ws_root, &workspace)
+        {
+            let rel = path.strip_prefix(&ws_root).ok()?;
+            let file_name = rel.file_name()?.to_str()?;
+            let dir = rel
+                .parent()
+                .map_or_default(|p| p.to_string_lossy().replace(MAIN_SEPARATOR, "/"));
+            return Some(format!("//{dir}:{file_name}"));
+        }
         if let Ok(rel) = path.strip_prefix(&workspace) {
             let file_name = rel.file_name()?.to_str()?;
             let dir = rel
@@ -824,13 +1189,15 @@ impl FileLoader for DefaultFileLoader {
         if let Ok(stripped) = path.strip_prefix(&external_output_base) {
             let mut components = stripped.components();
             let canonical = components.next()?.as_os_str().to_str()?;
-            let apparent = self.apparent_repo_for_canonical(canonical)?;
             let rel = components.as_path();
             let file_name = rel.file_name()?.to_str()?;
             let dir = rel
                 .parent()
                 .map_or_default(|p| p.to_string_lossy().replace(MAIN_SEPARATOR, "/"));
-            return Some(format!("@{apparent}//{dir}:{file_name}"));
+            return Some(match self.apparent_repo_for_canonical(canonical) {
+                Some(apparent) => format!("@{apparent}//{dir}:{file_name}"),
+                None => format!("@@{canonical}//{dir}:{file_name}"),
+            });
         }
         let (ws_root, _) = pesto_bazel::resolve_workspace(&path).ok()??;
         let rel = path.strip_prefix(&ws_root).ok()?;
@@ -847,6 +1214,41 @@ impl FileLoader for DefaultFileLoader {
             .parent()
             .map(Path::to_path_buf)
     }
+
+    fn workspace_root(&self) -> Option<PathBuf> {
+        Some(self.info.read().workspace.clone())
+    }
+
+    fn file_path(&self, file_id: FileId) -> Option<PathBuf> {
+        Some(self.interner.lookup_by_file_id(file_id))
+    }
+}
+
+fn is_inside_dir(path: &Path, dir: &Path) -> bool {
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
+    if path.starts_with(dir) {
+        return true;
+    }
+    if let Ok(canon_path) = path.canonicalize()
+        && let Ok(canon_dir) = dir.canonicalize()
+    {
+        return canon_path.starts_with(&canon_dir);
+    }
+    false
+}
+
+fn is_strictly_inside_workspace(root: &Path, workspace: &Path) -> bool {
+    if workspace.as_os_str().is_empty() {
+        return false;
+    }
+    if let Ok(canon_root) = root.canonicalize()
+        && let Ok(canon_ws) = workspace.canonicalize()
+    {
+        return canon_root != canon_ws && canon_root.starts_with(&canon_ws);
+    }
+    root != workspace && root.starts_with(workspace)
 }
 
 fn read_dir_packages_and_targets(
@@ -962,6 +1364,8 @@ pub(crate) fn api_context_for_workspace_path(
         path if path.ends_with(".MODULE.bazel") => Some(APIContext::Module),
         "WORKSPACE" | "WORKSPACE.bazel" | "WORKSPACE.bzlmod" => Some(APIContext::Workspace),
         path if pesto_bazel::is_build_file_name(path) => Some(APIContext::Build),
+        path if pesto_bazel::is_bazelrc_file_name(path) => Some(APIContext::Bazelrc),
+        path if pesto_bazel::is_bazeliskrc_file_name(path) => Some(APIContext::Bazeliskrc),
         path if path.ends_with(".cquery") || path.ends_with(".query.bzl") => {
             Some(APIContext::Cquery)
         }
@@ -1015,5 +1419,358 @@ mod tests {
             api_context_for_workspace_path(workspace, "/workspace/pkg/foo.star"),
             None,
         );
+    }
+
+    #[test]
+    fn bazelrc_and_bazeliskrc_contexts() {
+        let workspace = Path::new("/workspace");
+        for path in [
+            "/workspace/.bazelrc",
+            "/workspace/tools/ci.bazelrc",
+            "/workspace/.bazelrc.user",
+        ] {
+            assert_eq!(
+                api_context_for_workspace_path(workspace, path),
+                Some(APIContext::Bazelrc),
+                "{path}"
+            );
+        }
+        for path in ["/workspace/.bazeliskrc", "/workspace/ci.bazeliskrc"] {
+            assert_eq!(
+                api_context_for_workspace_path(workspace, path),
+                Some(APIContext::Bazeliskrc),
+                "{path}"
+            );
+        }
+    }
+
+    struct NestedMockBazelClient;
+
+    impl BazelClient for NestedMockBazelClient {
+        fn build_language(&self) -> anyhow::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        fn info(&self) -> anyhow::Result<pesto_bazel::client::BazelInfo> {
+            Ok(pesto_bazel::client::BazelInfo::default())
+        }
+
+        fn resolve_repo_from_mapping(
+            &self,
+            apparent_repo: &str,
+            from_repo: &str,
+        ) -> anyhow::Result<Option<String>> {
+            Ok(match (from_repo, apparent_repo) {
+                ("", "sub") => Some("sub+".to_string()),
+                ("sub+", "dep") => Some("dep_for_sub+".to_string()),
+                ("", "dep") => Some("dep_for_root+".to_string()),
+                _ => None,
+            })
+        }
+
+        fn clear_repo_mappings(&self) {}
+
+        fn null_query_external_repo_targets(&self, _repo: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn repo_mapping_keys(&self, from_repo: &str) -> anyhow::Result<Vec<String>> {
+            Ok(match from_repo {
+                "" => vec!["sub".to_string(), "dep".to_string()],
+                "sub+" => vec!["sub_only_dep".to_string(), "dep".to_string()],
+                _ => Vec::new(),
+            })
+        }
+
+        fn query_all_workspace_targets(&self) -> anyhow::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+
+        fn fetch_repo(&self, _repo: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn dump_repo_mapping(&self, repo: &str) -> anyhow::Result<HashMap<String, String>> {
+            let mut map = HashMap::new();
+            match repo {
+                "" => {
+                    map.insert("sub".to_string(), "sub+".to_string());
+                    map.insert("dep".to_string(), "dep_for_root+".to_string());
+                }
+                "sub+" => {
+                    map.insert("dep".to_string(), "dep_for_sub+".to_string());
+                    map.insert("sub_only_dep".to_string(), "sub_only_dep+".to_string());
+                }
+                _ => {}
+            }
+            Ok(map)
+        }
+
+        fn mod_graph(&self) -> anyhow::Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn make_temp_dir(name: &str) -> PathBuf {
+        let base = std::env::var_os("TEST_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        let dir = base.join(format!("pesto_doc_test_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn nested_repo_document_manager_and_local_path_override() {
+        let base = make_temp_dir("nested_local");
+        let workspace = base.join("ws");
+        let subrepo = workspace.join("subrepo");
+        let sub_pkg = subrepo.join("pkg");
+        let ext = base.join("output_base/external");
+        let dep_for_sub = ext.join("dep_for_sub+/x");
+
+        fs::create_dir_all(&sub_pkg).unwrap();
+        fs::create_dir_all(&dep_for_sub).unwrap();
+        fs::write(workspace.join("MODULE.bazel"), "module(name = \"root\")\n").unwrap();
+        fs::write(subrepo.join("MODULE.bazel"), "module(name = \"sub\")\n").unwrap();
+        fs::write(sub_pkg.join("foo.bzl"), "FOO = 1\n").unwrap();
+        fs::write(sub_pkg.join("bar.bzl"), "BAR = 2\n").unwrap();
+        fs::write(sub_pkg.join("BUILD.bazel"), "").unwrap();
+        fs::write(dep_for_sub.join("y.bzl"), "Y = 3\n").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&subrepo, ext.join("sub+")).unwrap();
+
+        let interner = Arc::new(PathInterner::default());
+        let mut dm = DocumentManager::new(Arc::clone(&interner), workspace.clone(), ext.clone());
+        let foo_path = sub_pkg.join("foo.bzl");
+        let (ws_root, is_external) = dm.workspace_for_path(&foo_path);
+        assert_eq!(ws_root, subrepo);
+        assert!(!is_external);
+        assert_eq!(
+            dm.label_for_path(&foo_path),
+            Some("//pkg:foo.bzl".to_string())
+        );
+
+        dm.open(foo_path.clone(), 1, "FOO = 1\n".to_string());
+        let foo_id = dm.lookup_by_path_buf(&foo_path).unwrap();
+        let build_path = sub_pkg.join("BUILD.bazel");
+        let build_id = interner.intern_path(build_path);
+
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let loader = DefaultFileLoader::new(
+            Arc::new(NestedMockBazelClient),
+            interner,
+            workspace,
+            None,
+            ext,
+            tx,
+            true,
+        );
+
+        #[cfg(unix)]
+        {
+            assert_eq!(loader.repo_for_path(&foo_path), Some("sub+".to_string()));
+            let loaded_dep = loader
+                .load_file("@dep//x:y.bzl", foo_id)
+                .unwrap()
+                .expect("expected @dep//x:y.bzl to resolve via sub+ repo mapping");
+            assert_eq!(loaded_dep.contents.as_deref(), Some("Y = 3\n"));
+            assert_eq!(
+                loader.resolve_file_label(foo_id),
+                Some("@sub//pkg:foo.bzl".to_string())
+            );
+            let candidates = loader
+                .list_load_candidates("@", foo_id)
+                .unwrap()
+                .expect("expected repo candidates for sub+");
+            assert!(candidates.iter().any(|c| c.path == "sub_only_dep"));
+        }
+
+        let loaded_local = loader
+            .load_file("//pkg:bar.bzl", foo_id)
+            .unwrap()
+            .expect("expected //pkg:bar.bzl to resolve inside subrepo");
+        assert_eq!(loaded_local.contents.as_deref(), Some("BAR = 2\n"));
+        assert_eq!(loader.resolve_build_file(build_id), Some("pkg".to_string()));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn standalone_nested_local_repository() {
+        let base = make_temp_dir("nested_standalone");
+        let workspace = base.join("ws");
+        let nested = workspace.join("nested");
+        let pkg = nested.join("pkg");
+        let ext = base.join("output_base/external");
+
+        fs::create_dir_all(&pkg).unwrap();
+        fs::create_dir_all(&ext).unwrap();
+        fs::write(workspace.join("MODULE.bazel"), "module(name = \"root\")\n").unwrap();
+        fs::write(nested.join("MODULE.bazel"), "module(name = \"nested\")\n").unwrap();
+        fs::write(pkg.join("a.bzl"), "A = 1\n").unwrap();
+        fs::write(pkg.join("b.bzl"), "B = 2\n").unwrap();
+        fs::write(pkg.join("BUILD.bazel"), "").unwrap();
+
+        let interner = Arc::new(PathInterner::default());
+        let a_path = pkg.join("a.bzl");
+        let b_path = pkg.join("b.bzl");
+        let a_id = interner.intern_path(a_path);
+        let build_id = interner.intern_path(pkg.join("BUILD.bazel"));
+
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let loader = DefaultFileLoader::new(
+            Arc::new(NestedMockBazelClient),
+            interner,
+            workspace,
+            None,
+            ext,
+            tx,
+            true,
+        );
+
+        let loaded_rel = loader
+            .load_file(":b.bzl", a_id)
+            .unwrap()
+            .expect("expected :b.bzl to resolve inside nested repo");
+        assert_eq!(loaded_rel.contents.as_deref(), Some("B = 2\n"));
+
+        let loaded_abs = loader
+            .load_file("//pkg:b.bzl", a_id)
+            .unwrap()
+            .expect("expected //pkg:b.bzl to resolve inside nested repo");
+        assert_eq!(loaded_abs.file_id, loaded_rel.file_id);
+
+        let loaded_at = loader
+            .load_file("@//pkg:b.bzl", a_id)
+            .unwrap()
+            .expect("expected @//pkg:b.bzl to resolve inside nested repo");
+        assert_eq!(loaded_at.file_id, loaded_rel.file_id);
+        assert_eq!(loader.resolve_build_file(build_id), Some("pkg".to_string()));
+        assert_eq!(
+            loader.resolve_file_label(loaded_abs.file_id),
+            Some("//pkg:b.bzl".to_string())
+        );
+        assert!(b_path.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn bazel9_main_symlink_does_not_shadow_root_repo() {
+        let base = make_temp_dir("bazel9_main_symlink");
+        let workspace = base.join("ws");
+        let pkg = workspace.join("xtask");
+        let ext = base.join("output_base/external");
+        let dep = ext.join("dep_for_root+/x");
+
+        fs::create_dir_all(&pkg).unwrap();
+        fs::create_dir_all(&dep).unwrap();
+        fs::write(workspace.join("MODULE.bazel"), "module(name = \"root\")\n").unwrap();
+        let build_path = pkg.join("BUILD.bazel");
+        fs::write(&build_path, "").unwrap();
+        fs::write(dep.join("y.bzl"), "Y = 1\n").unwrap();
+
+        std::os::unix::fs::symlink(&workspace, ext.join("_main")).unwrap();
+
+        let interner = Arc::new(PathInterner::default());
+        let build_id = interner.intern_path(build_path.clone());
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let loader = DefaultFileLoader::new(
+            Arc::new(NestedMockBazelClient),
+            interner,
+            workspace,
+            None,
+            ext,
+            tx,
+            true,
+        );
+
+        assert_eq!(loader.repo_for_path(&build_path), Some(String::new()));
+        let loaded = loader
+            .load_file("@dep//x:y.bzl", build_id)
+            .unwrap()
+            .expect("expected @dep//x:y.bzl to resolve via root repo mapping");
+        assert_eq!(loaded.contents.as_deref(), Some("Y = 1\n"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn external_repos_never_trigger_standalone_nested_workspace() {
+        let base = make_temp_dir("external_no_nested");
+        let workspace = base.join("ws");
+        let ext = base.join("output_base/external");
+        let ext_dir = ext.join("ext_dir");
+        let cache_ext = base.join("cache/repos/v1/contents/abc/cached_ext");
+
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(ext_dir.join("sub")).unwrap();
+        fs::create_dir_all(cache_ext.join("sub")).unwrap();
+        fs::write(workspace.join("MODULE.bazel"), "module(name = \"root\")\n").unwrap();
+        fs::write(ext_dir.join("MODULE.bazel"), "module(name = \"ext_dir\")\n").unwrap();
+        fs::write(ext_dir.join("sub/a.bzl"), "A = 1\n").unwrap();
+        fs::write(
+            cache_ext.join("MODULE.bazel"),
+            "module(name = \"cached_ext\")\n",
+        )
+        .unwrap();
+        fs::write(cache_ext.join("sub/b.bzl"), "B = 2\n").unwrap();
+
+        std::os::unix::fs::symlink(&cache_ext, ext.join("cached_ext+")).unwrap();
+
+        let interner = Arc::new(PathInterner::default());
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let loader = DefaultFileLoader::new(
+            Arc::new(NestedMockBazelClient),
+            interner,
+            workspace,
+            None,
+            ext,
+            tx,
+            true,
+        );
+
+        let ext_file = ext_dir.join("sub/a.bzl");
+        let cached_file = cache_ext.join("sub/b.bzl");
+        assert_eq!(loader.standalone_nested_root(&ext_file), None);
+        assert_eq!(loader.standalone_nested_root(&cached_file), None);
+        assert!(loader.nested_workspace_for_root(&ext_dir).is_none());
+        assert!(loader.nested_workspace_for_root(&cache_ext).is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_already_indexed_unchanged_file_avoids_salsa_change() {
+        let base = make_temp_dir("open_unchanged");
+        let workspace = base.join("ws");
+        let ext = base.join("output_base/external");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&ext).unwrap();
+        fs::write(workspace.join("MODULE.bazel"), "module(name = \"root\")\n").unwrap();
+        let build_path = workspace.join("BUILD.bazel");
+        let contents = "exports_files([\"a\"])\n".to_string();
+        fs::write(&build_path, &contents).unwrap();
+
+        let interner = Arc::new(PathInterner::default());
+        let mut dm = DocumentManager::new(interner, workspace, ext);
+
+        dm.load_disk_file(build_path.clone(), contents.clone());
+        let (_, initial_changes, initial_opened) = dm.take_changes();
+        assert_eq!(initial_changes.len(), 1);
+        assert!(initial_opened.is_empty());
+        let file_id = dm.lookup_by_path_buf(&build_path).unwrap();
+        assert!(!dm.is_open(file_id));
+
+        dm.open(build_path, 1, contents);
+        let (_, changes, opened) = dm.take_changes();
+        assert!(changes.is_empty());
+        assert_eq!(opened, vec![file_id]);
+        assert!(dm.is_open(file_id));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

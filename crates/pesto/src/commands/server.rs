@@ -38,7 +38,7 @@ use crate::event_loop;
 use crate::get_version;
 use crate::make_trigger_characters;
 
-const COMPLETION_TRIGGER_CHARACTERS: &[char] = &['.', '"', '\'', '/', ':', '@'];
+const COMPLETION_TRIGGER_CHARACTERS: &[char] = &['.', '"', '\'', '/', ':', '@', '-', '=', '%'];
 const SIGNATURE_HELP_TRIGGER_CHARACTERS: &[char] = &['(', ',', ')'];
 
 fn semantic_tokens_legend() -> SemanticTokensLegend {

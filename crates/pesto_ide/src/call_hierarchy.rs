@@ -152,6 +152,10 @@ pub(crate) fn prepare_call_hierarchy(
     db: &Database,
     pos: FilePosition,
 ) -> Option<Vec<CallHierarchyItem>> {
+    let file = db.get_file(pos.file_id)?;
+    if !file.api_context(db).is_starlark() {
+        return None;
+    }
     let sema = Semantics::new(db);
     let (_, file, def_stmt) = resolve_target_callable(db, &sema, pos)?;
     let item = item_from_def_stmt(db, file, &def_stmt)?;
@@ -174,7 +178,7 @@ pub(crate) fn incoming_calls(
         let Some(file) = db.get_file(fid) else {
             continue;
         };
-        if file.is_external(db) {
+        if file.is_external(db) || !file.api_context(db).is_starlark() {
             continue;
         }
         let root = parse(db, file).syntax(db);

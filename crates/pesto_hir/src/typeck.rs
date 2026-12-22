@@ -169,7 +169,7 @@ impl Default for InferenceOptions {
     fn default() -> Self {
         Self {
             infer_ctx_attributes: true,
-            use_code_flow_analysis: false,
+            use_code_flow_analysis: true,
             allow_unused_definitions: false,
         }
     }
@@ -250,6 +250,7 @@ impl std::fmt::Display for TypeRef {
                 }
                 Ok(())
             }
+            Self::Ellipsis => f.write_str("..."),
             _ => f.write_str("Unknown"),
         }
     }
@@ -764,7 +765,7 @@ impl Ty {
     }
 
     pub(crate) fn union(tys: impl Iterator<Item = Self>) -> Self {
-        let mut unique_tys = smallvec![];
+        let mut unique_tys: SmallVec<[Self; 2]> = smallvec![];
 
         // Deduplicate types. Dicts and structs are handled separately because the metadata
         // that they store // (for their declarations, etc.) is not relevant to determining
@@ -777,6 +778,12 @@ impl Ty {
                     .any(|unique_ty: &Self| Self::eq(&ty, &unique_ty.clone().normalize()))
                 {
                     return;
+                }
+                for existing in &mut unique_tys {
+                    if let Some(merged) = Self::merge_compatible_container(existing, &ty) {
+                        *existing = merged;
+                        return;
+                    }
                 }
                 unique_tys.push(ty);
             };
@@ -920,8 +927,26 @@ impl Ty {
             (TyKind::List(ty1), TyKind::List(ty2)) => Self::eq(ty1, ty2),
             (TyKind::Depset(ty1), TyKind::Depset(ty2)) => Self::eq(ty1, ty2),
             (TyKind::Dict(key_ty1, value_ty1, _), TyKind::Dict(key_ty2, value_ty2, _)) => {
-                key_ty1 == key_ty2 && value_ty1 == value_ty2
+                Self::eq(key_ty1, key_ty2) && Self::eq(value_ty1, value_ty2)
             }
+            (TyKind::Tuple(Tuple::Simple(tys1)), TyKind::Tuple(Tuple::Simple(tys2))) => {
+                tys1.len() == tys2.len()
+                    && tys1
+                        .iter()
+                        .zip(tys2.iter())
+                        .all(|(ty1, ty2)| Self::eq(ty1, ty2))
+            }
+            (TyKind::Tuple(Tuple::Variable(ty1)), TyKind::Tuple(Tuple::Variable(ty2))) => {
+                Self::eq(ty1, ty2)
+            }
+            (
+                TyKind::Protocol(Protocol::Iterable(ty1)),
+                TyKind::Protocol(Protocol::Iterable(ty2)),
+            )
+            | (
+                TyKind::Protocol(Protocol::Sequence(ty1)),
+                TyKind::Protocol(Protocol::Sequence(ty2)),
+            ) => Self::eq(ty1, ty2),
             (TyKind::Struct(_), TyKind::Struct(_)) => true,
             (TyKind::Union(tys1), TyKind::Union(tys2)) => {
                 // Check that the union types have the same cardinality.
@@ -937,6 +962,61 @@ impl Ty {
             (TyKind::Attribute(_), TyKind::Attribute(_)) => true,
             (TyKind::BuiltinType(ty1, _), TyKind::BuiltinType(ty2, _)) => ty1 == ty2,
             _ => ty1 == ty2,
+        }
+    }
+
+    pub(crate) fn merge_compatible_container(ty1: &Self, ty2: &Self) -> Option<Self> {
+        if Self::eq(ty1, ty2) {
+            if let (TyKind::Dict(k1, v1, lit1), TyKind::Dict(_, _, lit2)) =
+                (ty1.kind(), ty2.kind())
+                && lit1 != lit2
+            {
+                return Some(Self::dict(k1.clone(), v1.clone(), None));
+            }
+            return Some(ty1.clone());
+        }
+
+        match (ty1.kind(), ty2.kind()) {
+            (TyKind::List(e1), TyKind::List(e2)) => {
+                if e1.is_unknown() {
+                    Some(Self::list(e2.clone()))
+                } else if e2.is_unknown() {
+                    Some(Self::list(e1.clone()))
+                } else {
+                    Self::merge_compatible_container(e1, e2).map(Self::list)
+                }
+            }
+            (TyKind::Depset(e1), TyKind::Depset(e2)) => {
+                if e1.is_unknown() {
+                    Some(Self::depset(e2.clone()))
+                } else if e2.is_unknown() {
+                    Some(Self::depset(e1.clone()))
+                } else {
+                    Self::merge_compatible_container(e1, e2).map(Self::depset)
+                }
+            }
+            (TyKind::Tuple(Tuple::Variable(e1)), TyKind::Tuple(Tuple::Variable(e2))) => {
+                if e1.is_unknown() {
+                    Some(TyKind::Tuple(Tuple::Variable(e2.clone())).intern())
+                } else if e2.is_unknown() {
+                    Some(TyKind::Tuple(Tuple::Variable(e1.clone())).intern())
+                } else {
+                    Self::merge_compatible_container(e1, e2)
+                        .map(|e| TyKind::Tuple(Tuple::Variable(e)).intern())
+                }
+            }
+            (TyKind::Dict(k1, v1, _), TyKind::Dict(k2, v2, _)) => {
+                if k1.is_unknown() && v1.is_unknown() {
+                    Some(Self::dict(k2.clone(), v2.clone(), None))
+                } else if k2.is_unknown() && v2.is_unknown() {
+                    Some(Self::dict(k1.clone(), v1.clone(), None))
+                } else {
+                    let k = Self::merge_compatible_container(k1, k2)?;
+                    let v = Self::merge_compatible_container(v1, v2)?;
+                    Some(Self::dict(k, v, None))
+                }
+            }
+            _ => None,
         }
     }
 
@@ -1131,17 +1211,19 @@ impl Param {
     }
 
     pub fn syntax_node_ptr(&self, db: &dyn Db) -> Option<InFile<SyntaxNodePtr>> {
-        match self.0 {
+        match &self.0 {
             ParamInner::Param { func, index } => {
                 let file = func.file(db);
                 source_map(db, file)
                     .param_map_back
-                    .get(&func.params(db)[index])
+                    .get(&func.params(db)[*index])
                     .map(|ptr| InFile {
                         file,
                         value: ptr.syntax_node_ptr(),
                     })
             }
+            ParamInner::RuleParam(RuleParam::Keyword { attr, .. })
+            | ParamInner::TagParam(TagParam::Keyword { attr, .. }) => attr.source.clone(),
             _ => None,
         }
     }
@@ -1527,6 +1609,7 @@ pub(crate) struct Attribute {
     pub doc: Option<InternedString>,
     pub mandatory: bool,
     pub default_value: Option<Either<InFile<SyntaxNodePtr>, InternedString>>,
+    pub source: Option<InFile<SyntaxNodePtr>>,
 }
 
 impl Attribute {
@@ -1535,12 +1618,14 @@ impl Attribute {
         doc: Option<InternedString>,
         mandatory: bool,
         default_value: Option<Either<InFile<SyntaxNodePtr>, InternedString>>,
+        source: Option<InFile<SyntaxNodePtr>>,
     ) -> Self {
         Self {
             kind,
             doc,
             mandatory,
             default_value,
+            source,
         }
     }
 
@@ -1994,6 +2079,8 @@ pub(crate) struct CodeFlowCacheKey {
     flow_node: FlowNodeId,
 }
 
+pub(crate) type SpecializedFuncKey = (InFile<StmtId>, SmallVec<[(usize, Ty); 4]>);
+
 #[derive(Default)]
 pub(crate) struct InferenceContext {
     pub(crate) diagnostics: Vec<Diagnostic>,
@@ -2006,10 +2093,13 @@ pub(crate) struct InferenceContext {
     pub(crate) func_ret_ty: FxHashMap<InFile<StmtId>, Ty>,
     pub(crate) active_func_ret_ty: FxHashSet<InFile<StmtId>>,
     pub(crate) active_lambda_ret_ty: FxHashSet<InFile<ExprId>>,
+    pub(crate) specialized_func_ret_ty: FxHashMap<SpecializedFuncKey, Ty>,
+    pub(crate) specialization_depth: usize,
     pub(crate) source_assign_done: FxHashSet<FileExprId>,
     pub(crate) source_assign_in_progress: FxHashSet<FileExprId>,
     pub(crate) active_container_refinements: FxHashSet<FileExprId>,
     pub(crate) flow_node_type_cache: FxHashMap<CodeFlowCacheKey, Option<Ty>>,
+    pub(crate) flow_node_in_progress: FxHashMap<CodeFlowCacheKey, Ty>,
     pub(crate) definition_is_used: FxHashMap<InFile<Either<ExprId, StmtId>>, bool>,
 }
 
@@ -2126,7 +2216,37 @@ impl TypeRefResolver<'_, '_> {
         }
 
         match name.as_str() {
-            "Any" => types.any.clone(),
+            "Any"
+            | "any"
+            | "Object"
+            | "object"
+            | "anything"
+            | "Info"
+            | "NativeInfo"
+            | "Provider"
+            | "provider"
+            | "unbound"
+            | "NativeComputedDefault"
+            | "StarlarkValue"
+            | "StarlarkAspectPropagationRuleApi"
+            | "Variables"
+            | "LtoCompilationContext"
+            | "AnalysisFailureInfo"
+            | "CcSharedLibraryHintInfo"
+            | "CcSharedLibraryInfo"
+            | "android_common"
+            | "proto_common_do_not_use"
+            | "py_internal"
+            | "exec_group"
+            | "bazel_module_tag"
+            | "module_extension_proxy"
+            | "transition"
+            | "tag_class"
+            | "module_extension"
+            | "repository_rule"
+            | "aspect"
+            | "subrule" => types.any.clone(),
+            "Attribute" => TyKind::Attribute(None).intern(),
             "Unknown" | "unknown" => types.unknown.clone(),
             "None" | "NoneType" => types.none.clone(),
             "bool" => types.bool.clone(),

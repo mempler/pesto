@@ -7,6 +7,8 @@ import {
   computePackagePath,
   findTargetAtLine,
   formatTargetLabel,
+  isBazeliskrcFileName,
+  isBazelrcFileName,
   isBuildFileName,
   parseBuildFileTargets,
 } from '../src/bazel.js';
@@ -37,6 +39,21 @@ describe('isBuildFileName', () => {
     assert.equal(isBuildFileName('.BUILD'), false);
     assert.equal(isBuildFileName('fooBUILD'), false);
     assert.equal(isBuildFileName('foo.bzl'), false);
+  });
+});
+
+describe('isBazelrcFileName & isBazeliskrcFileName', () => {
+  it('recognizes .bazelrc and .bazeliskrc variants', () => {
+    assert.equal(isBazelrcFileName('.bazelrc'), true);
+    assert.equal(isBazelrcFileName('ci.bazelrc'), true);
+    assert.equal(isBazelrcFileName('.bazelrc.user'), true);
+    assert.equal(isBazelrcFileName('bazelrc'), false);
+    assert.equal(isBazelrcFileName('.bazelrc.'), false);
+
+    assert.equal(isBazeliskrcFileName('.bazeliskrc'), true);
+    assert.equal(isBazeliskrcFileName('ci.bazeliskrc'), true);
+    assert.equal(isBazeliskrcFileName('bazeliskrc'), false);
+    assert.equal(isBazeliskrcFileName('.bazeliskrc.bak'), false);
   });
 });
 

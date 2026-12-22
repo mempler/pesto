@@ -1,3 +1,4 @@
+use pesto_bazel::APIContext;
 use pesto_common::Db;
 use pesto_common::Diagnostic;
 use pesto_common::FileId;
@@ -11,6 +12,11 @@ pub(crate) fn diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnostic> {
     let Some(file) = db.get_file(file_id) else {
         return Vec::new();
     };
+    match file.api_context(db) {
+        APIContext::Bazelrc => return crate::bazelrc::diagnostics(db, file_id),
+        APIContext::Bazeliskrc => return crate::bazeliskrc::diagnostics(db, file_id),
+        _ => {}
+    }
 
     let diagnostics = db.gcx.with_tcx(db, |tcx| tcx.diagnostics_for_file(file));
 

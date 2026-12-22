@@ -37,10 +37,18 @@ pub(crate) struct TestDatabase {
     builtin_defs: Option<BuiltinDefs>,
     storage: salsa::Storage<Self>,
     files: Arc<DashMap<FileId, File>>,
+    load_map: Arc<DashMap<String, FileId>>,
     prelude_file: Option<FileId>,
     #[expect(clippy::rc_buffer)]
     all_workspace_targets: Arc<Vec<String>>,
     pub(crate) gcx: Arc<GlobalContext>,
+}
+
+#[cfg(test)]
+impl TestDatabase {
+    pub(crate) fn register_load(&self, path: &str, file_id: FileId) {
+        self.load_map.insert(path.to_string(), file_id);
+    }
 }
 
 #[cfg(test)]
@@ -60,7 +68,12 @@ impl pesto_common::Db for TestDatabase {
         }
     }
 
-    fn load_file(&self, _path: &str, _from: FileId) -> anyhow::Result<Option<File>> {
+    fn load_file(&self, path: &str, _from: FileId) -> anyhow::Result<Option<File>> {
+        if let Some(file_id) = self.load_map.get(path).map(|id| *id)
+            && let Some(file) = self.files.get(&file_id).map(|f| *f)
+        {
+            return Ok(Some(file));
+        }
         Ok(Some(File::new(
             self,
             FileId(0),

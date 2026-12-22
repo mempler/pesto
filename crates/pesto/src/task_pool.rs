@@ -17,7 +17,7 @@ impl<T> TaskPool<T> {
         })
     }
 
-    fn spawn<F>(&self, f: F)
+    pub(crate) fn spawn<F>(&self, f: F)
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
@@ -28,7 +28,7 @@ impl<T> TaskPool<T> {
         });
     }
 
-    fn spawn_with_sender<F>(&self, f: F)
+    pub(crate) fn spawn_with_sender<F>(&self, f: F)
     where
         T: Send + 'static,
         F: FnOnce(Sender<T>) + Send + 'static,
@@ -56,13 +56,5 @@ impl<T> TaskPoolHandle<T> {
         F: FnOnce() -> T + Send + 'static,
     {
         self.pool.spawn(f);
-    }
-
-    pub(crate) fn spawn_with_sender<F>(&self, f: F)
-    where
-        T: Send + 'static,
-        F: FnOnce(Sender<T>) + Send + 'static,
-    {
-        self.pool.spawn_with_sender(f);
     }
 }

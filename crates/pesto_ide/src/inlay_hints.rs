@@ -83,6 +83,9 @@ pub(crate) fn inlay_hints(
     range: TextRange,
 ) -> Option<Vec<InlayHint>> {
     let file = db.get_file(file_id)?;
+    if !file.api_context(db).is_starlark() {
+        return None;
+    }
     let sema = Semantics::new(db);
     let parse = sema.parse(file);
     let root = parse.syntax(db);
@@ -249,8 +252,9 @@ pub(crate) fn inlay_hints(
             if param.type_comment().is_some() {
                 continue;
             }
-            let name_node = match &param {
-                ast::Parameter::Simple(p) => p.name(),
+            let (name_node, is_kwargs) = match &param {
+                ast::Parameter::Simple(p) => (p.name(), false),
+                ast::Parameter::KwargsDict(p) if p.type_annotation().is_none() => (p.name(), true),
                 ast::Parameter::ArgsList(_) | ast::Parameter::KwargsDict(_) => continue,
             };
             let Some(name_node) = name_node else {
@@ -263,12 +267,20 @@ pub(crate) fn inlay_hints(
             let Some((_, ty)) = sema.resolve_param(file, &param) else {
                 continue;
             };
-            if ty.is_unknown_or_any() {
+            let display_ty = if is_kwargs {
+                let Some(val_ty) = ty.dict_value_ty() else {
+                    continue;
+                };
+                val_ty
+            } else {
+                ty
+            };
+            if display_ty.is_unknown_or_any() {
                 continue;
             }
             hints.push(InlayHint {
                 position: name_range.end(),
-                label: format!(": {}", ty.display(db)),
+                label: format!(": {}", display_ty.display(db)),
                 kind: InlayHintKind::Type,
                 padding_left: false,
                 padding_right: false,

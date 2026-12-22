@@ -40,6 +40,9 @@ pub(crate) fn signature_help(
 ) -> Option<SignatureHelp> {
     let sema = Semantics::new(db);
     let file = db.get_file(file_id)?;
+    if !file.api_context(db).is_starlark() {
+        return None;
+    }
     let parse = sema.parse(file);
     let token = pick_best_token(parse.syntax(db).token_at_offset(pos), |kind| match kind {
         // '(', ')', and ',' are typically the main tokens in a call expression that are not part of

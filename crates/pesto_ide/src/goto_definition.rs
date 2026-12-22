@@ -20,6 +20,7 @@ use crate::TextSize;
 use crate::util::pick_best_token;
 
 struct GotoDefinitionHandler<'a> {
+    db: &'a Database,
     sema: Semantics<'a>,
     file: File,
     token: SyntaxToken,
@@ -34,6 +35,9 @@ impl<'a> GotoDefinitionHandler<'a> {
     ) -> Option<Self> {
         let sema = Semantics::new(db);
         let file = db.get_file(file_id)?;
+        if !file.api_context(db).is_starlark() {
+            return None;
+        }
         let parse = sema.parse(file);
         let token = pick_best_token(parse.syntax(db).token_at_offset(pos), |kind| match kind {
             T![ident] => 2,
@@ -43,6 +47,7 @@ impl<'a> GotoDefinitionHandler<'a> {
         })?;
 
         Some(Self {
+            db,
             sema,
             file,
             token,
@@ -66,6 +71,7 @@ impl<'a> GotoDefinitionHandler<'a> {
                         }
                     }
                 },
+                ast::PathSegment(segment) => self.handle_path_segment(segment),
                 ast::LoadModule(load_module) => self.handle_load_module(load_module),
                 ast::LoadItem(load_item) => self.handle_load_item(load_item, self.skip_re_exports),
                 ast::LiteralExpr(lit) => self.handle_literal_expr(lit),
@@ -84,23 +90,37 @@ impl<'a> GotoDefinitionHandler<'a> {
             self.file,
             &ast::Expression::cast(name_ref.syntax().clone())?,
         )?;
-        Some(
-            scope
-                .resolve_name(&name)
-                .into_iter()
-                .filter_map(|def| match def {
-                    ScopeDef::LoadItem(load_item) => {
-                        if skip_re_exports {
-                            self.try_resolve_re_export(&load_item)
-                        } else {
-                            let def = self.sema.def_for_load_item(&load_item)?;
-                            self.def_to_location_link(def)
-                        }
+        let mut out = Vec::new();
+        for def in scope.resolve_name(&name) {
+            match def {
+                ScopeDef::LoadItem(load_item) => {
+                    let loc = if skip_re_exports {
+                        self.try_resolve_re_export(&load_item)
+                    } else {
+                        let def = self.sema.def_for_load_item(&load_item)?;
+                        self.def_to_location_link(def)
+                    };
+                    if let Some(loc) = loc {
+                        out.push(loc);
                     }
-                    _ => self.def_to_location_link(def),
-                })
-                .collect(),
-        )
+                }
+                other => {
+                    if let Some(loc) = self.def_to_location_link(other.clone()) {
+                        out.push(loc);
+                    } else if let Some(target) =
+                        other.builtin_target(self.db, self.file, name.as_str())
+                        && let Some(locs) = crate::builtin_stubs::resolve_builtin_target(
+                            self.db,
+                            target,
+                            Some(self.token.text_range()),
+                        )
+                    {
+                        out.extend(locs);
+                    }
+                }
+            }
+        }
+        Some(out)
     }
 
     // Re-exporting symbols is a common pattern in Starlark, but the default
@@ -154,7 +174,7 @@ impl<'a> GotoDefinitionHandler<'a> {
                         (name.name()?.text() == self.token.text()).then(|| {
                             let range = name.syntax().text_range();
                             vec![LocationLink::Local {
-                                origin_selection_range: None,
+                                origin_selection_range: Some(self.token.text_range()),
                                 target_range: range,
                                 target_selection_range: range,
                                 target_file_id: struct_call_expr.file.id(self.sema.db),
@@ -170,7 +190,44 @@ impl<'a> GotoDefinitionHandler<'a> {
         } else if let Some(tags_dict) = ty.module_extension_tags_source(self.sema.db) {
             self.find_name_in_dict_expr(tags_dict)
         } else {
-            None
+            if let Some(InFile { file, value: ptr }) = ty.rule_attr_source(self.db, self.token.text())
+            {
+                let range = ptr.text_range();
+                return Some(vec![LocationLink::Local {
+                    origin_selection_range: Some(self.token.text_range()),
+                    target_range: range,
+                    target_selection_range: range,
+                    target_file_id: file.id(self.db),
+                }]);
+            }
+            if let Some(attrs_dict) = ty.rule_attrs_source(self.db)
+                && let Some(locs) = self.find_name_in_dict_expr(attrs_dict)
+            {
+                return Some(locs);
+            }
+            if let Some(ast::Expression::Dot(inner_dot)) = dot_expr.expr()
+                && inner_dot.field().and_then(|f| f.name()).is_some_and(|n| {
+                    matches!(n.text(), "file" | "files" | "executable" | "outputs")
+                })
+                && let Some(ctx_expr) = inner_dot.expr()
+                && let Some(ctx_ty) = self.sema.type_of_expr(self.file, &ctx_expr)
+                && let Some(InFile { file, value: ptr }) =
+                    ctx_ty.ctx_rule_attr_source(self.db, self.token.text())
+            {
+                let range = ptr.text_range();
+                return Some(vec![LocationLink::Local {
+                    origin_selection_range: Some(self.token.text_range()),
+                    target_range: range,
+                    target_selection_range: range,
+                    target_file_id: file.id(self.db),
+                }]);
+            }
+            let target = ty.builtin_member_target(self.db, self.token.text())?;
+            crate::builtin_stubs::resolve_builtin_target(
+                self.db,
+                target,
+                Some(self.token.text_range()),
+            )
         }
     }
 
@@ -183,31 +240,144 @@ impl<'a> GotoDefinitionHandler<'a> {
             .and_then(ast::CallExpr::cast)?;
         let callable = self.sema.resolve_call_expr(self.file, &call_expr)?;
 
-        // If the callable is a rule, link to the dictionary where its attributes are declared.
-        if let Some(attrs_expr) = callable.rule_attrs_source(self.sema.db) {
-            return self.find_name_in_dict_expr(attrs_expr);
+        let arg_name = arg.name().and_then(|name| name.name());
+        let arg_name_text = arg_name.as_ref().map(SyntaxToken::text);
+
+        let params = callable.params(self.sema.db);
+        if let Some((param, _)) = params.iter().find(|(param, _)| {
+            param.name(self.sema.db).as_ref().map(Name::as_str) == arg_name_text
+        }) {
+            if let Some(InFile { file, value: ptr }) = param.syntax_node_ptr(self.sema.db) {
+                let range = ptr.text_range();
+                return Some(vec![LocationLink::Local {
+                    origin_selection_range: Some(self.token.text_range()),
+                    target_range: range,
+                    target_selection_range: range,
+                    target_file_id: file.id(self.sema.db),
+                }]);
+            }
+
+            if let Some(attrs_expr) = callable.rule_attrs_source(self.sema.db)
+                && let Some(locs) = self.find_name_in_dict_expr(attrs_expr)
+            {
+                return Some(locs);
+            }
+
+            if let Some(fields_expr) = callable.provider_fields_source(self.sema.db)
+                && let Some(locs) = self.find_name_in_dict_expr(fields_expr)
+            {
+                return Some(locs);
+            }
+
+            if let Some(target) = param.builtin_target(self.db, self.file) {
+                return crate::builtin_stubs::resolve_builtin_target(
+                    self.db,
+                    target,
+                    Some(self.token.text_range()),
+                );
+            }
+            return None;
         }
 
-        let (param, _) = callable
-            .params(self.sema.db)
+        // Fall back to rule/macro/tag attrs or provider fields dicts (e.g. when a dict entry's
+        // value inferred as `Unknown`).
+        if let Some(attrs_expr) = callable.rule_attrs_source(self.sema.db)
+            && let Some(locs) = self.find_name_in_dict_expr(attrs_expr)
+        {
+            return Some(locs);
+        }
+        if let Some(fields_expr) = callable.provider_fields_source(self.sema.db)
+            && let Some(locs) = self.find_name_in_dict_expr(fields_expr)
+        {
+            return Some(locs);
+        }
+
+        // Check forwarded **kwargs parameters.
+        if let Some((param, _)) = callable
+            .forwarded_kwargs_params(self.sema.db)
             .into_iter()
             .find(|(param, _)| {
-                param.name(self.sema.db).as_ref().map(Name::as_str)
-                    == arg
-                        .name()
-                        .and_then(|name| name.name())
-                        .as_ref()
-                        .map(SyntaxToken::text)
-            })?;
+                param.name(self.sema.db).as_ref().map(Name::as_str) == arg_name_text
+            })
+        {
+            if let Some(InFile { file, value: ptr }) = param.syntax_node_ptr(self.sema.db) {
+                let range = ptr.text_range();
+                return Some(vec![LocationLink::Local {
+                    origin_selection_range: Some(self.token.text_range()),
+                    target_range: range,
+                    target_selection_range: range,
+                    target_file_id: file.id(self.sema.db),
+                }]);
+            }
 
-        let InFile { file, value: ptr } = param.syntax_node_ptr(self.sema.db)?;
+            for attrs_expr in callable.forwarded_rule_attrs_sources(self.sema.db) {
+                if let Some(locs) = self.find_name_in_dict_expr(attrs_expr) {
+                    return Some(locs);
+                }
+            }
+
+            if let Some(target) = param.builtin_target(self.db, self.file) {
+                return crate::builtin_stubs::resolve_builtin_target(
+                    self.db,
+                    target,
+                    Some(self.token.text_range()),
+                );
+            }
+        }
+
+        // Check forwarded rule/macro/tag attribute dictionaries.
+        for attrs_expr in callable.forwarded_rule_attrs_sources(self.sema.db) {
+            if let Some(locs) = self.find_name_in_dict_expr(attrs_expr) {
+                return Some(locs);
+            }
+        }
+
+        // Fallback to the callable's own **kwargs parameter.
+        let (kw_param, _) = params
+            .iter()
+            .find(|(param, _)| param.is_kwargs_dict(self.sema.db))?;
+        let InFile { file, value: ptr } = kw_param.syntax_node_ptr(self.sema.db)?;
         let range = ptr.text_range();
         Some(vec![LocationLink::Local {
-            origin_selection_range: None,
+            origin_selection_range: Some(self.token.text_range()),
             target_range: range,
             target_selection_range: range,
             target_file_id: file.id(self.sema.db),
         }])
+    }
+
+    fn handle_path_segment(&self, segment: ast::PathSegment) -> Option<Vec<LocationLink>> {
+        let path_ty = ast::PathType::cast(segment.syntax().parent()?)?;
+        if let Some(ty) = self.sema.resolve_path_type(self.file, &path_ty) {
+            if let Some(source) = ty.definition_source(self.db) {
+                let target_root = self.sema.parse(source.file).syntax(self.db);
+                let range = source
+                    .value
+                    .try_to_node(&target_root)
+                    .map_or_else(|| source.value.text_range(), |n| n.text_range());
+                return Some(vec![LocationLink::Local {
+                    origin_selection_range: Some(self.token.text_range()),
+                    target_range: range,
+                    target_selection_range: range,
+                    target_file_id: source.file.id(self.db),
+                }]);
+            }
+            if let Some(target) = ty.builtin_type_target(self.db) {
+                return crate::builtin_stubs::resolve_builtin_target(
+                    self.db,
+                    target,
+                    Some(self.token.text_range()),
+                );
+            }
+        }
+        let target = self
+            .sema
+            .resolve_builtin_type_or_provider_target(self.token.text())?;
+        crate::builtin_stubs::resolve_builtin_target(
+            self.db,
+            target,
+            Some(self.token.text_range()),
+        )
     }
 
     fn handle_load_module(&self, load_module: ast::LoadModule) -> Option<Vec<LocationLink>> {
@@ -545,7 +715,7 @@ impl<'a> GotoDefinitionHandler<'a> {
                         if s.value().as_deref() == Some(self.token.text()) =>
                     {
                         Some(vec![LocationLink::Local {
-                            origin_selection_range: None,
+                            origin_selection_range: Some(self.token.text_range()),
                             target_range: syntax.text_range(),
                             target_selection_range: syntax.text_range(),
                             target_file_id: dict_expr.file.id(self.sema.db),
@@ -581,6 +751,15 @@ pub(crate) fn goto_definition(
     pos: FilePosition,
     skip_re_exports: bool,
 ) -> Option<Vec<LocationLink>> {
+    if let Some(file) = db.get_file(pos.file_id) {
+        match file.api_context(db) {
+            pesto_bazel::APIContext::Bazelrc => return crate::bazelrc::goto_definition(db, pos),
+            pesto_bazel::APIContext::Bazeliskrc => {
+                return crate::bazeliskrc::goto_definition(db, pos);
+            }
+            _ => {}
+        }
+    }
     GotoDefinitionHandler::new(db, pos, skip_re_exports)?.handle_goto_definition()
 }
 
@@ -596,6 +775,14 @@ mod tests {
 
     fn check_goto_definition(fixture: &str) {
         let (analysis, fixture) = Analysis::from_single_file_fixture(fixture);
+        check_goto_definition_from_fixture(analysis, fixture, false);
+    }
+
+    fn check_goto_definition_with_builtins(src: &str) {
+        let (mut analysis, _) = Analysis::new_for_test();
+        let mut fixture = Fixture::new(&mut analysis.db);
+        analysis.set_builtin_defs(make_test_builtins(), pesto_bazel::Builtins::default());
+        fixture.add_file(&mut analysis.db, "test.bzl", src);
         check_goto_definition_from_fixture(analysis, fixture, false);
     }
 
@@ -622,7 +809,9 @@ mod tests {
                     target_file_id,
                     ..
                 } => (target_file_id, target_range),
-                LocationLink::External { .. } => panic!("expected local location"),
+                LocationLink::External { .. } | LocationLink::Virtual { .. } => {
+                    panic!("expected local location")
+                }
             })
             .collect::<Vec<_>>();
         assert_eq!(fixture.selected_ranges, actual);
@@ -1059,7 +1248,9 @@ ext = use_extension(extension_bzl_file = "//:ext.bzl", extension_name = "my_$0ex
                         .unwrap()
                 );
             }
-            other @ LocationLink::External { .. } => panic!("expected Local link, got {other:?}"),
+            other @ (LocationLink::External { .. } | LocationLink::Virtual { .. }) => {
+                panic!("expected Local link, got {other:?}")
+            }
         }
     }
 
@@ -1100,7 +1291,9 @@ use_repo(rust, "my_$0tc")
                 assert_eq!(*target_file_id, file_id);
                 assert!(target_range.start() < pos.pos);
             }
-            other @ LocationLink::External { .. } => panic!("expected Local link, got {other:?}"),
+            other @ (LocationLink::External { .. } | LocationLink::Virtual { .. }) => {
+                panic!("expected Local link, got {other:?}")
+            }
         }
     }
 
@@ -1187,5 +1380,708 @@ ext = module_extension(
 
         loader.add_files_from_fixture(&analysis.db, &fixture);
         check_goto_definition_from_fixture(analysis, fixture, false);
+    }
+
+    fn make_test_builtins() -> pesto_bazel::Builtins {
+        use pesto_bazel::Builtins;
+        use pesto_bazel::builtin::Callable;
+        use pesto_bazel::builtin::Param;
+        use pesto_bazel::builtin::Type;
+        use pesto_bazel::builtin::Value;
+
+        Builtins {
+            r#type: vec![
+                Type {
+                    name: "attr".to_string(),
+                    doc: "Attribute builders.".to_string(),
+                    field: vec![
+                        Value {
+                            name: "string".to_string(),
+                            r#type: "Attribute".to_string(),
+                            doc: "Creates a string attr.".to_string(),
+                            callable: Some(Callable {
+                                param: vec![Param {
+                                    name: "mandatory".to_string(),
+                                    r#type: "bool".to_string(),
+                                    doc: "Whether required.".to_string(),
+                                    default_value: "False".to_string(),
+                                    is_mandatory: false,
+                                    is_star_arg: false,
+                                    is_star_star_arg: false,
+                                }],
+                                return_type: "Attribute".to_string(),
+                            }),
+                            api_context: 0,
+                        },
+                        Value {
+                            name: "bool".to_string(),
+                            r#type: "Attribute".to_string(),
+                            doc: "Creates a bool attr.".to_string(),
+                            callable: Some(Callable {
+                                param: vec![],
+                                return_type: "Attribute".to_string(),
+                            }),
+                            api_context: 0,
+                        },
+                        Value {
+                            name: "int".to_string(),
+                            r#type: "Attribute".to_string(),
+                            doc: "Creates an int attr.".to_string(),
+                            callable: Some(Callable {
+                                param: vec![],
+                                return_type: "Attribute".to_string(),
+                            }),
+                            api_context: 0,
+                        },
+                        Value {
+                            name: "label_list".to_string(),
+                            r#type: "Attribute".to_string(),
+                            doc: "Creates a label_list attr.".to_string(),
+                            callable: Some(Callable {
+                                param: vec![],
+                                return_type: "Attribute".to_string(),
+                            }),
+                            api_context: 0,
+                        },
+                    ],
+                },
+                Type {
+                    name: "ctx".to_string(),
+                    doc: "Rule context.".to_string(),
+                    field: vec![
+                        Value {
+                            name: "actions".to_string(),
+                            r#type: "actions".to_string(),
+                            doc: "Action factory.".to_string(),
+                            callable: None,
+                            api_context: 0,
+                        },
+                        Value {
+                            name: "attr".to_string(),
+                            r#type: "struct".to_string(),
+                            doc: "Rule attributes.".to_string(),
+                            callable: None,
+                            api_context: 0,
+                        },
+                        Value {
+                            name: "files".to_string(),
+                            r#type: "struct".to_string(),
+                            doc: "Rule attribute files.".to_string(),
+                            callable: None,
+                            api_context: 0,
+                        },
+                    ],
+                },
+                Type {
+                    name: "actions".to_string(),
+                    doc: "Actions API.".to_string(),
+                    field: vec![Value {
+                        name: "run".to_string(),
+                        r#type: "None".to_string(),
+                        doc: "Runs an action.".to_string(),
+                        callable: Some(Callable {
+                            param: vec![Param {
+                                name: "outputs".to_string(),
+                                r#type: "list of Files".to_string(),
+                                doc: "Outputs.".to_string(),
+                                default_value: String::new(),
+                                is_mandatory: true,
+                                is_star_arg: false,
+                                is_star_star_arg: false,
+                            }],
+                            return_type: "None".to_string(),
+                        }),
+                        api_context: 0,
+                    }],
+                },
+                Type {
+                    name: "File".to_string(),
+                    doc: "A file.".to_string(),
+                    field: vec![Value {
+                        name: "path".to_string(),
+                        r#type: "string".to_string(),
+                        doc: "Execution path.".to_string(),
+                        callable: None,
+                        api_context: 0,
+                    }],
+                },
+                Type {
+                    name: "DefaultInfo".to_string(),
+                    doc: "Default outputs provider.".to_string(),
+                    field: vec![Value {
+                        name: "files".to_string(),
+                        r#type: "depset of Files".to_string(),
+                        doc: "Default files.".to_string(),
+                        callable: None,
+                        api_context: 0,
+                    }],
+                },
+            ],
+            global: vec![
+                Value {
+                    name: "attr".to_string(),
+                    r#type: "attr".to_string(),
+                    doc: "Attribute module.".to_string(),
+                    callable: None,
+                    api_context: 0,
+                },
+                Value {
+                    name: "macro".to_string(),
+                    r#type: "macro".to_string(),
+                    doc: "Defines a symbolic macro.".to_string(),
+                    callable: Some(Callable {
+                        param: vec![
+                            Param {
+                                name: "implementation".to_string(),
+                                r#type: "function".to_string(),
+                                doc: "Macro implementation.".to_string(),
+                                default_value: String::new(),
+                                is_mandatory: true,
+                                is_star_arg: false,
+                                is_star_star_arg: false,
+                            },
+                            Param {
+                                name: "inherit_attrs".to_string(),
+                                r#type: "rule".to_string(),
+                                doc: "Inherit attrs from rule/macro.".to_string(),
+                                default_value: "None".to_string(),
+                                is_mandatory: false,
+                                is_star_arg: false,
+                                is_star_star_arg: false,
+                            },
+                            Param {
+                                name: "attrs".to_string(),
+                                r#type: "dict".to_string(),
+                                doc: "Macro attributes.".to_string(),
+                                default_value: "{}".to_string(),
+                                is_mandatory: false,
+                                is_star_arg: false,
+                                is_star_star_arg: false,
+                            },
+                        ],
+                        return_type: "macro".to_string(),
+                    }),
+                    api_context: 0,
+                },
+                Value {
+                    name: "struct".to_string(),
+                    r#type: "struct".to_string(),
+                    doc: "Creates a struct.".to_string(),
+                    callable: Some(Callable {
+                        param: vec![Param {
+                            name: "kwargs".to_string(),
+                            r#type: "dict".to_string(),
+                            doc: "Struct fields.".to_string(),
+                            default_value: String::new(),
+                            is_mandatory: false,
+                            is_star_arg: false,
+                            is_star_star_arg: true,
+                        }],
+                        return_type: "struct".to_string(),
+                    }),
+                    api_context: 0,
+                },
+                Value {
+                    name: "rule".to_string(),
+                    r#type: "rule".to_string(),
+                    doc: "Defines a build rule.".to_string(),
+                    callable: Some(Callable {
+                        param: vec![
+                            Param {
+                                name: "implementation".to_string(),
+                                r#type: "function".to_string(),
+                                doc: "Rule implementation.".to_string(),
+                                default_value: String::new(),
+                                is_mandatory: true,
+                                is_star_arg: false,
+                                is_star_star_arg: false,
+                            },
+                            Param {
+                                name: "attrs".to_string(),
+                                r#type: "dict".to_string(),
+                                doc: "Rule attributes.".to_string(),
+                                default_value: "{}".to_string(),
+                                is_mandatory: false,
+                                is_star_arg: false,
+                                is_star_star_arg: false,
+                            },
+                        ],
+                        return_type: "rule".to_string(),
+                    }),
+                    api_context: 0,
+                },
+                Value {
+                    name: "depset".to_string(),
+                    r#type: "depset".to_string(),
+                    doc: "Creates a depset.".to_string(),
+                    callable: Some(Callable {
+                        param: vec![Param {
+                            name: "direct".to_string(),
+                            r#type: "list".to_string(),
+                            doc: "Direct items.".to_string(),
+                            default_value: "[]".to_string(),
+                            is_mandatory: false,
+                            is_star_arg: false,
+                            is_star_star_arg: false,
+                        }],
+                        return_type: "depset".to_string(),
+                    }),
+                    api_context: 0,
+                },
+                Value {
+                    name: "glob".to_string(),
+                    r#type: "list of strings".to_string(),
+                    doc: "Matches files in the package.".to_string(),
+                    callable: Some(Callable {
+                        param: vec![Param {
+                            name: "include".to_string(),
+                            r#type: "Sequence of strings".to_string(),
+                            doc: "Patterns to include.".to_string(),
+                            default_value: String::new(),
+                            is_mandatory: true,
+                            is_star_arg: false,
+                            is_star_star_arg: false,
+                        }],
+                        return_type: "list of strings".to_string(),
+                    }),
+                    api_context: 0,
+                },
+                Value {
+                    name: "DefaultInfo".to_string(),
+                    r#type: "DefaultInfo".to_string(),
+                    doc: "DefaultInfo ctor.".to_string(),
+                    callable: Some(Callable {
+                        param: vec![Param {
+                            name: "files".to_string(),
+                            r#type: "depset of Files".to_string(),
+                            doc: "Files.".to_string(),
+                            default_value: "None".to_string(),
+                            is_mandatory: false,
+                            is_star_arg: false,
+                            is_star_star_arg: false,
+                        }],
+                        return_type: "DefaultInfo".to_string(),
+                    }),
+                    api_context: 0,
+                },
+            ],
+        }
+    }
+
+    fn assert_virtual_goto(src: &str, api_context: APIContext, expected_path: &str, expected_sel: &str) {
+        let (mut analysis, _) = Analysis::new_for_test();
+        let mut fixture = Fixture::new(&mut analysis.db);
+        // Set builtins AFTER `Fixture::new`, which otherwise overwrites them with minimal defaults.
+        analysis.set_builtin_defs(make_test_builtins(), pesto_bazel::Builtins::default());
+        fixture.add_file_with_options(
+            &mut analysis.db,
+            "test.bzl",
+            src,
+            FileInfo {
+                api_context,
+                is_external: false,
+            },
+        );
+        let pos = fixture
+            .cursor_pos
+            .map(|(file_id, pos)| FilePosition { file_id, pos })
+            .unwrap();
+        let snap = analysis.snapshot();
+        let links = snap
+            .goto_definition(pos, false)
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected goto_definition for:\n{src}"));
+        assert_eq!(links.len(), 1, "expected 1 link for:\n{src}");
+        let LocationLink::Virtual {
+            virtual_path,
+            target_selection_range,
+            ..
+        } = &links[0]
+        else {
+            panic!("expected Virtual link for:\n{src}, got {:?}", links[0]);
+        };
+        assert_eq!(virtual_path, expected_path, "for:\n{src}");
+        let content = snap.virtual_document(virtual_path).unwrap().unwrap();
+        let start: usize = target_selection_range.start().into();
+        let end: usize = target_selection_range.end().into();
+        assert_eq!(&content[start..end], expected_sel, "for:\n{src}");
+    }
+
+    #[test]
+    fn test_builtin_globals_intrinsics_and_namespaces() {
+        assert_virtual_goto("ru$0le(implementation = lambda c: None)", APIContext::Bzl, "globals/bzl.bzl", "rule");
+        assert_virtual_goto("gl$0ob([\"*.rs\"])", APIContext::Build, "globals/bzl.bzl", "glob");
+        assert_virtual_goto("bazel_$0dep(name = \"foo\", version = \"1.0\")", APIContext::Module, "globals/module_bazel.bzl", "bazel_dep");
+        assert_virtual_goto("re$0po(default_visibility = [])", APIContext::Repo, "globals/repo.bzl", "repo");
+        assert_virtual_goto("l$0en([1, 2])", APIContext::Bzl, "globals/intrinsics.bzl", "len");
+        assert_virtual_goto("so$0rted([1, 2])", APIContext::Bzl, "globals/intrinsics.bzl", "sorted");
+        assert_virtual_goto("at$0tr.string()", APIContext::Bzl, "types/attr.bzl", "# Builtin Bazel type: attr");
+    }
+
+    #[test]
+    fn test_builtin_members_and_intrinsic_methods() {
+        assert_virtual_goto("attr.str$0ing()", APIContext::Bzl, "types/attr.bzl", "string");
+        assert_virtual_goto("def f(c: ctx):\n    c.act$0ions", APIContext::Bzl, "types/ctx.bzl", "actions");
+        assert_virtual_goto("def f(c: ctx):\n    c.actions.r$0un(outputs = [])", APIContext::Bzl, "types/actions.bzl", "run");
+        assert_virtual_goto("def f(fl: File):\n    fl.pa$0th", APIContext::Bzl, "types/File.bzl", "path");
+        assert_virtual_goto("def f(info: DefaultInfo):\n    info.fi$0les", APIContext::Bzl, "providers/DefaultInfo.bzl", "files");
+        assert_virtual_goto("\"a\".sp$0lit(\",\")", APIContext::Bzl, "types/string.bzl", "split");
+        assert_virtual_goto("[].app$0end(1)", APIContext::Bzl, "types/list.bzl", "append");
+        assert_virtual_goto("{}.g$0et(\"k\")", APIContext::Bzl, "types/dict.bzl", "get");
+        assert_virtual_goto("depset([]).to_$0list()", APIContext::Bzl, "types/depset.bzl", "to_list");
+    }
+
+    #[test]
+    fn test_builtin_keyword_args_and_common_rule_attrs() {
+        assert_virtual_goto(
+            "rule(implem$0entation = lambda c: None)",
+            APIContext::Bzl,
+            "globals/bzl.bzl",
+            "implementation",
+        );
+        assert_virtual_goto(
+            "bazel_dep(name = \"foo\", ver$0sion = \"1.0\")",
+            APIContext::Module,
+            "globals/module_bazel.bzl",
+            "version",
+        );
+        assert_virtual_goto(
+            "attr.string(manda$0tory = True)",
+            APIContext::Bzl,
+            "types/attr.bzl",
+            "mandatory",
+        );
+        assert_virtual_goto(
+            "DefaultInfo(fi$0les = depset([]))",
+            APIContext::Bzl,
+            "providers/DefaultInfo.bzl",
+            "files",
+        );
+        assert_virtual_goto(
+            "sorted([1, 2], rev$0erse = True)",
+            APIContext::Bzl,
+            "globals/intrinsics.bzl",
+            "reverse",
+        );
+        assert_virtual_goto(
+            "my_rule = rule(implementation = lambda c: None, attrs = {\"x\": attr.string()})\nmy_rule(name = \"a\", visi$0bility = [])",
+            APIContext::Bzl,
+            "types/common_attrs_build.bzl",
+            "visibility",
+        );
+    }
+
+    #[test]
+    fn test_builtin_type_annotations_and_comments() {
+        assert_virtual_goto(
+            "def f(c: c$0tx):\n    pass",
+            APIContext::Bzl,
+            "types/ctx.bzl",
+            "# Builtin Bazel type: ctx",
+        );
+        assert_virtual_goto(
+            "def f(c) -> list[Default$0Info]:\n    pass",
+            APIContext::Bzl,
+            "providers/DefaultInfo.bzl",
+            "DefaultInfo",
+        );
+        assert_virtual_goto(
+            "def f(x):\n    # type: (Fi$0le) -> None\n    pass",
+            APIContext::Bzl,
+            "types/File.bzl",
+            "# Builtin Bazel type: File",
+        );
+    }
+
+    #[test]
+    fn test_rule_attribute_merged_dicts() {
+        check_goto_definition_with_builtins(
+            r#"
+_COMMON = {
+    "shared": attr.string(),
+    #^^^^^^^
+    "overridden": attr.string(),
+}
+_EXTRA = {
+    "extra": attr.bool(),
+}
+r = rule(implementation = lambda c: None, attrs = _COMMON | _EXTRA)
+r(name = "r", sha$0red = "x")
+"#,
+        );
+        check_goto_definition_with_builtins(
+            r#"
+_COMMON = {
+    "shared": attr.string(),
+    "overridden": attr.string(),
+}
+_EXTRA = {
+    "overridden": attr.int(),
+    #^^^^^^^^^^^
+    "extra": attr.bool(),
+}
+r = rule(implementation = lambda c: None, attrs = _COMMON | _EXTRA)
+r(name = "r", over$0ridden = 1)
+"#,
+        );
+        check_goto_definition_with_builtins(
+            r#"
+_COMMON = {
+    "shared": attr.string(),
+}
+_EXTRA = {
+    "extra": attr.bool(),
+    #^^^^^^
+}
+r = rule(implementation = lambda c: None, attrs = _COMMON | _EXTRA)
+r(name = "r", ex$0tra = True)
+"#,
+        );
+    }
+
+    #[test]
+    fn test_rule_attribute_dict_constructor() {
+        check_goto_definition(
+            r#"
+_COMMON = {
+    "common_attr": attr.string(),
+    #^^^^^^^^^^^^
+}
+r = rule(implementation = lambda c: None, attrs = dict(_COMMON, extra = attr.string()))
+r(name = "r", common_$0attr = "a")
+"#,
+        );
+        check_goto_definition(
+            r#"
+_COMMON = {
+    "common_attr": attr.string(),
+}
+r = rule(implementation = lambda c: None, attrs = dict(_COMMON, extra = attr.string()))
+                                                                #^^^^
+r(name = "r", ex$0tra = "a")
+"#,
+        );
+    }
+
+    #[test]
+    fn test_rule_attribute_dicts_add() {
+        check_goto_definition_with_builtins(
+            r#"
+def _add(*dictionaries, **kwargs):
+    """Merges dictionaries."""
+    result = {}
+    for d in dictionaries:
+        result.update(d)
+    result.update(kwargs)
+    return result
+
+dicts = struct(add = _add)
+_A = {
+    "alpha": attr.string(),
+    #^^^^^^
+}
+_B = {
+    "beta": attr.int(),
+}
+r = rule(implementation = lambda c: None, attrs = dicts.add(_A, _B, gamma = attr.bool()))
+r(name = "r", al$0pha = "x")
+"#,
+        );
+        check_goto_definition_with_builtins(
+            r#"
+def _add(*dictionaries, **kwargs):
+    """Merges dictionaries."""
+    result = {}
+    for d in dictionaries:
+        result.update(d)
+    result.update(kwargs)
+    return result
+
+dicts = struct(add = _add)
+_A = {
+    "alpha": attr.string(),
+}
+_B = {
+    "beta": attr.int(),
+}
+r = rule(implementation = lambda c: None, attrs = dicts.add(_A, _B, gamma = attr.bool()))
+                                                                    #^^^^
+r(name = "r", ga$0mma = True)
+"#,
+        );
+    }
+
+    #[test]
+    fn test_rule_attribute_cross_file_merged() {
+        let (mut analysis, loader) = Analysis::new_for_test();
+        let mut fixture = Fixture::new(&mut analysis.db);
+        fixture.add_file(
+            &mut analysis.db,
+            "//:common.bzl",
+            r#"
+COMMON_ATTRS = {
+    "shared": attr.string(),
+    #^^^^^^^
+}
+"#,
+        );
+        fixture.add_file(
+            &mut analysis.db,
+            "//:defs.bzl",
+            r#"
+load("//:common.bzl", "COMMON_ATTRS")
+
+my_rule = rule(
+    implementation = lambda c: None,
+    attrs = COMMON_ATTRS | {"local": attr.bool()},
+)
+"#,
+        );
+        fixture.add_file(
+            &mut analysis.db,
+            "//:BUILD.bazel",
+            r#"
+load("//:defs.bzl", "my_rule")
+
+my_rule(
+    name = "x",
+    sha$0red = "hi",
+)
+"#,
+        );
+        loader.add_files_from_fixture(&analysis.db, &fixture);
+        check_goto_definition_from_fixture(analysis, fixture, false);
+    }
+
+    #[test]
+    fn test_ctx_attr_and_ctx_files_merged_dicts() {
+        check_goto_definition_with_builtins(
+            r#"
+_A = {
+    "foo": attr.string(),
+    #^^^^
+}
+_B = {
+    "srcs": attr.label_list(),
+}
+def _impl(ctx):
+    _ = ctx.attr.fo$0o
+
+r = rule(implementation = _impl, attrs = _A | _B)
+"#,
+        );
+        check_goto_definition_with_builtins(
+            r#"
+_A = {
+    "foo": attr.string(),
+}
+_B = {
+    "srcs": attr.label_list(),
+    #^^^^^
+}
+def _impl(ctx):
+    _ = ctx.files.sr$0cs
+
+r = rule(implementation = _impl, attrs = _A | _B)
+"#,
+        );
+    }
+
+    #[test]
+    fn test_tag_class_merged_attrs() {
+        let (mut analysis, loader) = Analysis::new_for_test();
+        let mut fixture = Fixture::new(&mut analysis.db);
+        fixture.add_file_with_options(
+            &mut analysis.db,
+            "MODULE.bazel",
+            r#"
+ext = use_extension("@ext//:extensions.bzl", "ext")
+ext.my_tag(fir$0st = "val")
+"#,
+            FileInfo {
+                api_context: APIContext::Module,
+                is_external: false,
+            },
+        );
+        fixture.add_file_with_options(
+            &mut analysis.db,
+            "@ext//:extensions.bzl",
+            r#"
+_A = {
+    "first": attr.string(),
+    #^^^^^^
+}
+_B = {
+    "second": attr.int(),
+}
+_my_tag = tag_class(attrs = _A | _B)
+ext = module_extension(_ext_impl, tag_classes = {"my_tag": _my_tag})
+"#,
+            FileInfo {
+                api_context: APIContext::Bzl,
+                is_external: true,
+            },
+        );
+        loader.add_files_from_fixture(&analysis.db, &fixture);
+        check_goto_definition_from_fixture(analysis, fixture, false);
+    }
+
+    #[test]
+    fn test_macro_inherited_and_common_attrs() {
+        let (mut analysis, _) = Analysis::new_for_test();
+        let mut fixture = Fixture::new(&mut analysis.db);
+        analysis.set_builtin_defs(make_test_builtins(), pesto_bazel::Builtins::default());
+        fixture.add_file(
+            &mut analysis.db,
+            "test.bzl",
+            r#"
+my_rule = rule(
+    implementation = lambda c: None,
+    attrs = {
+        "inherited": attr.string(),
+        #^^^^^^^^^^
+    },
+)
+my_macro = macro(
+    implementation = lambda name, visibility, inherited: None,
+    inherit_attrs = my_rule,
+    attrs = {"own": attr.bool()},
+)
+my_macro(name = "m", inher$0ited = "x")
+"#,
+        );
+        check_goto_definition_from_fixture(analysis, fixture, false);
+        assert_virtual_goto(
+            r#"
+my_rule = rule(
+    implementation = lambda c: None,
+    attrs = {"inherited": attr.string()},
+)
+my_macro = macro(
+    implementation = lambda name, visibility, inherited: None,
+    inherit_attrs = my_rule,
+    attrs = {"own": attr.bool()},
+)
+my_macro(name = "m", visi$0bility = [])
+"#,
+            APIContext::Bzl,
+            "types/common_attrs_build.bzl",
+            "visibility",
+        );
+    }
+
+    #[test]
+    fn test_custom_provider_keyword_arg() {
+        check_goto_definition(
+            r#"
+MyInfo = provider(
+    fields = {
+        "foo": "The foo field",
+        #^^^^
+    },
+)
+MyInfo(fo$0o = 123)
+"#,
+        );
     }
 }

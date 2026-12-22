@@ -10,10 +10,21 @@ fn is_module_bazel_path(path: &std::path::Path) -> bool {
     )
 }
 
+fn is_virtual_builtin_uri(server: &Server, uri: &lsp_types::Uri) -> bool {
+    if convert::virtual_path_from_url(uri).is_some() {
+        return true;
+    }
+    convert::path_buf_from_url(uri)
+        .is_ok_and(|path| path.starts_with(server.virtual_builtin_cache_dir.as_ref()))
+}
+
 pub(crate) fn did_open_text_document(
     server: &mut Server,
     params: lsp_types::DidOpenTextDocumentParams,
 ) -> anyhow::Result<()> {
+    if is_virtual_builtin_uri(server, &params.text_document.uri) {
+        return Ok(());
+    }
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
     let is_module = is_module_bazel_path(&path);
     let text = params.text_document.text.clone();
@@ -34,6 +45,9 @@ pub(crate) fn did_close_text_document(
     server: &mut Server,
     params: lsp_types::DidCloseTextDocumentParams,
 ) -> anyhow::Result<()> {
+    if is_virtual_builtin_uri(server, &params.text_document.uri) {
+        return Ok(());
+    }
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
     server.document_manager.write().close(&path);
     Ok(())
@@ -43,6 +57,9 @@ pub(crate) fn did_change_text_document(
     server: &mut Server,
     params: lsp_types::DidChangeTextDocumentParams,
 ) -> anyhow::Result<()> {
+    if is_virtual_builtin_uri(server, &params.text_document.uri) {
+        return Ok(());
+    }
     let mut document_manager = server.document_manager.write();
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
     if let Some(file_id) = document_manager.lookup_by_path_buf(&path) {
@@ -60,6 +77,9 @@ pub(crate) fn did_save_text_document(
     server: &mut Server,
     params: lsp_types::DidSaveTextDocumentParams,
 ) -> anyhow::Result<()> {
+    if is_virtual_builtin_uri(server, &params.text_document.uri) {
+        return Ok(());
+    }
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
     if server
         .document_manager
@@ -77,11 +97,22 @@ pub(crate) fn did_save_text_document(
                 server.refresh_all_workspace_targets();
                 return Ok(());
             }
+            Some(file_name)
+                if file_name == ".bazelversion"
+                    || pesto_bazel::is_bazeliskrc_file_name(file_name) =>
+            {
+                server.refresh_flag_catalog();
+                return Ok(());
+            }
             _ => return Ok(()),
         }
         server.bazel_client.clear_repo_mappings();
         server.loader.clear_repo_map_cache();
+        server.analysis.invalidate_type_inference();
         server.fetched_repos.clear();
+        let open_ids = server.document_manager.read().open_file_ids();
+        server.force_analysis_for_files.extend(open_ids);
+        server.spawn_repo_mapping_prefetch();
         if server.has_bazel_init_err {
             server.retry_bazel_init();
         }
@@ -130,7 +161,11 @@ pub(crate) fn did_change_watched_files(
             ) => {
                 server.bazel_client.clear_repo_mappings();
                 server.loader.clear_repo_map_cache();
+                server.analysis.invalidate_type_inference();
                 server.fetched_repos.clear();
+                let open_ids = server.document_manager.read().open_file_ids();
+                server.force_analysis_for_files.extend(open_ids);
+                server.spawn_repo_mapping_prefetch();
                 if server.has_bazel_init_err {
                     server.retry_bazel_init();
                 }
@@ -147,13 +182,21 @@ pub(crate) fn did_change_watched_files(
             Some("MODULE.bazel.lock") => {
                 server.bazel_client.clear_repo_mappings();
                 server.loader.clear_repo_map_cache();
+                server.analysis.invalidate_type_inference();
                 server.fetched_repos.clear();
+                let open_ids = server.document_manager.read().open_file_ids();
+                server.force_analysis_for_files.extend(open_ids);
+                server.spawn_repo_mapping_prefetch();
                 server.prefetch_bcr_metadata(Vec::new(), Vec::new(), true);
             }
             Some(file_name) if file_name.ends_with(".MODULE.bazel") => {
                 server.bazel_client.clear_repo_mappings();
                 server.loader.clear_repo_map_cache();
+                server.analysis.invalidate_type_inference();
                 server.fetched_repos.clear();
+                let open_ids = server.document_manager.read().open_file_ids();
+                server.force_analysis_for_files.extend(open_ids);
+                server.spawn_repo_mapping_prefetch();
                 if server.has_bazel_init_err {
                     server.retry_bazel_init();
                 }
@@ -167,6 +210,12 @@ pub(crate) fn did_change_watched_files(
             }
             Some(file_name) if pesto_bazel::is_build_file_name(file_name) => {
                 server.refresh_all_workspace_targets();
+            }
+            Some(file_name)
+                if file_name == ".bazelversion"
+                    || pesto_bazel::is_bazeliskrc_file_name(file_name) =>
+            {
+                server.refresh_flag_catalog();
             }
             _ => {}
         }
