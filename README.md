@@ -114,6 +114,7 @@ Subcommands:
 | `--local_only` | `false` | Skip Bazel and registry network requests for analysis. |
 | `--no_fetch` | `false` | Skip explicit requests for missing external repositories. |
 | `--disable_bcr_network` | `false` | Disable network requests to the Bazel Central Registry. |
+| `--preview_diagnostics` | `false` | Check every known union arm, unsafe optional access and arithmetic, and reachable fallthrough in annotated functions. Also available in `pesto check`. |
 | `--disable_infer_ctx_attributes` | `false` | Disable inference of rule `ctx.attr` fields (enabled by default). |
 | `--disable_code_flow_analysis` | `false` | Disable code-flow analysis and type-guard narrowing (enabled by default; `--experimental_use_code_flow_analysis` is still accepted for compatibility). |
 | `--experimental_enable_label_completions` | `false` | Augment local targets with Bazel query results at startup. BUILD saves refresh affected packages. |
@@ -142,6 +143,7 @@ Other LSP clients can opt in with `initializationOptions.workspaceIndex = true`.
 | `pesto/workspaceStatus` | Send `{}` for the root URI, Bazel and index states, revision and repositories. The `pesto/workspaceChanged` notification has the same payload. |
 | `pesto/targets` | Omit `package` to list packages. Use an empty string for the root package or `*` to search across packages. Optional fields are `repository`, `search`, zero-based `offset` and `limit` (default 100, maximum 500). Compare the returned revision before combining pages. |
 | `pesto/targetAtCursor`, `pesto/resolveLabel`, `pesto/inferredType` | Send standard text document position parameters to inspect a target, explain label resolution or read an inferred type. |
+| `pesto/explainType` | Send text document position parameters when `capabilities.experimental.pestoTypeExplanation` is true. Returns `inferredType`, `evidence`, optional `declaration` and `unknownReason`, or `null` when there is no expression. |
 | `pesto/retryWorkspace` | Send `{}` to retry a failed Bazel startup or target query. |
 
 ### `pesto check` Example
@@ -151,6 +153,12 @@ Other LSP clients can opt in with `initializationOptions.workspaceIndex = true`.
 ```sh
 pesto check .
 ```
+
+### Inspecting inferred types
+
+Use **Pesto: Show Inferred Type** in VS Code to inspect the type at the cursor, the declaration and available inference evidence. Older servers continue to return the type alone. For stricter checks enable `pesto.previewDiagnostics.enable` or run `pesto check --preview_diagnostics .`. A guard such as `if x == None: return` can make later use of a local value safe. Narrowing is more limited for repeated attribute lookups.
+
+The language server reloads configured stubs on save or when a client reports watched file changes. The extension watches configured files and the `.bzl`, `.star` and `.pyi` files under configured stub directories in trusted workspaces.
 
 ### PEP 484 Type Comments
 
@@ -188,6 +196,8 @@ pnpm --dir editors/code run compile
 ```
 
 For interactive extension debugging in VS Code, run `Run and Debug > Run Extension (Debug Build)`.
+
+See the [inference design notes](crates/pesto_hir/INFERENCE.md) for cache ownership, invalidation, cycle handling and verification.
 
 ### Repository Layout
 

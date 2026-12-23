@@ -48,12 +48,13 @@ Default editor indentation for `[starlark]` is set to 4 spaces.
 | `pesto.localOnly` | `boolean` | `false` | `resource` | Skip Bazel and registry network access for the server and checks. Local Buildifier, explicit Bazel tasks and debugging are independent. |
 | `pesto.repositoryFetch.enable` | `boolean` | `true` | `resource` | Fetch missing external repositories for analysis. Disabling this still allows Bazel metadata commands and their network access. |
 | `pesto.bcrNetwork.enable` | `boolean` | `true` | `resource` | Allow network requests to the Bazel Central Registry for `MODULE.bazel` features. |
+| `pesto.previewDiagnostics.enable` | `boolean` | `false` | `resource` | Preview stricter diagnostics for unions, optional values and missing returns in the server and checker. |
 | `pesto.inferCtxAttributes.enable` | `boolean` | `true` | `resource` | Infer `ctx.attr` fields on rule implementation functions. |
 | `pesto.useCodeFlowAnalysis.enable` | `boolean` | `true` | `resource` | Enable code-flow analysis and type-guard narrowing during type checking. |
 | `pesto.enableLabelCompletions` | `boolean` | `false` | `resource` | Enable experimental workspace target label completions. |
 | `pesto.gotoDefinitionSkipReExports` | `boolean` | `false` | `resource` | Skip re-exported `load()` statements during Go to Definition. |
 | `pesto.analysisDebounceInterval` | `number` | `250` | `resource` | Delay in milliseconds after an edit before re-running diagnostics (`>= 0`). |
-| `pesto.stubPaths` | `string[]` | `[]` | `resource` | Extra Starlark/Python stub files or directories providing builtins. Restricted in untrusted workspaces. |
+| `pesto.stubPaths` | `string[]` | `[]` | `resource` | Extra files or directories providing builtins. Saving a configured file or a `.bzl`, `.star` or `.pyi` file in a configured directory reloads the definitions. Restricted in untrusted workspaces. |
 | `pesto.bazel.startupArgs` | `string[]` | `[]` | `resource` | Startup flags for analysis, checks, tasks and debug launches. Each entry is one argument before the Bazel subcommand. Explicit task or launch `startupArgs` overrides this list. |
 | `pesto.bazel.buildArgs` | `string[]` | `[]` | `resource` | Extra flags passed to `bazel build` tasks. |
 | `pesto.bazel.testArgs` | `string[]` | `[]` | `resource` | Extra flags passed to `bazel test` tasks. |
@@ -98,12 +99,20 @@ index means a missing result is inconclusive.
 
 Place the cursor on a label and use **Why Is This Label Unresolved?** for the
 server's explanation or **Open Resolved Repository** to reveal its directory
-in the system file manager. **Show Inferred Type** uses the expression under
-the cursor. **Debug Target at Cursor** only launches for an indexed target declaration or label reference. **Debug Bazel Target (Starlark)** also accepts a label manually.
+in the system file manager.
+
+**Show Inferred Type** reports the type at the cursor. Servers advertising
+`pestoTypeExplanation` also show available evidence, such as a parameter
+default, a caller argument or a guard that narrows the type. When a type
+is unknown, the explanation identifies missing information. Use **Go to
+Declaration** to inspect the source when a declaration is available.
+
+**Debug Target at Cursor** only launches for an indexed target declaration or label reference. **Debug Bazel Target (Starlark)** also accepts a label manually.
 
 These features require a server advertising the Pesto workspace index.
 Older servers retain standard LSP support and explicit task labels. They
-may need upgrading before configuring `pesto.bazel.startupArgs`. Restricted
+may need upgrading before configuring `pesto.bazel.startupArgs` or enabling
+`pesto.previewDiagnostics.enable`. Restricted
 Mode provides syntax highlighting and language configuration only.
 
 ## Debugging & Tasks

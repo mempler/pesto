@@ -84,6 +84,7 @@ export function readPestoConfig(scope?: vscode.ConfigurationScope): PestoConfig 
       repositoryFetchEnable: cfg.get<boolean>('repositoryFetch.enable', true),
       bcrNetworkEnable: cfg.get<boolean>('bcrNetwork.enable', true),
       inferCtxAttributesEnable: cfg.get<boolean>('inferCtxAttributes.enable', true),
+      previewDiagnosticsEnable: cfg.get<boolean>('previewDiagnostics.enable', false),
       useCodeFlowAnalysisEnable: cfg.get<boolean>('useCodeFlowAnalysis.enable', true),
       enableLabelCompletions: cfg.get<boolean>('enableLabelCompletions', false),
       gotoDefinitionSkipReExports: cfg.get<boolean>('gotoDefinitionSkipReExports', false),

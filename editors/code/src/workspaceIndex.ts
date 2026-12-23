@@ -30,6 +30,13 @@ export interface IndexedTarget {
   confirmed: boolean;
 }
 
+export interface TypeExplanation {
+  inferredType: string;
+  evidence: string[];
+  declaration?: Location;
+  unknownReason?: string;
+}
+
 export interface LabelResolution {
   label?: string;
   message: string;

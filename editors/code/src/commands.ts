@@ -17,7 +17,7 @@ import {
 import { errorMessage, resolveCommandOrigin, showNotification } from './util.js';
 import { PestoInspectionProvider } from './virtualDocs.js';
 import {
-  cursorParams, indexClient, IndexedTarget, LabelResolution, Location, targetInRoot,
+  cursorParams, indexClient, IndexedTarget, LabelResolution, Location, targetInRoot, TypeExplanation,
 } from './workspaceIndex.js';
 
 export interface CommandDependencies {
@@ -39,6 +39,26 @@ async function openLocation(location: Location): Promise<void> {
   await vscode.window.showTextDocument(document, { selection: range });
 }
 
+async function showExplanation(result: TypeExplanation, log: vscode.LogOutputChannel): Promise<void> {
+  const lines = [result.inferredType];
+  if (result.unknownReason) {
+    lines.push(result.unknownReason);
+  }
+  lines.push(...result.evidence);
+  const location = result.declaration;
+  if (!location || vscode.Uri.parse(location.uri).scheme !== 'file') {
+    await showNotification('info', lines.join('\n'), log);
+    return;
+  }
+  const { line, character } = location.range.start;
+  const file = path.basename(vscode.Uri.parse(location.uri).fsPath);
+  lines.push('Declared in ' + file + ':' + (line + 1) + ':' + (character + 1));
+  const action = 'Go to Declaration';
+  if (await showNotification('info', lines.join('\n'), log, action) === action) {
+    await openLocation(location);
+  }
+}
+
 export function registerCommands(deps: CommandDependencies): vscode.Disposable[] {
   const { extensionContext, log, clientManager, inspectionProvider, targetsProvider } = deps;
 
@@ -52,6 +72,19 @@ export function registerCommands(deps: CommandDependencies): vscode.Disposable[]
     const params = cursorParams(editor);
     try {
       if (action === 'type') {
+        if (client.initializeResult?.capabilities.experimental?.pestoTypeExplanation === true) {
+          const version = editor.document.version;
+          const result = await client.sendRequest<TypeExplanation | null>('pesto/explainType', params);
+          if (editor.document.version !== version || editor !== vscode.window.activeTextEditor) {
+            return;
+          }
+          if (result) {
+            await showExplanation(result, log);
+          } else {
+            await showNotification('info', 'No type inferred at the cursor.', log);
+          }
+          return;
+        }
         const type = await client.sendRequest<string | null>('pesto/inferredType', params);
         await showNotification('info', type ?? 'No type inferred at the cursor.', log);
         return;

@@ -39,6 +39,13 @@ class Uri {
   }
 }
 
+class Position {
+  constructor(readonly line: number, readonly character: number) {}
+}
+class Range {
+  constructor(readonly start: Position, readonly end: Position) {}
+}
+
 function workspace(name: string, subfolder = '') {
   const root = path.join(temp, name);
   const directory = path.join(root, subfolder);
@@ -60,7 +67,7 @@ function host(active?: Uri, folders: Folder[] = [a.folder, b.folder]) {
   const labels: string[] = [];
   const launches: { folder: Folder; cwd: string; targets: string[] }[] = [];
   const commands = new Map<string, (arg?: unknown) => Promise<void>>();
-  const document = (uri: Uri) => ({ uri, getText: () => fs.readFileSync(uri.fsPath, 'utf8') });
+  const document = (uri: Uri) => ({ uri, version: 1, getText: () => fs.readFileSync(uri.fsPath, 'utf8') });
   const requests: { method: string; uri: string; params: Record<string, unknown> }[] = [];
   const messages: string[] = [];
   const revealed: Uri[] = [];
@@ -100,7 +107,7 @@ function host(active?: Uri, folders: Folder[] = [a.folder, b.folder]) {
       registerCommand: commands.set.bind(commands),
       executeCommand: (_id: string, uri: Uri) => revealed.push(uri),
     },
-    Uri,
+    Uri, Position, Range,
     TreeItem: class { constructor(readonly label: string) {} },
     TaskGroup: { Build: 1, Test: 2 },
     Task: class {
@@ -508,4 +515,62 @@ it('coalesces index notifications and invalidates outstanding tree requests imme
   h.tree.dispose();
   t.mock.timers.tick(500);
   assert.equal(h.refreshes.length, 1);
+});
+
+it('shows declaration, constraints and the reason for an unknown type when supported', async () => {
+  const h = host(sub.build, [sub.folder]);
+  Object.assign(h.capabilities, { pestoTypeExplanation: true });
+  const opened: { uri: Uri; selection: Range }[] = [];
+  Object.assign(h.api.window, {
+    showInformationMessage(message: string, action?: string) {
+      h.messages.push(message);
+      return action;
+    },
+    showTextDocument(doc: { uri: Uri }, options: { selection: Range }) {
+      opened.push({ uri: doc.uri, selection: options.selection });
+    },
+  });
+  h.responses['pesto/explainType'] = {
+    inferredType: 'Unknown',
+    declaration: {
+      uri: sub.build.toString(),
+      range: { start: { line: 6, character: 9 }, end: { line: 6, character: 10 } },
+    },
+    evidence: ['Parameter value has no default.'],
+    unknownReason: 'No constraints on this parameter.',
+  };
+  await h.run('showInferredType');
+  assert.deepEqual(h.requests.map((req) => req.method), ['pesto/explainType']);
+  assert.deepEqual(h.requests[0]?.params.position, { line: 0, character: 4 });
+  const message = h.messages.join('\n');
+  assert.match(message, /Unknown/);
+  assert.match(message, /BUILD\.bazel:7:10/);
+  assert.match(message, /Parameter value has no default/);
+  assert.match(message, /No constraints on this parameter/);
+  assert.deepEqual(opened, [{
+    uri: sub.build, selection: new Range(new Position(6, 9), new Position(6, 10)),
+  }]);
+});
+
+it('ignores a type explanation received after a document edit', async () => {
+  const h = host(sub.build, [sub.folder]);
+  Object.assign(h.capabilities, { pestoTypeExplanation: true });
+  h.responses['pesto/explainType'] = { inferredType: 'int', evidence: [] };
+  const pending = h.run('showInferredType');
+  assert.ok(h.api.window.activeTextEditor);
+  h.api.window.activeTextEditor.document.version++;
+  await pending;
+  assert.equal(h.requests.length, 1);
+  assert.deepEqual(h.messages, []);
+});
+
+it('honors the opt-in preview setting for check in the selected folder', async () => {
+  const h = host(sub.build, [sub.folder]);
+  const base = h.api.workspace.getConfiguration();
+  h.api.workspace.getConfiguration = () => ({
+    get: (key: string, fallback: unknown) =>
+      key === 'previewDiagnostics.enable' ? true : base.get(key, fallback),
+  });
+  await h.run('runCheck', sub.build);
+  assert.ok(h.calls[0]?.args.includes('--preview_diagnostics'));
 });

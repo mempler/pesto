@@ -158,6 +158,13 @@
           "order": 17,
           "markdownDescription": "Ask Bazel to fetch missing repositories for analysis. Bazel metadata commands can still access the network. Use `pesto.localOnly` to skip Bazel entirely."
         },
+        "pesto.previewDiagnostics.enable": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "order": 18,
+          "markdownDescription": "Preview stricter type diagnostics for unions, optional values and missing returns in the editor and **Run Pesto Check**. Requires a server with `--preview_diagnostics` support."
+        },
         "pesto.inferCtxAttributes.enable": {
           "type": "boolean",
           "default": true,

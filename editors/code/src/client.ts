@@ -1,3 +1,4 @@
+import { stat } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import {
@@ -14,7 +15,7 @@ import {
 } from 'vscode-languageclient/node';
 import { BazelWorkspaceMode, detectWorkspaceMode, findNearestBazelRoot } from './bazel.js';
 import { BinaryResolutionResult, queryBinaryVersion, resolveServerBinary } from './binary.js';
-import { buildServerArgs, SERVER_RESTART_SETTINGS, ServerTraceLevel } from './config.js';
+import { buildServerArgs, expandedStubPaths, SERVER_RESTART_SETTINGS, ServerTraceLevel } from './config.js';
 import { StatusController } from './status.js';
 import { provideCodeLenses } from './tasks.js';
 import {
@@ -27,8 +28,55 @@ import {
 import { supportsWorkspaceIndex, WorkspaceStatus } from './workspaceIndex.js';
 import { BUILTIN_SCHEME } from './virtualDocs.js';
 
-const WATCHED_FILES_GLOB =
-  '**/{BUILD,BUILD.bazel,BUILD.*,*.BUILD,*.BUILD.bazel,MODULE.bazel,*.MODULE.bazel,MODULE.bazel.lock,REPO.bazel,VENDOR.bazel,WORKSPACE,WORKSPACE.bazel,WORKSPACE.bzlmod,*.bzl,*.scl,*.cquery,prelude_bazel,.bazelrc,*.bazelrc,.bazelrc.*,.bazeliskrc,*.bazeliskrc,.bazelversion,.bazelignore}';
+function workspaceGlob(includeBzl: boolean): string {
+  const names = [
+    'BUILD', 'BUILD.bazel', 'BUILD.*', '*.BUILD', '*.BUILD.bazel', 'MODULE.bazel', '*.MODULE.bazel',
+    'MODULE.bazel.lock', 'REPO.bazel', 'VENDOR.bazel', 'WORKSPACE', 'WORKSPACE.bazel',
+    'WORKSPACE.bzlmod', '*.scl', '*.cquery', 'prelude_bazel', '.bazelrc', '*.bazelrc',
+    '.bazelrc.*', '.bazeliskrc', '*.bazeliskrc', '.bazelversion', '.bazelignore',
+  ];
+  if (includeBzl) {
+    names.push('*.bzl');
+  }
+  return '**/{' + names.join(',') + '}';
+}
+
+function containsPath(dir: string, file: string): boolean {
+  const rel = path.relative(dir, file);
+  return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
+}
+
+// Relative stub paths use the server's working directory, which can be a
+// parent of the open VS Code folder. Never watch unrelated Python files.
+async function watchPatterns(root: string | undefined, stubs: string[]): Promise<vscode.GlobPattern[]> {
+  if (!root) {
+    return [workspaceGlob(true)];
+  }
+  const patterns: vscode.GlobPattern[] = [];
+  const directories: string[] = [];
+  let watchBzl = true;
+  const paths = new Set(stubs.map((entry) => path.resolve(root, entry)));
+  // Process parents first so a nested path never duplicates a directory watch.
+  for (const stub of [...paths].sort((a, b) => a.length - b.length)) {
+    const local = containsPath(root, stub);
+    const isDir = await stat(stub).then((s) => s.isDirectory(), () => !path.extname(stub));
+    if ((isDir || /\.(bzl|pyi|star)$/.test(stub)) && directories.some((d) => containsPath(d, stub))) {
+      continue;
+    }
+    if (isDir) {
+      directories.push(stub);
+      // A configured ancestor also covers the entire Bazel workspace.
+      if (!local && containsPath(stub, root)) {
+        watchBzl = false;
+      }
+      patterns.push(new vscode.RelativePattern(stub, local ? '**/*.{pyi,star}' : '**/*.{bzl,pyi,star}'));
+    } else if (!local || !path.matchesGlob(path.relative(root, stub), workspaceGlob(true))) {
+      const file = path.basename(stub).replace(/[*?{}[\]]/g, (c) => '[' + c + ']');
+      patterns.push(new vscode.RelativePattern(path.dirname(stub), file));
+    }
+  }
+  return [new vscode.RelativePattern(root, workspaceGlob(watchBzl)), ...patterns];
+}
 
 const MAX_CRASH_RESTARTS = 3;
 const CRASH_WINDOW_MS = 3 * 60 * 1000;
@@ -334,10 +382,8 @@ export class PestoClientManager implements vscode.Disposable {
       debug: executable,
     };
 
-    const watcher = vscode.workspace.createFileSystemWatcher(
-      // The server also indexes siblings of a VS Code subfolder.
-      root ? new vscode.RelativePattern(root, WATCHED_FILES_GLOB) : WATCHED_FILES_GLOB,
-    );
+    const patterns = await watchPatterns(root, expandedStubPaths(config.server, folder?.uri.fsPath));
+    const watchers = patterns.map((pattern) => vscode.workspace.createFileSystemWatcher(pattern));
     const documentSelector: LanguageClientOptions['documentSelector'] =
       scopedSelector && folder
         ? PESTO_LANGUAGE_IDS.map((language) => ({
@@ -373,7 +419,7 @@ export class PestoClientManager implements vscode.Disposable {
         workspaceIndex: true,
       },
       synchronize: {
-        fileEvents: watcher,
+        fileEvents: watchers,
       },
     };
 
@@ -386,7 +432,7 @@ export class PestoClientManager implements vscode.Disposable {
 
     const workspaceMode = root ? await detectWorkspaceMode(root) : undefined;
 
-    const disposables: vscode.Disposable[] = [watcher];
+    const disposables: vscode.Disposable[] = [...watchers];
     const managed: ManagedClient = {
       key,
       folder,

@@ -18,6 +18,7 @@ export interface PestoServerConfig {
   repositoryFetchEnable: boolean;
   bcrNetworkEnable: boolean;
   inferCtxAttributesEnable: boolean;
+  previewDiagnosticsEnable: boolean;
   useCodeFlowAnalysisEnable: boolean;
   enableLabelCompletions: boolean;
   gotoDefinitionSkipReExports: boolean;
@@ -55,6 +56,7 @@ export const SERVER_RESTART_SETTINGS: readonly string[] = [
   'pesto.repositoryFetch.enable',
   'pesto.bcrNetwork.enable',
   'pesto.inferCtxAttributes.enable',
+  'pesto.previewDiagnostics.enable',
   'pesto.useCodeFlowAnalysis.enable',
   'pesto.enableLabelCompletions',
   'pesto.gotoDefinitionSkipReExports',
@@ -103,6 +105,30 @@ function workspaceAccessArgs(config: PestoServerConfig): string[] {
   return config.repositoryFetchEnable ? [] : ['--no_fetch'];
 }
 
+export function expandedStubPaths(
+  config: PestoServerConfig,
+  workspaceFolder?: string,
+  homeDir: string = os.homedir(),
+): string[] {
+  return config.stubPaths
+    .map((entry) => expandPathVariables(entry, workspaceFolder, homeDir))
+    .filter((entry) => entry.length > 0);
+}
+
+function inferenceArgs(config: PestoServerConfig): string[] {
+  const args: string[] = [];
+  if (!config.inferCtxAttributesEnable) {
+    args.push('--disable_infer_ctx_attributes');
+  }
+  if (!config.useCodeFlowAnalysisEnable) {
+    args.push('--disable_code_flow_analysis');
+  }
+  if (config.previewDiagnosticsEnable) {
+    args.push('--preview_diagnostics');
+  }
+  return args;
+}
+
 export function buildServerArgs(
   config: PestoServerConfig,
   workspaceFolder?: string,
@@ -137,12 +163,7 @@ export function buildServerArgs(
   if (!config.localOnly && !config.bcrNetworkEnable) {
     args.push('--disable_bcr_network');
   }
-  if (!config.inferCtxAttributesEnable) {
-    args.push('--disable_infer_ctx_attributes');
-  }
-  if (!config.useCodeFlowAnalysisEnable) {
-    args.push('--disable_code_flow_analysis');
-  }
+  args.push(...inferenceArgs(config));
   if (config.enableLabelCompletions) {
     args.push('--experimental_enable_label_completions');
   }
@@ -155,9 +176,7 @@ export function buildServerArgs(
     args.push('--analysis_debounce_interval', String(debounce));
   }
 
-  const expandedStubs = config.stubPaths
-    .map((entry) => expandPathVariables(entry, workspaceFolder, homeDir))
-    .filter((entry) => entry.length > 0);
+  const expandedStubs = expandedStubPaths(config, workspaceFolder, homeDir);
   if (expandedStubs.length > 0) {
     args.push('--stub_paths', expandedStubs.join(','));
   }
@@ -191,16 +210,9 @@ export function buildCheckArgs(
   const args = ['check', ...bazelPathArgs(config.bazelPath, workspaceFolder, homeDir),
     ...bazelStartupArgs(config), ...workspaceAccessArgs(config)];
 
-  if (!config.inferCtxAttributesEnable) {
-    args.push('--disable_infer_ctx_attributes');
-  }
-  if (!config.useCodeFlowAnalysisEnable) {
-    args.push('--disable_code_flow_analysis');
-  }
+  args.push(...inferenceArgs(config));
 
-  const expandedStubs = config.stubPaths
-    .map((entry) => expandPathVariables(entry, workspaceFolder, homeDir))
-    .filter((entry) => entry.length > 0);
+  const expandedStubs = expandedStubPaths(config, workspaceFolder, homeDir);
   if (expandedStubs.length > 0) {
     args.push('--stub_paths', expandedStubs.join(','));
   }

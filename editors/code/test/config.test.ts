@@ -20,6 +20,7 @@ function defaultServerConfig(): PestoServerConfig {
     repositoryFetchEnable: true,
     bcrNetworkEnable: true,
     inferCtxAttributesEnable: true,
+    previewDiagnosticsEnable: false,
     useCodeFlowAnalysisEnable: true,
     enableLabelCompletions: false,
     gotoDefinitionSkipReExports: false,
@@ -68,6 +69,7 @@ describe('buildServerArgs', () => {
       repositoryFetchEnable: true,
       bcrNetworkEnable: false,
       inferCtxAttributesEnable: false,
+      previewDiagnosticsEnable: false,
       useCodeFlowAnalysisEnable: false,
       enableLabelCompletions: true,
       gotoDefinitionSkipReExports: true,
@@ -167,4 +169,13 @@ it('passes Bazel startup args as individual values to the server and checker', (
   const flags = ['--bazel_startup_arg=--batch', '--bazel_startup_arg=--output_base=/a b'];
   assert.deepEqual(buildServerArgs(cfg), ['server', ...flags]);
   assert.deepEqual(buildCheckArgs(cfg, ['.']), ['check', ...flags, '.']);
+});
+
+it('enables preview diagnostics only when requested, for both commands', () => {
+  const config = defaultServerConfig();
+  const preview = { ...config, previewDiagnosticsEnable: true };
+  assert.deepEqual(buildServerArgs(config), ['server']);
+  assert.deepEqual(buildCheckArgs(config, ['.']), ['check', '.']);
+  assert.deepEqual(buildServerArgs(preview), ['server', '--preview_diagnostics']);
+  assert.deepEqual(buildCheckArgs(preview, ['.']), ['check', '--preview_diagnostics', '.']);
 });
