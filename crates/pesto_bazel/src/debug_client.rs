@@ -100,6 +100,7 @@ pub enum DebugServerEvent {
 
 pub struct StarlarkDebugClient {
     writer: Mutex<TcpStream>,
+    shutdown: TcpStream,
     next_seq: AtomicI64,
     pending: Arc<Mutex<HashMap<i64, mpsc::Sender<DebugEvent>>>>,
     closed: Arc<AtomicBool>,
@@ -115,7 +116,9 @@ impl StarlarkDebugClient {
         should_abort: impl Fn() -> bool,
     ) -> anyhow::Result<(Self, mpsc::Receiver<DebugServerEvent>)> {
         let addr_str = format!("{host}:{port}");
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| anyhow!("invalid debug connection timeout"))?;
         let mut last_err = None;
 
         let stream = loop {
@@ -134,25 +137,37 @@ impl StarlarkDebugClient {
                     )
                 ));
             }
-            let attempt_timeout = remaining.min(Duration::from_millis(500));
-            let resolved = addr_str.to_socket_addrs();
+            let resolved = (host, port).to_socket_addrs();
             match resolved {
-                Ok(mut addrs) => {
-                    if let Some(addr) = addrs.next() {
-                        match TcpStream::connect_timeout(&addr, attempt_timeout) {
-                            Ok(stream) => break stream,
+                Ok(addrs) => {
+                    let mut connected = None;
+                    for addr in addrs {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if should_abort() || remaining.is_zero() {
+                            break;
+                        }
+                        match TcpStream::connect_timeout(
+                            &addr,
+                            remaining.min(Duration::from_millis(250)),
+                        ) {
+                            Ok(stream) => {
+                                connected = Some(stream);
+                                break;
+                            }
                             Err(err) => last_err = Some(err),
                         }
-                    } else {
-                        last_err = Some(io::Error::new(
-                            io::ErrorKind::AddrNotAvailable,
-                            "address resolved to no endpoints",
-                        ));
+                    }
+                    if let Some(stream) = connected {
+                        break stream;
                     }
                 }
                 Err(err) => last_err = Some(err),
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(50)),
+            );
         };
 
         let _ = stream.set_nodelay(true);
@@ -202,6 +217,7 @@ impl StarlarkDebugClient {
 
         Ok((
             Self {
+                shutdown: stream.try_clone()?,
                 writer: Mutex::new(stream),
                 next_seq: AtomicI64::new(1),
                 pending,
@@ -215,12 +231,17 @@ impl StarlarkDebugClient {
         &self,
         payload: debug_request::Payload,
     ) -> anyhow::Result<debug_event::Payload> {
-        if self.closed.load(Ordering::SeqCst) {
-            bail!("Starlark debug connection is closed");
-        }
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
-        self.pending.lock().unwrap().insert(seq, tx);
+        {
+            // Register under the same lock used when closing the connection.
+            // A disconnect cannot slip between checking closed and inserting.
+            let mut pending = self.pending.lock().unwrap();
+            if self.closed.load(Ordering::SeqCst) {
+                bail!("Starlark debug connection is closed");
+            }
+            pending.insert(seq, tx);
+        }
 
         let request = DebugRequest {
             sequence_number: seq,
@@ -254,35 +275,48 @@ impl StarlarkDebugClient {
     }
 
     pub fn set_breakpoints(&self, breakpoints: Vec<Breakpoint>) -> anyhow::Result<()> {
-        self.send_request(debug_request::Payload::SetBreakpoints(
+        let response = self.send_request(debug_request::Payload::SetBreakpoints(
             SetBreakpointsRequest {
                 breakpoint: breakpoints,
             },
         ))?;
+        if !matches!(response, debug_event::Payload::SetBreakpoints(_)) {
+            bail!("unexpected response to SetBreakpoints");
+        }
         Ok(())
     }
 
     pub fn start_debugging(&self) -> anyhow::Result<()> {
-        self.send_request(debug_request::Payload::StartDebugging(
+        let response = self.send_request(debug_request::Payload::StartDebugging(
             StartDebuggingRequest {},
         ))?;
+        if !matches!(response, debug_event::Payload::StartDebugging(_)) {
+            bail!("unexpected response to StartDebugging");
+        }
         Ok(())
     }
 
     pub fn continue_execution(&self, thread_id: i64, stepping: Stepping) -> anyhow::Result<()> {
-        self.send_request(debug_request::Payload::ContinueExecution(
+        let response = self.send_request(debug_request::Payload::ContinueExecution(
             ContinueExecutionRequest {
                 thread_id,
                 stepping: stepping as i32,
             },
         ))?;
+        if !matches!(response, debug_event::Payload::ContinueExecution(_)) {
+            bail!("unexpected response to ContinueExecution");
+        }
         Ok(())
     }
 
     pub fn pause_thread(&self, thread_id: i64) -> anyhow::Result<()> {
-        self.send_request(debug_request::Payload::PauseThread(PauseThreadRequest {
-            thread_id,
-        }))?;
+        let response =
+            self.send_request(debug_request::Payload::PauseThread(PauseThreadRequest {
+                thread_id,
+            }))?;
+        if !matches!(response, debug_event::Payload::PauseThread(_)) {
+            bail!("unexpected response to PauseThread");
+        }
         Ok(())
     }
 
@@ -310,16 +344,59 @@ impl StarlarkDebugClient {
             thread_id,
             statement,
         }))? {
-            debug_event::Payload::Evaluate(resp) => Ok(resp.result.unwrap_or_default()),
+            debug_event::Payload::Evaluate(resp) => resp
+                .result
+                .ok_or_else(|| anyhow!("Bazel returned no evaluation result")),
             other => bail!("unexpected response to evaluate: {other:?}"),
         }
     }
 
+    /// Called by the DAP input reader. Wake a blocked call without acquiring
+    /// the writer lock. Leave an idle socket available for a best-effort detach.
+    pub fn interrupt(&self) {
+        let mut pending = self.pending.lock().unwrap();
+        self.closed.store(true, Ordering::SeqCst);
+        if !pending.is_empty() {
+            pending.clear();
+            let _ = self.shutdown.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// Release a configured or paused server without waiting for another RPC
+    /// response from a peer that may already be shutting down.
+    pub fn detach(&self, configuring: bool) {
+        self.interrupt();
+        if let Ok(mut writer) = self.writer.try_lock() {
+            let _ = writer.set_write_timeout(Some(Duration::from_millis(100)));
+            let mut send = |payload| {
+                let request = DebugRequest {
+                    sequence_number: self.next_seq.fetch_add(1, Ordering::SeqCst),
+                    payload: Some(payload),
+                };
+                let _ = write_delimited_message(&mut *writer, &request);
+            };
+            if configuring {
+                send(debug_request::Payload::StartDebugging(
+                    StartDebuggingRequest {},
+                ));
+            }
+            send(debug_request::Payload::ContinueExecution(
+                ContinueExecutionRequest::default(),
+            ));
+        }
+        self.close();
+    }
+
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        if let Ok(writer) = self.writer.lock() {
-            let _ = writer.shutdown(std::net::Shutdown::Both);
-        }
+        self.pending.lock().unwrap().clear();
+        let _ = self.shutdown.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+impl Drop for StarlarkDebugClient {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
