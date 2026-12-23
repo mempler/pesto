@@ -23,6 +23,7 @@ use pesto_syntax::ast::LogicOp;
 use pesto_syntax::ast::MemberOp;
 use pesto_syntax::ast::SyntaxNodePtr;
 use pesto_syntax::ast::UnaryOp;
+use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use smallvec::smallvec;
@@ -89,6 +90,15 @@ use crate::typeck::resolve_builtin_type_ref;
 use crate::typeck::resolve_builtin_type_ref_opt;
 use crate::typeck::resolve_type_ref;
 use crate::typeck::resolve_type_ref_opt;
+
+#[derive(Clone, Copy)]
+struct FlowReference<'a> {
+    cfg: &'a CodeFlowGraph,
+    file: File,
+    execution_scope: ExecutionScopeId,
+    name: &'a Name,
+    start_ty: &'a Ty,
+}
 
 impl TyContext<'_> {
     fn infer_all_exprs(&mut self, file: File) {
@@ -406,12 +416,22 @@ impl TyContext<'_> {
     pub fn diagnostics_for_file(&mut self, file: File) -> Vec<Diagnostic> {
         let module = module(self.db, file);
 
-        self.infer_all_exprs(file);
-        self.infer_all_params(file);
-        self.walk_stmts(file, &module.top_level);
+        // The inference context is reset on input changes. Within one revision,
+        // statement checks must run only once, just like expression inference.
+        // Keep diagnostics from already cached expressions and other files.
+        #[expect(
+            clippy::set_contains_or_insert,
+            reason = "only mark complete after all cancellable checks"
+        )]
+        if !self.cx.checked_files.contains(&file) {
+            self.infer_all_exprs(file);
+            self.infer_all_params(file);
+            self.walk_stmts(file, &module.top_level);
 
-        if !self.shared_state.options.allow_unused_definitions {
-            self.report_unused_definitions(file);
+            if !self.shared_state.options.allow_unused_definitions {
+                self.report_unused_definitions(file);
+            }
+            self.cx.checked_files.insert(file);
         }
 
         let line_index = line_index(self.db, file);
@@ -431,7 +451,7 @@ impl TyContext<'_> {
             .collect()
     }
 
-    fn unwind_if_cancelled(&self) {
+    pub(super) fn unwind_if_cancelled(&self) {
         if self.shared_state.cancelled.load() {
             TypecheckCancelled.throw();
         }
@@ -606,9 +626,7 @@ impl TyContext<'_> {
                             .and_then(|mut fields| {
                                 if matches!(receiver_ty.kind(), TyKind::Union(_)) {
                                     let matching: SmallVec<[Ty; 2]> = fields
-                                        .filter_map(|(f, ty)| {
-                                            (&f.name(db) == field).then_some(ty)
-                                        })
+                                        .filter_map(|(f, ty)| (&f.name(db) == field).then_some(ty))
                                         .collect();
                                     (!matching.is_empty()).then(|| Ty::union(matching.into_iter()))
                                 } else {
@@ -881,53 +899,49 @@ impl TyContext<'_> {
                                 resolve_type_ref_opt(self, hir_param.type_ref(), def.stmt());
 
                             match slot {
-                                Slot::Positional { provider } => {
-                                    match provider {
-                                        SlotProvider::Missing => {
-                                            if !hir_param.is_optional() {
-                                                let name = hir_param.name();
-                                                if !name.is_missing() {
-                                                    missing_params.push(name.clone());
-                                                }
+                                Slot::Positional { provider } => match provider {
+                                    SlotProvider::Missing => {
+                                        if !hir_param.is_optional() {
+                                            let name = hir_param.name();
+                                            if !name.is_missing() {
+                                                missing_params.push(name.clone());
                                             }
                                         }
-                                        SlotProvider::Single(arg_expr, index) => {
-                                            let ty = &arg_tys[*index];
-                                            if !assign_tys(db, ty, &param_ty) {
-                                                self.add_expr_diagnostic_error(file, *arg_expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), param_ty.display(self.db).alt()));
-                                            }
-                                        }
-                                        _ => {}
                                     }
-                                }
-                                Slot::Keyword { name, provider, .. } => {
-                                    match provider {
-                                        SlotProvider::Missing => {
-                                            if !hir_param.is_optional() {
-                                                let pname = hir_param.name();
-                                                if !pname.is_missing() {
-                                                    missing_params.push(pname.clone());
-                                                }
-                                            }
+                                    SlotProvider::Single(arg_expr, index) => {
+                                        let ty = &arg_tys[*index];
+                                        if !assign_tys(db, ty, &param_ty) {
+                                            self.add_expr_diagnostic_error(file, *arg_expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), param_ty.display(self.db).alt()));
                                         }
-                                        SlotProvider::Single(arg_expr, index) => {
-                                            let ty = &arg_tys[*index];
-                                            if !assign_tys(db, ty, &param_ty) {
-                                                self.add_expr_diagnostic_error(file, *arg_expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), param_ty.display(self.db).alt()));
-                                            }
-                                        }
-                                        SlotProvider::KwargsDict(kw_expr, index) => {
-                                            self.validate_kwargs_dict_keyword_slot(
-                                                file,
-                                                *kw_expr,
-                                                name,
-                                                &arg_tys[*index],
-                                                &param_ty,
-                                            );
-                                        }
-                                        SlotProvider::ArgsList(_, _) => {}
                                     }
-                                }
+                                    _ => {}
+                                },
+                                Slot::Keyword { name, provider, .. } => match provider {
+                                    SlotProvider::Missing => {
+                                        if !hir_param.is_optional() {
+                                            let pname = hir_param.name();
+                                            if !pname.is_missing() {
+                                                missing_params.push(pname.clone());
+                                            }
+                                        }
+                                    }
+                                    SlotProvider::Single(arg_expr, index) => {
+                                        let ty = &arg_tys[*index];
+                                        if !assign_tys(db, ty, &param_ty) {
+                                            self.add_expr_diagnostic_error(file, *arg_expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), param_ty.display(self.db).alt()));
+                                        }
+                                    }
+                                    SlotProvider::KwargsDict(kw_expr, index) => {
+                                        self.validate_kwargs_dict_keyword_slot(
+                                            file,
+                                            *kw_expr,
+                                            name,
+                                            &arg_tys[*index],
+                                            &param_ty,
+                                        );
+                                    }
+                                    SlotProvider::ArgsList(_, _) => {}
+                                },
                                 Slot::ArgsList { providers, .. } => {
                                     for provider in providers {
                                         if let SlotProvider::Single(arg_expr, index) = provider {
@@ -1046,29 +1060,27 @@ impl TyContext<'_> {
                             .substitute(&subst.args);
 
                             match slot {
-                                Slot::Positional { provider } => {
-                                    match provider {
-                                        SlotProvider::Missing => {
-                                            if !param.is_optional() {
-                                                self.add_expr_diagnostic_error(
-                                                    file,
-                                                    expr,
-                                                    format!(
-                                                        "Missing expected argument of type \"{}\"",
-                                                        param_ty.display(db).alt()
-                                                    ),
-                                                );
-                                            }
+                                Slot::Positional { provider } => match provider {
+                                    SlotProvider::Missing => {
+                                        if !param.is_optional() {
+                                            self.add_expr_diagnostic_error(
+                                                file,
+                                                expr,
+                                                format!(
+                                                    "Missing expected argument of type \"{}\"",
+                                                    param_ty.display(db).alt()
+                                                ),
+                                            );
                                         }
-                                        SlotProvider::Single(arg_expr, index) => {
-                                            let ty = &arg_tys[index];
-                                            if !assign_tys(db, ty, &param_ty) {
-                                                self.add_expr_diagnostic_error(file, arg_expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), param_ty.display(self.db).alt()));
-                                            }
-                                        }
-                                        _ => {}
                                     }
-                                }
+                                    SlotProvider::Single(arg_expr, index) => {
+                                        let ty = &arg_tys[index];
+                                        if !assign_tys(db, ty, &param_ty) {
+                                            self.add_expr_diagnostic_error(file, arg_expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), param_ty.display(self.db).alt()));
+                                        }
+                                    }
+                                    _ => {}
+                                },
                                 Slot::Keyword { name, provider, .. } => match provider {
                                     SlotProvider::Missing => {
                                         if !param.is_optional() {
@@ -1088,7 +1100,9 @@ impl TyContext<'_> {
                                             self.add_expr_diagnostic_error(file, arg_expr, format!("Argument of type \"{}\" cannot be assigned to parameter of type \"{}\"", ty.display(self.db).alt(), param_ty.display(self.db).alt()));
                                         }
                                         if let IntrinsicFunctionParam::Keyword {
-                                            name, deprecated, ..
+                                            name,
+                                            deprecated,
+                                            ..
                                         } = param
                                             && *deprecated
                                         {
@@ -1198,13 +1212,12 @@ impl TyContext<'_> {
                                     .iter()
                                     .zip(arg_tys.iter())
                                     .map(|(arg, ty)| match arg {
-                                        Argument::Keyword { expr, .. } => keyword_arg_name_ptr(
-                                            db, file, *expr,
-                                        )
-                                        .map_or_else(
-                                            || ty.clone(),
-                                            |src| with_attr_source(ty.clone(), src),
-                                        ),
+                                        Argument::Keyword { expr, .. } => {
+                                            keyword_arg_name_ptr(db, file, *expr).map_or_else(
+                                                || ty.clone(),
+                                                |src| with_attr_source(ty.clone(), src),
+                                            )
+                                        }
                                         _ => ty.clone(),
                                     })
                                     .collect();
@@ -2096,13 +2109,8 @@ impl TyContext<'_> {
         if !self.cx.source_assign_in_progress.insert(key) {
             return None;
         }
-        let target_ty = self.infer_source_expr_assign_inner(
-            file,
-            source,
-            expected_ty,
-            execution_scope,
-            target,
-        );
+        let target_ty =
+            self.infer_source_expr_assign_inner(file, source, expected_ty, execution_scope, target);
         self.cx.source_assign_in_progress.remove(&key);
         if self.cx.active_params.is_empty() && self.cx.flow_node_in_progress.is_empty() {
             self.cx.source_assign_done.insert(key);
@@ -2351,24 +2359,23 @@ impl TyContext<'_> {
                 // the code-flow analysis done below. NOTE: Even if the type has already been determined from the above
                 // logic (i.e. `known_ty` is `Some`), we still compute the effective type if only to infer types
                 // for the relevant assignment statements.
-                let effective_ty = if known_ty.is_some()
-                    && self.shared_state.options.use_code_flow_analysis
-                {
-                    // Avoid polluting reassigned parameter/known types with `expected_ty` before code-flow narrowing.
-                    Ty::union(var_defs.into_iter().map(|(file, expr, source)| {
-                        self.infer_assign(*file, expr, source, None, def_execution_scope)
-                    }))
-                } else {
-                    Ty::union(var_defs.into_iter().map(|(file, expr, source)| {
-                        self.infer_assign(
-                            *file,
-                            expr,
-                            source,
-                            known_ty.clone(),
-                            def_execution_scope,
-                        )
-                    }))
-                };
+                let effective_ty =
+                    if known_ty.is_some() && self.shared_state.options.use_code_flow_analysis {
+                        // Avoid polluting reassigned parameter/known types with `expected_ty` before code-flow narrowing.
+                        Ty::union(var_defs.into_iter().map(|(file, expr, source)| {
+                            self.infer_assign(*file, expr, source, None, def_execution_scope)
+                        }))
+                    } else {
+                        Ty::union(var_defs.into_iter().map(|(file, expr, source)| {
+                            self.infer_assign(
+                                *file,
+                                expr,
+                                source,
+                                known_ty.clone(),
+                                def_execution_scope,
+                            )
+                        }))
+                    };
 
                 if let Some(known) = known_ty {
                     if !self.shared_state.options.use_code_flow_analysis {
@@ -2440,20 +2447,34 @@ impl TyContext<'_> {
         let Some(start_node) = cfg.hir_to_flow_node.get(&usage) else {
             return Some(TyKind::Never.intern());
         };
-        self.infer_ref_from_flow_node(cfg, file, execution_scope, name, start_ty, *start_node)
+        let reference = FlowReference {
+            cfg,
+            file,
+            execution_scope,
+            name,
+            start_ty,
+        };
+        self.infer_ref_from_flow_node(reference, *start_node, &mut FxHashMap::default())
     }
 
     /// Returning `None` here means that code-flow analysis failed and that a fallback type should
     /// be returned instead.
     fn infer_ref_from_flow_node(
         &mut self,
-        cfg: &CodeFlowGraph,
-        file: File,
-        execution_scope: ExecutionScopeId,
-        name: &Name,
-        start_ty: &Ty,
+        reference: FlowReference<'_>,
         start_node: FlowNodeId,
+        provisional: &mut FxHashMap<FlowNodeId, Option<Ty>>,
     ) -> Option<Ty> {
+        let FlowReference {
+            cfg,
+            file,
+            execution_scope,
+            name,
+            start_ty,
+        } = reference;
+        if let Some(res) = provisional.get(&start_node) {
+            return res.clone();
+        }
         if let Some(res) =
             self.read_cached_ref_type_at_flow_node(file, execution_scope, name, start_node)
         {
@@ -2462,6 +2483,7 @@ impl TyContext<'_> {
 
         let mut curr_node_id = start_node;
         let res = 'outer: loop {
+            self.unwind_if_cancelled();
             let curr_node = &cfg.flow_nodes[curr_node_id];
             let curr_node_ty = match &curr_node {
                 FlowNode::Start => start_ty.clone(),
@@ -2509,22 +2531,13 @@ impl TyContext<'_> {
                         .unwrap_or_else(Ty::never);
 
                     if *is_aug_add {
-                        let prev_ty = self.infer_ref_from_flow_node(
-                            cfg,
-                            file,
-                            execution_scope,
-                            name,
-                            start_ty,
-                            *antecedent,
-                        );
+                        let prev_ty =
+                            self.infer_ref_from_flow_node(reference, *antecedent, provisional);
                         let combined = match prev_ty {
                             Some(prev)
                                 if !matches!(
                                     prev.kind(),
-                                    TyKind::Never
-                                        | TyKind::Unbound
-                                        | TyKind::Unknown
-                                        | TyKind::Any
+                                    TyKind::Never | TyKind::Unbound | TyKind::Unknown | TyKind::Any
                                 ) =>
                             {
                                 if matches!(rhs_ty.kind(), TyKind::Unknown | TyKind::Any) {
@@ -2553,14 +2566,7 @@ impl TyContext<'_> {
                 FlowNode::Branch { antecedents } => {
                     let mut antecedent_tys = Vec::with_capacity(antecedents.len());
                     for antecedent in antecedents {
-                        match self.infer_ref_from_flow_node(
-                            cfg,
-                            file,
-                            execution_scope,
-                            name,
-                            start_ty,
-                            *antecedent,
-                        ) {
+                        match self.infer_ref_from_flow_node(reference, *antecedent, provisional) {
                             Some(antecedent_ty) => {
                                 antecedent_tys.push(antecedent_ty);
                             }
@@ -2582,14 +2588,16 @@ impl TyContext<'_> {
                     if antecedents.is_empty() {
                         Ty::never()
                     } else {
-                        self.cx.flow_node_in_progress.insert(key.clone(), Ty::never());
+                        self.cx
+                            .flow_node_in_progress
+                            .insert(key.clone(), Ty::never());
+                        // Loop entry and back edges assume different provisional
+                        // types. Neither assumption is valid outside this loop.
+                        let mut loop_cache = FxHashMap::default();
                         let Some(entry_ty) = self.infer_ref_from_flow_node(
-                            cfg,
-                            file,
-                            execution_scope,
-                            name,
-                            start_ty,
+                            reference,
                             antecedents[0],
+                            &mut loop_cache,
                         ) else {
                             self.cx.flow_node_in_progress.remove(&key);
                             break 'outer None;
@@ -2598,17 +2606,15 @@ impl TyContext<'_> {
                             .flow_node_in_progress
                             .insert(key.clone(), entry_ty.clone());
 
+                        loop_cache.clear();
                         let mut antecedent_tys = Vec::with_capacity(antecedents.len());
                         antecedent_tys.push(entry_ty);
                         let mut failed = false;
                         for antecedent in &antecedents[1..] {
                             if let Some(antecedent_ty) = self.infer_ref_from_flow_node(
-                                cfg,
-                                file,
-                                execution_scope,
-                                name,
-                                start_ty,
+                                reference,
                                 *antecedent,
+                                &mut loop_cache,
                             ) {
                                 antecedent_tys.push(antecedent_ty);
                             } else {
@@ -2628,14 +2634,9 @@ impl TyContext<'_> {
                     is_true,
                     antecedent,
                 } => {
-                    let Some(base_ty) = self.infer_ref_from_flow_node(
-                        cfg,
-                        file,
-                        execution_scope,
-                        name,
-                        start_ty,
-                        *antecedent,
-                    ) else {
+                    let Some(base_ty) =
+                        self.infer_ref_from_flow_node(reference, *antecedent, provisional)
+                    else {
                         break 'outer None;
                     };
                     self.narrow_ty_by_condition(file, name, &base_ty, *expr, *is_true)
@@ -2660,27 +2661,18 @@ impl TyContext<'_> {
         {
             self.cache_ref_type_at_flow_node(file, execution_scope, name, start_node, res)
         } else {
+            // Different branches often share a predecessor. Memoize within
+            // this reference only: assignments and parameter inference can
+            // change its type before the next reference is evaluated.
+            provisional.insert(start_node, res.clone());
             res
         }
     }
 
     fn call_expr_returns_never(&mut self, file: File, expr: ExprId) -> bool {
-        let mod_info = module(self.db, file);
-        let Expr::Call { callee, .. } = &mod_info[expr] else {
-            return false;
-        };
-        if matches!(&mod_info[*callee], Expr::Dot { .. }) {
-            return false;
-        }
-        let callee_ty = self.infer_expr(file, *callee);
-        match callee_ty.kind() {
-            TyKind::IntrinsicFunction(func, _) => func.ret_ty(self.db) == Ty::never(),
-            TyKind::Function(def) => self.infer_func_ret_ty(def) == Ty::never(),
-            TyKind::BuiltinFunction(func) => {
-                resolve_builtin_type_ref(self.db, func.ret_type_ref(self.db)).0 == Ty::never()
-            }
-            _ => false,
-        }
+        #[cfg(test)]
+        super::tests::record_termination_visit();
+        super::termination::returns_never(self, file, expr)
     }
 
     fn strip_falsy_ty(&self, ty: &Ty) -> Ty {
@@ -2792,7 +2784,8 @@ impl TyContext<'_> {
                 literal: Literal::String(s),
             } => Some(s.value(self.db).to_string()),
             Expr::Call { callee, args } => {
-                let Expr::Name { name } = &file_module[Self::unwrap_paren_expr(file_module, *callee)]
+                let Expr::Name { name } =
+                    &file_module[Self::unwrap_paren_expr(file_module, *callee)]
                 else {
                     return None;
                 };
@@ -2833,11 +2826,7 @@ impl TyContext<'_> {
         }
     }
 
-    fn literal_expr_to_ty(
-        &self,
-        file_module: &crate::def::Module,
-        expr: ExprId,
-    ) -> Option<Ty> {
+    fn literal_expr_to_ty(&self, file_module: &crate::def::Module, expr: ExprId) -> Option<Ty> {
         let expr = Self::unwrap_paren_expr(file_module, expr);
         match &file_module[expr] {
             Expr::Literal {
@@ -2849,7 +2838,9 @@ impl TyContext<'_> {
             } => Some(TyKind::Bool(Some(*b)).intern()),
             Expr::Literal {
                 literal: Literal::Int(i),
-            } => i64::try_from(*i).ok().map(|v| TyKind::Int(Some(v)).intern()),
+            } => i64::try_from(*i)
+                .ok()
+                .map(|v| TyKind::Int(Some(v)).intern()),
             Expr::Literal {
                 literal: Literal::String(s),
             } => Some(TyKind::String(Some(*s)).intern()),
@@ -2869,7 +2860,11 @@ impl TyContext<'_> {
         }
     }
 
-    fn literal_string_expr(&self, file_module: &crate::def::Module, expr: ExprId) -> Option<String> {
+    fn literal_string_expr(
+        &self,
+        file_module: &crate::def::Module,
+        expr: ExprId,
+    ) -> Option<String> {
         match &file_module[Self::unwrap_paren_expr(file_module, expr)] {
             Expr::Literal {
                 literal: Literal::String(s),
@@ -3089,13 +3084,14 @@ impl TyContext<'_> {
             } => {
                 let effective_eq = (*op == CmpOp::Eq) == is_true;
                 // Handle `type(x) == "..."` / `type(x) == type(())` (either operand order).
-                let type_name_opt = if Self::expr_as_type_call_target(file_module, *lhs, target_name) {
-                    self.type_name_from_expr(file_module, *rhs)
-                } else if Self::expr_as_type_call_target(file_module, *rhs, target_name) {
-                    self.type_name_from_expr(file_module, *lhs)
-                } else {
-                    None
-                };
+                let type_name_opt =
+                    if Self::expr_as_type_call_target(file_module, *lhs, target_name) {
+                        self.type_name_from_expr(file_module, *rhs)
+                    } else if Self::expr_as_type_call_target(file_module, *rhs, target_name) {
+                        self.type_name_from_expr(file_module, *lhs)
+                    } else {
+                        None
+                    };
                 if let Some(type_name) = type_name_opt {
                     return self.narrow_ty_by_type_name(ty, &type_name, effective_eq);
                 }
@@ -3168,9 +3164,9 @@ impl TyContext<'_> {
                     if effective_in {
                         Ty::union(lit_tys.iter().map(|l| Self::narrow_ty_eq_literal(ty, l)))
                     } else {
-                        lit_tys.iter().fold(ty.clone(), |acc, l| {
-                            Self::narrow_ty_ne_literal(&acc, l)
-                        })
+                        lit_tys
+                            .iter()
+                            .fold(ty.clone(), |acc, l| Self::narrow_ty_ne_literal(&acc, l))
                     }
                 } else {
                     ty.clone()
@@ -3187,12 +3183,12 @@ impl TyContext<'_> {
         from_node: FlowNodeId,
         to_node: FlowNodeId,
     ) -> bool {
+        self.unwind_if_cancelled();
         if from_node == to_node {
             true
         } else {
             match &cfg.flow_nodes[from_node] {
-                FlowNode::Assign { antecedent, .. }
-                | FlowNode::Condition { antecedent, .. } => {
+                FlowNode::Assign { antecedent, .. } | FlowNode::Condition { antecedent, .. } => {
                     self.exists_flow_path(cfg, file, *antecedent, to_node)
                 }
                 FlowNode::Branch { antecedents } => antecedents
@@ -3295,15 +3291,14 @@ impl TyContext<'_> {
                             TyKind::Dict(k, v, _) if k.is_unknown() && v.is_unknown()
                         );
                     if is_empty_container {
-                        let active_param_in_same_scope =
-                            matches!(execution_scope, ExecutionScopeId::Def(def_stmt)
-                                if self.cx.active_params.iter().any(|ap| {
-                                    ap.file == file
-                                        && module(self.db, file)
-                                            .param_to_def_stmt
-                                            .get(&ap.param)
-                                            .is_some_and(|(s, _)| *s == def_stmt)
-                                }));
+                        let active_param_in_same_scope = matches!(execution_scope, ExecutionScopeId::Def(def_stmt)
+                        if self.cx.active_params.iter().any(|ap| {
+                            ap.file == file
+                                && module(self.db, file)
+                                    .param_to_def_stmt
+                                    .get(&ap.param)
+                                    .is_some_and(|(s, _)| *s == def_stmt)
+                        }));
                         if active_param_in_same_scope {
                             return (target == Some(expr)).then_some(source_ty);
                         }
@@ -3570,13 +3565,13 @@ impl TyContext<'_> {
                     stmts
                 } else {
                     self.cx.active_container_refinements.remove(&key);
-        self.cx.type_of_expr.remove(&key);
+                    self.cx.type_of_expr.remove(&key);
                     return source_ty;
                 }
             }
             ExecutionScopeId::Comp(_) | ExecutionScopeId::Lambda(_) => {
                 self.cx.active_container_refinements.remove(&key);
-        self.cx.type_of_expr.remove(&key);
+                self.cx.type_of_expr.remove(&key);
                 return source_ty;
             }
         };
@@ -3850,12 +3845,7 @@ impl TyContext<'_> {
         });
     }
 
-    fn infer_func_call_ret_ty(
-        &mut self,
-        def: &FunctionDef,
-        slots: &Slots,
-        arg_tys: &[Ty],
-    ) -> Ty {
+    fn infer_func_call_ret_ty(&mut self, def: &FunctionDef, slots: &Slots, arg_tys: &[Ty]) -> Ty {
         let base_ret_ty = self.infer_func_ret_ty(def);
         let FunctionDef::Def { stmt, func } = def else {
             return base_ret_ty;
@@ -3934,9 +3924,9 @@ impl TyContext<'_> {
             ..Default::default()
         };
         for (_, param_id, arg_ty) in &bound_params {
-            child_cx
-                .type_of_param
-                .insert(FileParamId::new(def_file, *param_id), arg_ty.clone());
+            let key = FileParamId::new(def_file, *param_id);
+            child_cx.type_of_param.insert(key, arg_ty.clone());
+            child_cx.specialized_params.push(key);
         }
 
         let mut child_tcx = TyContext {
@@ -4345,8 +4335,7 @@ impl TyContext<'_> {
                         && !kw_name.is_missing()
                     {
                         self.cx.active_params.insert(key);
-                        let result =
-                            self.infer_kwargs_dict_param(file, module, stmt_id, &kw_name);
+                        let result = self.infer_kwargs_dict_param(file, module, stmt_id, &kw_name);
                         self.cx.active_params.remove(&key);
                         result
                     } else {
@@ -4936,12 +4925,7 @@ impl TyContext<'_> {
                 if let Stmt::Def { stmts, .. } = &callee_mod[stmt.value] {
                     let body_keys = collect_kwargs_body_keys(self.db, callee_mod, stmts, &kw_name);
                     let mut inner_calls = Vec::new();
-                    collect_kwargs_forwarding_calls(
-                        callee_mod,
-                        stmts,
-                        &kw_name,
-                        &mut inner_calls,
-                    );
+                    collect_kwargs_forwarding_calls(callee_mod, stmts, &kw_name, &mut inner_calls);
                     for call in inner_calls {
                         if call.explicit_kws.contains(kw) && !body_keys.accessed_keys.contains(kw) {
                             continue;
@@ -6129,10 +6113,7 @@ impl TyContext<'_> {
                 } => {
                     if let Expr::Call { callee, args } = &module[*iterable]
                         && args.is_empty()
-                        && let Expr::Dot {
-                            expr: recv,
-                            field,
-                        } = &module[*callee]
+                        && let Expr::Dot { expr: recv, field } = &module[*callee]
                         && is_kwargs_name(*recv, module, aliases)
                     {
                         let val_target = match field.as_str() {
@@ -6140,8 +6121,9 @@ impl TyContext<'_> {
                                 Expr::Name { name } => Some(name.clone()),
                                 _ => None,
                             }),
-                            "items" => {
-                                targets.get(1).and_then(|t| match &module[*t] {
+                            "items" => targets
+                                .get(1)
+                                .and_then(|t| match &module[*t] {
                                     Expr::Name { name } => Some(name.clone()),
                                     _ => None,
                                 })
@@ -6155,8 +6137,7 @@ impl TyContext<'_> {
                                     } else {
                                         None
                                     }
-                                })
-                            }
+                                }),
                             _ => None,
                         };
                         if let Some(v_name) = val_target
@@ -6179,10 +6160,8 @@ impl TyContext<'_> {
                                 } = &module[*loop_stmt]
                                     && let Expr::Name { name: acc_name } = &module[*lhs]
                                     && is_name_expr(module, *rhs, &v_name)
-                                    && let Some(init_rhs) = stmts
-                                        .iter()
-                                        .take_while(|s| *s != stmt_id)
-                                        .find_map(|s| {
+                                    && let Some(init_rhs) =
+                                        stmts.iter().take_while(|s| *s != stmt_id).find_map(|s| {
                                             if let Stmt::Assign {
                                                 lhs: init_lhs,
                                                 rhs: init_rhs,
@@ -6272,9 +6251,8 @@ impl TyContext<'_> {
                                         literal_string_from_expr(self.db, module, *key_expr)
                                 {
                                     if let Some(Argument::Simple { expr: def_expr }) = args.get(1)
-                                        && !self.expr_references_active_param(
-                                            file, module, *def_expr,
-                                        )
+                                        && !self
+                                            .expr_references_active_param(file, module, *def_expr)
                                     {
                                         let def_ty = self.infer_expr(file, *def_expr).widen();
                                         if !matches!(def_ty.kind(), TyKind::None)
@@ -6334,9 +6312,8 @@ impl TyContext<'_> {
                                         expr: val_expr,
                                     } = arg
                                         && !name.is_missing()
-                                        && !self.expr_references_active_param(
-                                            file, module, *val_expr,
-                                        )
+                                        && !self
+                                            .expr_references_active_param(file, module, *val_expr)
                                     {
                                         let v_ty = self.infer_expr(file, *val_expr).widen();
                                         insert_known_key(
@@ -6375,7 +6352,8 @@ impl TyContext<'_> {
                                     if is_kwargs_name(*arg_expr, module, aliases) {
                                         forwarded_whole.push(ParamArgKey::Positional(pos_idx));
                                     } else if let Some(key) = kwargs_index_key(*arg_expr) {
-                                        forwarded_keys.push((ParamArgKey::Positional(pos_idx), key));
+                                        forwarded_keys
+                                            .push((ParamArgKey::Positional(pos_idx), key));
                                     }
                                 }
                                 pos_idx += 1;
@@ -6455,7 +6433,11 @@ impl TyContext<'_> {
                     );
                 }
             }
-            Expr::Binary { lhs, rhs, op: Some(op) } => {
+            Expr::Binary {
+                lhs,
+                rhs,
+                op: Some(op),
+            } => {
                 if let Some(key) = kwargs_index_key(*lhs)
                     && !self.expr_references_active_param(file, module, *rhs)
                 {
@@ -6792,15 +6774,15 @@ impl TyContext<'_> {
                 }
             }
             TyKind::Union(tys) => {
-                if tys.iter().any(|t| {
-                    matches!(
-                        t.kind(),
-                        TyKind::Unknown | TyKind::Any | TyKind::Unbound
-                    )
-                }) {
+                if tys
+                    .iter()
+                    .any(|t| matches!(t.kind(), TyKind::Unknown | TyKind::Any | TyKind::Unbound))
+                {
                     return;
                 }
-                let has_dict = tys.iter().any(|t| matches!(t.kind(), TyKind::Dict(_, _, _)));
+                let has_dict = tys
+                    .iter()
+                    .any(|t| matches!(t.kind(), TyKind::Dict(_, _, _)));
                 if !has_dict {
                     self.add_expr_diagnostic_error(
                         file,
@@ -6960,10 +6942,14 @@ impl TyContext<'_> {
         let db = self.db;
         let callee_file = def.func().file(db);
         let callee_mod = module(db, callee_file);
-        let def_kw_name = def.func().params(db).iter().find_map(|p| match &callee_mod[*p] {
-            Param::KwargsDict { name, .. } if !name.is_missing() => Some(name.clone()),
-            _ => None,
-        })?;
+        let def_kw_name = def
+            .func()
+            .params(db)
+            .iter()
+            .find_map(|p| match &callee_mod[*p] {
+                Param::KwargsDict { name, .. } if !name.is_missing() => Some(name.clone()),
+                _ => None,
+            })?;
         let Stmt::Def { stmts, .. } = &callee_mod[stmt.value] else {
             return None;
         };
@@ -6979,71 +6965,72 @@ impl TyContext<'_> {
                 continue;
             }
             let inner_ty = self.infer_expr(callee_file, call.callee);
-            let strict_ty = match inner_ty.kind() {
-                TyKind::Rule(rule) => rule
-                    .attrs(db)
-                    .find(|(n, _)| *n == kw_name)
-                    .map(|(_, a)| a.expected_ty(db)),
-                TyKind::Macro(makro) => makro
-                    .attrs()
-                    .find(|(n, _)| *n == kw_name)
-                    .map(|(_, a)| a.expected_ty(db)),
-                TyKind::Tag(tag) => tag
-                    .attrs
-                    .iter()
-                    .flat_map(|a| a.iter())
-                    .find(|d| d.name == *kw_name)
-                    .map(|d| d.attr.expected_ty(db)),
-                TyKind::BuiltinFunction(bf) => bf.params(db).iter().find_map(|p| match p {
-                    BuiltinFunctionParam::Simple { name, type_ref, .. } if name == kw_name => {
-                        let ty = resolve_builtin_type_ref(db, type_ref).0;
-                        is_concrete_ty(&ty).then_some(ty)
-                    }
-                    _ => None,
-                }),
-                TyKind::IntrinsicFunction(ifn, subst) => {
-                    ifn.params(db).iter().find_map(|p| match p {
-                        IntrinsicFunctionParam::Keyword { name, ty, .. } if name == kw_name => {
-                            let ty = ty.substitute(&subst.args);
+            let strict_ty =
+                match inner_ty.kind() {
+                    TyKind::Rule(rule) => rule
+                        .attrs(db)
+                        .find(|(n, _)| *n == kw_name)
+                        .map(|(_, a)| a.expected_ty(db)),
+                    TyKind::Macro(makro) => makro
+                        .attrs()
+                        .find(|(n, _)| *n == kw_name)
+                        .map(|(_, a)| a.expected_ty(db)),
+                    TyKind::Tag(tag) => tag
+                        .attrs
+                        .iter()
+                        .flat_map(|a| a.iter())
+                        .find(|d| d.name == *kw_name)
+                        .map(|d| d.attr.expected_ty(db)),
+                    TyKind::BuiltinFunction(bf) => bf.params(db).iter().find_map(|p| match p {
+                        BuiltinFunctionParam::Simple { name, type_ref, .. } if name == kw_name => {
+                            let ty = resolve_builtin_type_ref(db, type_ref).0;
                             is_concrete_ty(&ty).then_some(ty)
                         }
                         _ => None,
-                    })
-                }
-                TyKind::Function(inner_def) => {
-                    let inner_file = inner_def.func().file(db);
-                    let inner_mod = module(db, inner_file);
-                    let direct = inner_def.func().params(db).iter().find_map(|&pid| {
-                        match &inner_mod[pid] {
-                            Param::Simple {
-                                name,
-                                type_ref: Some(tr),
-                                ..
-                            } if name == kw_name => {
-                                let (ty, _) = resolve_type_ref(self, tr, inner_def.stmt());
+                    }),
+                    TyKind::IntrinsicFunction(ifn, subst) => {
+                        ifn.params(db).iter().find_map(|p| match p {
+                            IntrinsicFunctionParam::Keyword { name, ty, .. } if name == kw_name => {
+                                let ty = ty.substitute(&subst.args);
                                 is_concrete_ty(&ty).then_some(ty)
                             }
                             _ => None,
-                        }
-                    });
-                    direct.or_else(|| {
-                        let has_direct_param = inner_def.func().params(db).iter().any(|&pid| {
+                        })
+                    }
+                    TyKind::Function(inner_def) => {
+                        let inner_file = inner_def.func().file(db);
+                        let inner_mod = module(db, inner_file);
+                        let direct = inner_def.func().params(db).iter().find_map(|&pid| {
+                            match &inner_mod[pid] {
+                                Param::Simple {
+                                    name,
+                                    type_ref: Some(tr),
+                                    ..
+                                } if name == kw_name => {
+                                    let (ty, _) = resolve_type_ref(self, tr, inner_def.stmt());
+                                    is_concrete_ty(&ty).then_some(ty)
+                                }
+                                _ => None,
+                            }
+                        });
+                        direct.or_else(|| {
+                            let has_direct_param = inner_def.func().params(db).iter().any(|&pid| {
                             matches!(&inner_mod[pid], Param::Simple { name, .. } if name == kw_name)
                         });
-                        if has_direct_param {
-                            None
-                        } else {
-                            self.expected_strict_forwarded_kwarg_ty(
-                                inner_def,
-                                kw_name,
-                                depth + 1,
-                                visited_stmts,
-                            )
-                        }
-                    })
-                }
-                _ => None,
-            };
+                            if has_direct_param {
+                                None
+                            } else {
+                                self.expected_strict_forwarded_kwarg_ty(
+                                    inner_def,
+                                    kw_name,
+                                    depth + 1,
+                                    visited_stmts,
+                                )
+                            }
+                        })
+                    }
+                    _ => None,
+                };
             if let Some(ty) = strict_ty
                 && is_concrete_ty(&ty)
             {
@@ -7053,10 +7040,7 @@ impl TyContext<'_> {
         (!matched.is_empty()).then(|| Ty::union(matched.into_iter()))
     }
 
-    pub(crate) fn forwarded_kwargs_params(
-        &mut self,
-        def: &FunctionDef,
-    ) -> Vec<(crate::Param, Ty)> {
+    pub(crate) fn forwarded_kwargs_params(&mut self, def: &FunctionDef) -> Vec<(crate::Param, Ty)> {
         let mut out = Vec::new();
         let mut seen_names = FxHashSet::default();
         let mut visited_stmts = FxHashSet::default();
@@ -7147,10 +7131,15 @@ impl TyContext<'_> {
         let db = self.db;
         let file = def.func().file(db);
         let mod_info = module(db, file);
-        let Some(kw_name) = def.func().params(db).iter().find_map(|p| match &mod_info[*p] {
-            Param::KwargsDict { name, .. } if !name.is_missing() => Some(name.clone()),
-            _ => None,
-        }) else {
+        let Some(kw_name) = def
+            .func()
+            .params(db)
+            .iter()
+            .find_map(|p| match &mod_info[*p] {
+                Param::KwargsDict { name, .. } if !name.is_missing() => Some(name.clone()),
+                _ => None,
+            })
+        else {
             return;
         };
         let Stmt::Def { stmts, .. } = &mod_info[stmt.value] else {
@@ -7180,8 +7169,7 @@ impl TyContext<'_> {
                     let Some(name) = param.name(db).filter(|n| !n.is_missing()) else {
                         continue;
                     };
-                    if call.explicit_kws.contains(&name)
-                        && !body_keys.accessed_keys.contains(&name)
+                    if call.explicit_kws.contains(&name) && !body_keys.accessed_keys.contains(&name)
                     {
                         continue;
                     }
@@ -7248,10 +7236,15 @@ impl TyContext<'_> {
         let db = self.db;
         let file = def.func().file(db);
         let mod_info = module(db, file);
-        let Some(kw_name) = def.func().params(db).iter().find_map(|p| match &mod_info[*p] {
-            Param::KwargsDict { name, .. } if !name.is_missing() => Some(name.clone()),
-            _ => None,
-        }) else {
+        let Some(kw_name) = def
+            .func()
+            .params(db)
+            .iter()
+            .find_map(|p| match &mod_info[*p] {
+                Param::KwargsDict { name, .. } if !name.is_missing() => Some(name.clone()),
+                _ => None,
+            })
+        else {
             return;
         };
         let Stmt::Def { stmts, .. } = &mod_info[stmt.value] else {
@@ -7357,7 +7350,7 @@ fn with_attr_source(ty: Ty, source: InFile<SyntaxNodePtr>) -> Ty {
             Ty::union(tys.iter().map(|t| match t.kind() {
                 TyKind::Attribute(Some(attr)) => {
                     let mut attr = attr.clone();
-                    attr.source = Some(source.clone());
+                    attr.source = Some(source);
                     TyKind::Attribute(Some(attr)).intern()
                 }
                 _ => t.clone(),
@@ -8453,10 +8446,7 @@ fn refine_inner_with_outer(
             attach_none_if_needed(Ty::list(oe.clone()), nullable)
         }
         (TyKind::List(ie), TyKind::Union(variants))
-            if ie.is_unknown()
-                && variants
-                    .iter()
-                    .all(|v| matches!(v.kind(), TyKind::List(_))) =>
+            if ie.is_unknown() && variants.iter().all(|v| matches!(v.kind(), TyKind::List(_))) =>
         {
             let elems: Vec<Ty> = variants
                 .iter()

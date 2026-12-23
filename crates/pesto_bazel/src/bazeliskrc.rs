@@ -492,11 +492,8 @@ mod tests {
 
     #[test]
     fn parses_repo_bazeliskrc_cleanly() {
-        let contents = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.bazeliskrc"),
-        )
-        .unwrap();
-        let parsed = parse(&contents);
+        let contents = include_str!("../../../.bazeliskrc");
+        let parsed = parse(contents);
         assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
         assert_eq!(parsed.items.len(), 1);
         let BazeliskrcItem::Entry(entry) = &parsed.items[0] else {

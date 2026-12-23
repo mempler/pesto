@@ -13,13 +13,12 @@ import { queryBinaryVersion } from './binary.js';
 import { PestoClientManager } from './client.js';
 import { BazelPackageItem, BazelTargetItem, BazelTargetsProvider } from './targetsView.js';
 import {
-  executeBazelFetch,
-  executeBazelModTidy,
   executeBazelSubcommand,
+  executeBazelWorkspaceCommand,
   executePestoCheck,
   resolveTargetForCommand,
 } from './tasks.js';
-import { errorMessage, getWorkspaceFolderForUri, showNotification } from './util.js';
+import { errorMessage, resolveCommandOrigin, showNotification } from './util.js';
 import { PestoInspectionProvider } from './virtualDocs.js';
 
 interface LspLocation {
@@ -157,12 +156,12 @@ export function registerCommands(deps: CommandDependencies): vscode.Disposable[]
       await executeBazelSubcommand('run', arg, log);
     }),
 
-    vscode.commands.registerCommand('pesto.bazelModTidy', async () => {
-      await executeBazelModTidy(log);
+    vscode.commands.registerCommand('pesto.bazelModTidy', async (arg?: unknown) => {
+      await executeBazelWorkspaceCommand('mod', arg, log);
     }),
 
     vscode.commands.registerCommand('pesto.bazelFetch', async (arg?: unknown) => {
-      await executeBazelFetch(arg, log);
+      await executeBazelWorkspaceCommand('fetch', arg, log);
     }),
 
     vscode.commands.registerCommand('pesto.bazelDebug', async (arg?: unknown) => {
@@ -178,13 +177,12 @@ export function registerCommands(deps: CommandDependencies): vscode.Disposable[]
       if (!resolved) {
         return;
       }
-      const folder = resolved.folder ?? getWorkspaceFolderForUri();
-      await vscode.debug.startDebugging(folder, {
+      await vscode.debug.startDebugging(resolved.folder, {
         type: 'starlark',
         name: `Debug Starlark: ${resolved.target}`,
         request: 'launch',
         targets: [resolved.target],
-        cwd: folder?.uri.fsPath,
+        cwd: resolved.root,
         nobuild: true,
         resetAnalysis: true,
       });
@@ -203,22 +201,22 @@ export function registerCommands(deps: CommandDependencies): vscode.Disposable[]
         const uri =
           arg instanceof vscode.Uri ? arg : vscode.window.activeTextEditor?.document.uri;
         if (uri && uri.scheme === 'file') {
-          const folder = getWorkspaceFolderForUri(uri);
-          if (folder) {
+          const origin = await resolveCommandOrigin(uri);
+          if (origin) {
             const fileName = path.basename(uri.fsPath);
             if (isBuildFileName(fileName) && vscode.window.activeTextEditor?.document.uri.toString() === uri.toString()) {
               const editor = vscode.window.activeTextEditor;
               const targets = parseBuildFileTargets(editor.document.getText());
               const target = findTargetAtLine(targets, editor.selection.active.line);
               if (target) {
-                const pkg = computePackagePath(folder.uri.fsPath, path.dirname(uri.fsPath));
+                const pkg = computePackagePath(origin.root, path.dirname(uri.fsPath));
                 label = formatTargetLabel(pkg, target.name);
               }
             }
             if (!label) {
-              const buildDir = await findNearestBuildDir(uri.fsPath, folder.uri.fsPath);
+              const buildDir = await findNearestBuildDir(uri.fsPath, origin.root);
               if (buildDir) {
-                label = computeLabelForFile(folder.uri.fsPath, uri.fsPath, buildDir);
+                label = computeLabelForFile(origin.root, uri.fsPath, buildDir);
               }
             }
           }
@@ -248,8 +246,8 @@ export function registerCommands(deps: CommandDependencies): vscode.Disposable[]
       });
     }),
 
-    vscode.commands.registerCommand('pesto.runCheck', async () => {
-      await executePestoCheck(extensionContext.extensionPath, log);
+    vscode.commands.registerCommand('pesto.runCheck', async (arg?: unknown) => {
+      await executePestoCheck(extensionContext.extensionPath, arg, log);
     }),
   ];
 }

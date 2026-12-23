@@ -38,6 +38,7 @@ pub(crate) struct BuildFileTargets {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TargetRefKind {
     DeclarationName,
+    BareRelative,
     ColonRelative,
     ExplicitPackage { pkg: String },
     ImplicitPackage { pkg: String },
@@ -50,10 +51,15 @@ pub(crate) struct TargetReference {
     pub(crate) kind: TargetRefKind,
 }
 
-fn inner_string_range(tok: &ast::String, value: &str, offset: u32) -> TextRange {
-    let start = tok.syntax().text_range().start() + TextSize::from(offset);
-    let end = start + TextSize::from(value.len() as u32);
-    TextRange::new(start, end)
+fn inner_string_range(tok: &ast::String, offset: u32) -> TextRange {
+    // The opening delimiter can have an r prefix. Only the quotes are repeated
+    // at the end. Decoding escapes changes the byte length of the contents.
+    let quotes = if offset >= 3 { 3u32 } else { 1 };
+    let raw = tok.syntax().text_range();
+    TextRange::new(
+        raw.start() + TextSize::from(offset),
+        raw.end() - TextSize::from(quotes),
+    )
 }
 
 fn string_list_values(expr: &ast::Expression) -> Option<Vec<String>> {
@@ -154,7 +160,9 @@ pub(crate) fn targets_in_build_file(db: &Database, file_id: FileId) -> Option<Bu
         }
 
         if rule_kind == "exports_files" {
-            let mut visibility = None;
+            // Explicit exports are public unless this call specifies a visibility.
+            // package(default_visibility = ...) applies to rules, not these files.
+            let mut visibility = Some(vec!["//visibility:public".to_owned()]);
             let mut files_list: Option<ast::ListExpr> = None;
             let mut pos_idx = 0usize;
             for arg in args.arguments() {
@@ -164,6 +172,9 @@ pub(crate) fn targets_in_build_file(db: &Database, file_id: FileId) -> Option<Bu
                             && let Some(ast::Expression::List(list)) = s.expr()
                         {
                             files_list = Some(list);
+                        }
+                        if pos_idx == 1 {
+                            visibility = s.expr().as_ref().and_then(string_list_values);
                         }
                         pos_idx += 1;
                     }
@@ -197,7 +208,7 @@ pub(crate) fn targets_in_build_file(db: &Database, file_id: FileId) -> Option<Bu
                             name: val.to_string(),
                             rule_kind: "exports_files".to_string(),
                             call_range: call.syntax().text_range(),
-                            name_range: inner_string_range(&s, &val, offset),
+                            name_range: inner_string_range(&s, offset),
                             name_literal_range: s.syntax().text_range(),
                             visibility: visibility.clone(),
                             leading_doc: doc.clone(),
@@ -233,7 +244,7 @@ pub(crate) fn targets_in_build_file(db: &Database, file_id: FileId) -> Option<Bu
                     {
                         target_name = Some((
                             val.to_string(),
-                            inner_string_range(&s, &val, offset),
+                            inner_string_range(&s, offset),
                             s.syntax().text_range(),
                         ));
                     }
@@ -390,6 +401,136 @@ pub(crate) fn all_indexed_targets(db: &Database) -> Vec<BuildTargetInfo> {
     out
 }
 
+#[derive(PartialEq, Eq)]
+enum LabelPosition {
+    Label,
+    NonLabel,
+    Ambiguous,
+}
+
+// Only direct arguments and direct list elements can be rewritten on their own.
+// A string nested in a concatenation, a macro or a select() needs more context.
+fn label_position(
+    db: &Database,
+    file: pesto_common::File,
+    lit: &ast::LiteralExpr,
+) -> LabelPosition {
+    let Some(kw) = lit
+        .syntax()
+        .ancestors()
+        .find_map(ast::KeywordArgument::cast)
+    else {
+        return LabelPosition::Ambiguous;
+    };
+    let Some(name) = kw.name().and_then(|n| n.name()) else {
+        return LabelPosition::Ambiguous;
+    };
+    let direct = match kw.expr() {
+        Some(ast::Expression::Literal(item)) => item == *lit,
+        Some(ast::Expression::List(list)) => lit.syntax().parent().as_ref() == Some(list.syntax()),
+        _ => false,
+    };
+    if !direct {
+        return LabelPosition::Ambiguous;
+    }
+    let Some(call) = kw.syntax().ancestors().find_map(ast::CallExpr::cast) else {
+        return LabelPosition::Ambiguous;
+    };
+    if call.syntax().parent().and_then(ast::Module::cast).is_none() {
+        return LabelPosition::Ambiguous;
+    }
+    let Some(ast::Expression::Name(callee)) = call.callee() else {
+        return LabelPosition::Ambiguous;
+    };
+    if matches!(name.text(), "name" | "tags") {
+        return LabelPosition::NonLabel;
+    }
+
+    // A user-defined rule can legally have a string attribute called "data".
+    // Prefer its declared schema to conventions for native and well-known rules.
+    if let Some(func) = pesto_hir::Semantics::new(db).resolve_call_expr(file, &call) {
+        if let Some(label) = func.is_label_attribute(db, name.text()) {
+            return if label {
+                LabelPosition::Label
+            } else {
+                LabelPosition::NonLabel
+            };
+        }
+        if func.is_user_defined() || func.is_rule() || func.is_macro() {
+            return LabelPosition::Ambiguous;
+        }
+    }
+
+    let Some(rule) = callee.name() else {
+        return LabelPosition::Ambiguous;
+    };
+    match (rule.text(), name.text()) {
+        ("alias", "actual")
+        | ("test_suite", "tests")
+        | ("filegroup", "srcs" | "data")
+        | ("genrule", "srcs" | "tools")
+        | (
+            "cc_library" | "cc_binary" | "cc_test",
+            "srcs" | "deps" | "data" | "hdrs" | "textual_hdrs" | "implementation_deps",
+        )
+        | ("py_library" | "py_binary" | "py_test", "srcs" | "deps" | "data" | "main")
+        | (
+            "java_library" | "java_binary" | "java_test",
+            "srcs" | "deps" | "data" | "resources" | "runtime_deps" | "exports" | "plugins",
+        )
+        | (
+            "rust_library" | "rust_binary" | "rust_test" | "rust_proc_macro",
+            "srcs" | "deps" | "data" | "crate" | "crate_root" | "proc_macro_deps",
+        ) => LabelPosition::Label,
+        (_, "args" | "cmd" | "copts" | "linkopts" | "defines" | "features" | "deprecation") => {
+            LabelPosition::NonLabel
+        }
+        _ => LabelPosition::Ambiguous,
+    }
+}
+
+// These labels cannot be replaced by editing the entire string. Refuse an
+// incomplete rename until we can map the embedded label back to raw bytes.
+fn contains_indirect_reference(value: &str, package: &str, pkg: &str, name: &str) -> bool {
+    let matches_target = |label: &str| {
+        let local = label
+            .strip_prefix("@@")
+            .or_else(|| label.strip_prefix('@'))
+            .filter(|s| s.starts_with("//"))
+            .unwrap_or(label);
+        label_in_build(local, package).is_some_and(|(p, n)| p == pkg && n == name)
+    };
+    if value.starts_with('@') && matches_target(value) {
+        return true;
+    }
+    value.split("$(").skip(1).any(|part| {
+        let Some((args, _)) = part.split_once(')') else {
+            return false;
+        };
+        let mut words = args.split_whitespace();
+        matches!(
+            words.next(),
+            Some(
+                "location"
+                    | "locations"
+                    | "rootpath"
+                    | "rootpaths"
+                    | "execpath"
+                    | "execpaths"
+                    | "rlocationpath"
+                    | "rlocationpaths"
+            )
+        ) && words.any(matches_target)
+    })
+}
+
+fn label_in_build(value: &str, package: &str) -> Option<(String, String)> {
+    if !value.starts_with(['@', '/', ':']) && !value.is_empty() && !value.contains(':') {
+        return Some((package.to_owned(), value.to_owned()));
+    }
+    parse_workspace_label(value, package)
+}
+
 pub(crate) fn target_at_position(
     db: &Database,
     FilePosition { file_id, pos }: FilePosition,
@@ -407,30 +548,35 @@ pub(crate) fn target_at_position(
         return None;
     };
     let (value, offset) = str_tok.value_and_offset()?;
-    let inner_range = inner_string_range(&str_tok, &value, offset);
-    let current_pkg = db.resolve_build_file(file_id).unwrap_or_default();
+    let inner_range = inner_string_range(&str_tok, offset);
+    let current_pkg = db.resolve_build_file(file_id)?;
 
-    // Case 1: cursor is on `name = "<target>"` in a top-level BUILD target call.
-    if let Some(kw) = lit.syntax().parent().and_then(ast::KeywordArgument::cast)
-        && kw
-            .name()
-            .and_then(|n| n.name())
-            .is_some_and(|t| t.text() == "name")
-        && file.info(db)
-            == (FileInfo {
-                api_context: APIContext::Build,
-                is_external: false,
-            })
+    // Declarations must be the exact name literal of a top-level rule.
+    if file.api_context(db) == APIContext::Build
         && let Some(bf) = targets_in_build_file(db, file_id)
-        && bf.targets.iter().any(|t| t.name == value.as_ref())
+        && bf
+            .targets
+            .iter()
+            .any(|t| t.name_range == inner_range && t.rule_kind != "exports_files")
     {
         return Some((current_pkg, value.to_string(), inner_range));
     }
 
-    // Case 2: cursor is on a workspace label string literal referencing an indexed target.
-    let (pkg, name) = parse_workspace_label(&value, &current_pkg)?;
-    find_target_in_workspace(db, &pkg, &name)?;
-    Some((pkg, name, inner_range))
+    if file.api_context(db) != APIContext::Build
+        || file.info(db).is_external
+        || label_position(db, file, &lit) != LabelPosition::Label
+    {
+        return None;
+    }
+    let (pkg, name) = label_in_build(&value, &current_pkg)?;
+    let (target, _) = find_target_in_workspace(db, &pkg, &name)?;
+    (target.rule_kind != "exports_files").then_some((pkg, name, inner_range))
+}
+
+#[derive(Default)]
+struct ReferenceScan {
+    known: Vec<TargetReference>,
+    ambiguous: bool,
 }
 
 pub(crate) fn find_target_references(
@@ -438,8 +584,40 @@ pub(crate) fn find_target_references(
     target_pkg: &str,
     target_name: &str,
 ) -> Vec<TargetReference> {
+    scan_target_references(db, target_pkg, target_name).known
+}
+
+pub(crate) fn references_for_rename(
+    db: &Database,
+    pkg: &str,
+    name: &str,
+    new_name: &str,
+) -> Result<Vec<TargetReference>, String> {
+    if name != new_name && find_target_in_workspace(db, pkg, new_name).is_some() {
+        return Err(format!("Target //{pkg}:{new_name} already exists"));
+    }
+    let scan = scan_target_references(db, pkg, name);
+    if scan
+        .known
+        .iter()
+        .filter(|r| r.kind == TargetRefKind::DeclarationName)
+        .count()
+        != 1
+    {
+        return Err(format!("Expected one declaration for //{pkg}:{name}"));
+    }
+    if scan.ambiguous {
+        return Err(format!(
+            "Cannot safely classify every reference to //{pkg}:{name}"
+        ));
+    }
+    Ok(scan.known)
+}
+
+fn scan_target_references(db: &Database, target_pkg: &str, target_name: &str) -> ReferenceScan {
     let file_ids: Vec<FileId> = db.files.iter().map(|entry| *entry.key()).collect();
-    let mut refs = Vec::new();
+    let mut result = ReferenceScan::default();
+    let refs = &mut result.known;
 
     for fid in file_ids {
         let Some(file) = db.get_file(fid) else {
@@ -468,6 +646,7 @@ pub(crate) fn find_target_references(
         {
             for t in bf.targets {
                 if t.name == target_name {
+                    result.ambiguous |= t.rule_kind == "exports_files";
                     refs.push(TargetReference {
                         file_id: fid,
                         range: t.name_range,
@@ -488,16 +667,41 @@ pub(crate) fn find_target_references(
             let Some((val, offset)) = str_tok.value_and_offset() else {
                 continue;
             };
+            if val.contains(target_name)
+                && contains_indirect_reference(&val, &current_pkg, target_pkg, target_name)
+            {
+                result.ambiguous = true;
+                continue;
+            }
+            let bare = !val.starts_with([':', '/', '@']);
+            if bare && (!is_build || current_pkg != target_pkg || &*val != target_name) {
+                continue;
+            }
             if !is_build && !val.starts_with("//") {
                 continue;
             }
-            let Some((pkg, name)) = parse_workspace_label(&val, &current_pkg) else {
+            let Some((pkg, name)) = label_in_build(&val, &current_pkg) else {
                 continue;
             };
             if pkg != target_pkg || name != target_name {
                 continue;
             }
-            let kind = if val.starts_with(':') {
+            match label_position(db, file, &lit) {
+                LabelPosition::NonLabel => continue,
+                LabelPosition::Label if is_build => {}
+                _ => {
+                    // Plain text in a docstring is not evidence of a reference.
+                    result.ambiguous |= !bare
+                        || lit
+                            .syntax()
+                            .ancestors()
+                            .any(|n| ast::KeywordArgument::can_cast(n.kind()));
+                    continue;
+                }
+            }
+            let kind = if bare {
+                TargetRefKind::BareRelative
+            } else if val.starts_with(':') {
                 TargetRefKind::ColonRelative
             } else if val.contains(':') {
                 TargetRefKind::ExplicitPackage { pkg }
@@ -506,7 +710,7 @@ pub(crate) fn find_target_references(
             };
             refs.push(TargetReference {
                 file_id: fid,
-                range: inner_string_range(&str_tok, &val, offset),
+                range: inner_string_range(&str_tok, offset),
                 kind,
             });
         }
@@ -514,7 +718,7 @@ pub(crate) fn find_target_references(
 
     refs.sort_by_key(|r| (r.file_id, r.range.start(), r.range.end()));
     refs.dedup_by(|a, b| a.file_id == b.file_id && a.range == b.range);
-    refs
+    result
 }
 
 #[cfg(test)]
@@ -640,5 +844,35 @@ rust_binary(
                 == TargetRefKind::ExplicitPackage {
                     pkg: "lib".to_string()
                 }));
+    }
+
+    #[test]
+    fn exports_files_defaults_to_public_even_in_private_packages() {
+        let (mut analysis, loader) = Analysis::new_for_test();
+        let mut fixture = Fixture::new(&mut analysis.db);
+        let id = fixture.add_file_with_options(
+            &mut analysis.db,
+            "//pkg:BUILD.bazel",
+            r#"package(default_visibility = ["//visibility:private"])
+exports_files(["public.cfg"])
+exports_files(["private.cfg"], visibility = ["//visibility:private"])
+filegroup(name = "ordinary")
+"#,
+            FileInfo {
+                api_context: APIContext::Build,
+                is_external: false,
+            },
+        );
+        loader.add_files_from_fixture(&analysis.db, &fixture);
+        let bf = targets_in_build_file(&analysis.db, id).unwrap();
+        assert_eq!(bf.targets.len(), 3);
+        for target in &bf.targets {
+            let visibility = effective_visibility(target, &bf.default_visibility);
+            assert_eq!(
+                is_visible_to("pkg", visibility, "tools"),
+                target.name == "public.cfg",
+                "{target:?}"
+            );
+        }
     }
 }

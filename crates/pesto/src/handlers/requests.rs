@@ -1,9 +1,4 @@
-use std::io::Write;
-use std::process::Command;
-use std::process::Stdio;
-
 use anyhow::anyhow;
-use pesto_bazel::APIContext;
 use pesto_ide::CallHierarchyItem;
 use pesto_ide::CodeActionKind;
 use pesto_ide::CompletionItemKind;
@@ -17,6 +12,7 @@ use pesto_ide::FoldingRangeKind;
 use pesto_ide::InlayHintKind;
 use pesto_ide::SelectionRange;
 
+use crate::buildifier::BuildifierInput;
 use crate::convert;
 use crate::convert::path_buf_from_url;
 use crate::extensions::ShowHirParams;
@@ -109,10 +105,7 @@ fn goto_definition_impl(
 ) -> anyhow::Result<Option<lsp_types::GotoDefinitionResponse>> {
     let uri = &params.text_document_position_params.text_document.uri;
     if let Some(virtual_path) = snapshot.virtual_path_for_uri(uri) {
-        let Some(contents) = snapshot
-            .analysis_snapshot
-            .virtual_document(&virtual_path)?
-        else {
+        let Some(contents) = snapshot.analysis_snapshot.virtual_document(&virtual_path)? else {
             return Ok(None);
         };
         let line_index = pesto_syntax::LineIndex::new(&contents);
@@ -331,10 +324,7 @@ pub(crate) fn hover(
 ) -> anyhow::Result<Option<lsp_types::Hover>> {
     let uri = &params.text_document_position_params.text_document.uri;
     if let Some(virtual_path) = snapshot.virtual_path_for_uri(uri) {
-        let Some(contents) = snapshot
-            .analysis_snapshot
-            .virtual_document(&virtual_path)?
-        else {
+        let Some(contents) = snapshot.analysis_snapshot.virtual_document(&virtual_path)? else {
             return Ok(None);
         };
         let line_index = pesto_syntax::LineIndex::new(&contents);
@@ -438,10 +428,7 @@ pub(crate) fn document_symbols(
 ) -> anyhow::Result<Option<lsp_types::DocumentSymbolResponse>> {
     let uri = &params.text_document.uri;
     if let Some(virtual_path) = snapshot.virtual_path_for_uri(uri) {
-        let Some(contents) = snapshot
-            .analysis_snapshot
-            .virtual_document(&virtual_path)?
-        else {
+        let Some(contents) = snapshot.analysis_snapshot.virtual_document(&virtual_path)? else {
             return Ok(None);
         };
         let line_index = pesto_syntax::LineIndex::new(&contents);
@@ -579,14 +566,34 @@ pub(crate) fn rename(
     else {
         return Ok(None);
     };
+    let position = FilePosition { file_id, pos };
+    if snapshot.workspace_index_pending && snapshot.analysis_snapshot.is_target_rename(position)? {
+        return Err(anyhow!(
+            "Cannot rename a target while the workspace index is incomplete. Enable workspace indexing and wait for it to finish."
+        ));
+    }
     let edits = match snapshot
         .analysis_snapshot
-        .rename(FilePosition { file_id, pos }, &params.new_name)?
+        .rename(position, &params.new_name)?
     {
         Ok(Some(edits)) => edits,
         Ok(None) => return Ok(None),
         Err(msg) => return Err(anyhow!("{msg}")),
     };
+    // Closed files have no editor version to guard the edit. A filesystem
+    // notification may still be in flight, so verify their indexed text.
+    for (id, _) in &edits {
+        if !snapshot.open_versions.contains_key(id) {
+            let path = snapshot.document_manager.read().lookup_by_file_id(*id);
+            let current = std::fs::read_to_string(&path)?;
+            if snapshot.analysis_snapshot.file_contents(*id)? != Some(current.as_str()) {
+                return Err(anyhow!(
+                    "{} changed on disk. Refresh before renaming.",
+                    path.display()
+                ));
+            }
+        }
+    }
     Ok(Some(convert::lsp_workspace_edit_from_native(
         snapshot, edits,
     )?))
@@ -871,10 +878,7 @@ pub(crate) fn goto_type_definition(
 ) -> anyhow::Result<Option<lsp_types::GotoDefinitionResponse>> {
     let uri = &params.text_document_position_params.text_document.uri;
     if let Some(virtual_path) = snapshot.virtual_path_for_uri(uri) {
-        let Some(contents) = snapshot
-            .analysis_snapshot
-            .virtual_document(&virtual_path)?
-        else {
+        let Some(contents) = snapshot.analysis_snapshot.virtual_document(&virtual_path)? else {
             return Ok(None);
         };
         let line_index = pesto_syntax::LineIndex::new(&contents);
@@ -956,62 +960,17 @@ pub(crate) fn workspace_symbols(
 }
 
 pub(crate) fn formatting(
-    snapshot: &ServerSnapshot,
-    params: lsp_types::DocumentFormattingParams,
+    input: Option<BuildifierInput>,
 ) -> anyhow::Result<Option<Vec<lsp_types::TextEdit>>> {
-    if snapshot
-        .virtual_path_for_uri(&params.text_document.uri)
-        .is_some()
-    {
-        return Ok(None);
-    }
-    let path = path_buf_from_url(&params.text_document.uri)?;
-    let (file_id, contents, api_context) = {
-        let dm = snapshot.document_manager.read();
-        let Some(file_id) = dm.lookup_by_path_buf(&path) else {
-            return Ok(None);
-        };
-        let Some(doc) = dm.get(file_id) else {
-            return Ok(None);
-        };
-        let api_context = doc.info.api_context.clone();
-        (file_id, doc.contents.clone(), api_context)
-    };
-    let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
+    let Some(input) = input else {
         return Ok(None);
     };
-
-    let file_type = match api_context {
-        APIContext::Build => "build",
-        APIContext::Bzl | APIContext::Scl | APIContext::Prelude => "bzl",
-        APIContext::Module => "module",
-        APIContext::Workspace => "workspace",
-        APIContext::Bazelrc | APIContext::Bazeliskrc => return Ok(None),
-        _ => "default",
-    };
-
-    let buildifier_bin = snapshot
-        .config
-        .args
-        .buildifier_path
-        .as_deref()
-        .unwrap_or("buildifier");
-    let mut child = match Command::new(buildifier_bin)
-        .args(["-type", file_type, "-path", &path.to_string_lossy()])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
+    let output = match input.run(&[]) {
+        Ok(output) => output,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(contents.as_bytes());
-    }
-    let output = child.wait_with_output()?;
+    let contents = input.contents;
     if !output.status.success() {
         return Ok(None);
     }
@@ -1020,7 +979,8 @@ pub(crate) fn formatting(
         return Ok(Some(Vec::new()));
     }
     let end_offset = pesto_syntax::TextSize::from(contents.len() as u32);
-    let Some(end) = convert::lsp_position_from_text_size(end_offset, line_index) else {
+    let line_index = line_index::LineIndex::new(&contents);
+    let Some(end) = convert::lsp_position_from_text_size(end_offset, &line_index) else {
         return Ok(None);
     };
     Ok(Some(vec![lsp_types::TextEdit {

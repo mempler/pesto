@@ -1671,43 +1671,46 @@ impl CompletionContext {
                 .and_then(ast::CallExpr::cast)
                 .and_then(|expr| expr.callee())
                 .and_then(|expr| sema.type_of_expr(file, &expr))
-                .map_or_else(|| (Vec::new(), Vec::new()), |ty| {
-                    let mut seen: HashSet<String> = keyword_args.iter().cloned().collect();
-                    let direct_params = ty.params(db);
-                    let mut params = Vec::new();
-                    let mut kwarg_param_tys = Vec::new();
-                    for (param, param_ty) in direct_params {
-                        if param.is_kwargs_dict(db) {
-                            kwarg_param_tys.push(param_ty);
-                            continue;
+                .map_or_else(
+                    || (Vec::new(), Vec::new()),
+                    |ty| {
+                        let mut seen: HashSet<String> = keyword_args.iter().cloned().collect();
+                        let direct_params = ty.params(db);
+                        let mut params = Vec::new();
+                        let mut kwarg_param_tys = Vec::new();
+                        for (param, param_ty) in direct_params {
+                            if param.is_kwargs_dict(db) {
+                                kwarg_param_tys.push(param_ty);
+                                continue;
+                            }
+                            if let Some(name) = param.name(db)
+                                && !name.is_missing()
+                                && seen.insert(name.as_str().to_string())
+                            {
+                                params.push((param, param_ty));
+                            }
                         }
-                        if let Some(name) = param.name(db)
-                            && !name.is_missing()
-                            && seen.insert(name.as_str().to_string())
-                        {
-                            params.push((param, param_ty));
+                        for (param, param_ty) in ty.forwarded_kwargs_params(db) {
+                            if let Some(name) = param.name(db)
+                                && !name.is_missing()
+                                && seen.insert(name.as_str().to_string())
+                            {
+                                params.push((param, param_ty));
+                            }
                         }
-                    }
-                    for (param, param_ty) in ty.forwarded_kwargs_params(db) {
-                        if let Some(name) = param.name(db)
-                            && !name.is_missing()
-                            && seen.insert(name.as_str().to_string())
-                        {
-                            params.push((param, param_ty));
-                        }
-                    }
-                    let mut extra_kwarg_keys = Vec::new();
-                    for kw_ty in kwarg_param_tys {
-                        if let Some(keys) = kw_ty.known_keys_with_tys(db) {
-                            for (key, val_ty) in keys {
-                                if seen.insert(key.clone()) {
-                                    extra_kwarg_keys.push((key, val_ty));
+                        let mut extra_kwarg_keys = Vec::new();
+                        for kw_ty in kwarg_param_tys {
+                            if let Some(keys) = kw_ty.known_keys_with_tys(db) {
+                                for (key, val_ty) in keys {
+                                    if seen.insert(key.clone()) {
+                                        extra_kwarg_keys.push((key, val_ty));
+                                    }
                                 }
                             }
                         }
-                    }
-                    (params, extra_kwarg_keys)
-                });
+                        (params, extra_kwarg_keys)
+                    },
+                );
 
             let scope = sema.scope_for_offset(file, pos);
 

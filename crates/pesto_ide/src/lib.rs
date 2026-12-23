@@ -126,6 +126,14 @@ impl Database {
                 FileChange::Update { contents } => {
                     self.update_file(file_id, contents);
                 }
+                FileChange::Remove => {
+                    // Invalidate readers of the old Salsa input before forgetting its identity.
+                    self.update_file(file_id, String::new());
+                    self.files.remove(&file_id);
+                    if self.prelude_file == Some(file_id) {
+                        self.prelude_file = None;
+                    }
+                }
             }
         }
     }
@@ -268,6 +276,7 @@ impl pesto_hir::Db for Database {
 enum FileChange {
     Create { info: FileInfo, contents: String },
     Update { contents: String },
+    Remove,
 }
 
 /// A batch of changes to be applied to the database. For now, this consists simply of a map of changed file IDs to
@@ -278,6 +287,10 @@ pub struct Change {
 }
 
 impl Change {
+    pub fn remove_file(&mut self, file_id: FileId) {
+        self.changed_files.push((file_id, FileChange::Remove));
+    }
+
     pub fn create_file(&mut self, file_id: FileId, info: FileInfo, contents: String) {
         self.changed_files
             .push((file_id, FileChange::Create { info, contents }));
@@ -459,7 +472,10 @@ impl AnalysisSnapshot {
         self.query(|db| goto_definition::goto_definition(db, pos, skip_re_exports))
     }
 
-    pub fn goto_type_definition(&self, pos: FilePosition) -> Cancellable<Option<Vec<LocationLink>>> {
+    pub fn goto_type_definition(
+        &self,
+        pos: FilePosition,
+    ) -> Cancellable<Option<Vec<LocationLink>>> {
         self.query(|db| goto_type_definition::goto_type_definition(db, pos))
     }
 
@@ -508,6 +524,14 @@ impl AnalysisSnapshot {
 
     pub fn will_rename_files(&self, renames: Vec<(String, String)>) -> Cancellable<FileEdits> {
         self.query(|db| will_rename_files::will_rename_files(db, &renames))
+    }
+
+    pub fn is_target_rename(&self, pos: FilePosition) -> Cancellable<bool> {
+        self.query(|db| build_targets::target_at_position(db, pos).is_some())
+    }
+
+    pub fn file_contents(&self, id: FileId) -> Cancellable<Option<&str>> {
+        self.query(|db| db.get_file(id).map(|file| file.contents(db).as_str()))
     }
 
     pub fn prepare_rename(&self, pos: FilePosition) -> Cancellable<Option<(TextRange, String)>> {

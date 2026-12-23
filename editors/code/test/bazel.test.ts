@@ -58,6 +58,18 @@ describe('isBazelrcFileName & isBazeliskrcFileName', () => {
 });
 
 describe('parseBuildFileTargets', () => {
+  it('only advertises complete literal target names', () => {
+    const targets = parseBuildFileTargets([
+      'cc_test(name = "abc" + "_test")',
+      'cc_test(name = "%s" % suffix)',
+      'cc_test(name = "abc" if flag else "xyz")',
+      'cc_test(name = "complete" # trailing comment',
+      '  , srcs = [])',
+      'cc_test(name = "unfinished',
+    ].join('\n'));
+    assert.deepEqual(targets.map((target) => target.name), ['complete']);
+  });
+
   it('extracts top-level rules and ignores load/package/comments/nested calls', () => {
     const content = [
       'load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")',

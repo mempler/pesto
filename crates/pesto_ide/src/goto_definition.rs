@@ -190,7 +190,8 @@ impl<'a> GotoDefinitionHandler<'a> {
         } else if let Some(tags_dict) = ty.module_extension_tags_source(self.sema.db) {
             self.find_name_in_dict_expr(tags_dict)
         } else {
-            if let Some(InFile { file, value: ptr }) = ty.rule_attr_source(self.db, self.token.text())
+            if let Some(InFile { file, value: ptr }) =
+                ty.rule_attr_source(self.db, self.token.text())
             {
                 let range = ptr.text_range();
                 return Some(vec![LocationLink::Local {
@@ -244,9 +245,10 @@ impl<'a> GotoDefinitionHandler<'a> {
         let arg_name_text = arg_name.as_ref().map(SyntaxToken::text);
 
         let params = callable.params(self.sema.db);
-        if let Some((param, _)) = params.iter().find(|(param, _)| {
-            param.name(self.sema.db).as_ref().map(Name::as_str) == arg_name_text
-        }) {
+        if let Some((param, _)) = params
+            .iter()
+            .find(|(param, _)| param.name(self.sema.db).as_ref().map(Name::as_str) == arg_name_text)
+        {
             if let Some(InFile { file, value: ptr }) = param.syntax_node_ptr(self.sema.db) {
                 let range = ptr.text_range();
                 return Some(vec![LocationLink::Local {
@@ -296,9 +298,7 @@ impl<'a> GotoDefinitionHandler<'a> {
         if let Some((param, _)) = callable
             .forwarded_kwargs_params(self.sema.db)
             .into_iter()
-            .find(|(param, _)| {
-                param.name(self.sema.db).as_ref().map(Name::as_str) == arg_name_text
-            })
+            .find(|(param, _)| param.name(self.sema.db).as_ref().map(Name::as_str) == arg_name_text)
         {
             if let Some(InFile { file, value: ptr }) = param.syntax_node_ptr(self.sema.db) {
                 let range = ptr.text_range();
@@ -373,11 +373,7 @@ impl<'a> GotoDefinitionHandler<'a> {
         let target = self
             .sema
             .resolve_builtin_type_or_provider_target(self.token.text())?;
-        crate::builtin_stubs::resolve_builtin_target(
-            self.db,
-            target,
-            Some(self.token.text_range()),
-        )
+        crate::builtin_stubs::resolve_builtin_target(self.db, target, Some(self.token.text_range()))
     }
 
     fn handle_load_module(&self, load_module: ast::LoadModule) -> Option<Vec<LocationLink>> {
@@ -1668,7 +1664,12 @@ ext = module_extension(
         }
     }
 
-    fn assert_virtual_goto(src: &str, api_context: APIContext, expected_path: &str, expected_sel: &str) {
+    fn assert_virtual_goto(
+        src: &str,
+        api_context: APIContext,
+        expected_path: &str,
+        expected_sel: &str,
+    ) {
         let (mut analysis, _) = Analysis::new_for_test();
         let mut fixture = Fixture::new(&mut analysis.db);
         // Set builtins AFTER `Fixture::new`, which otherwise overwrites them with minimal defaults.
@@ -1709,26 +1710,101 @@ ext = module_extension(
 
     #[test]
     fn test_builtin_globals_intrinsics_and_namespaces() {
-        assert_virtual_goto("ru$0le(implementation = lambda c: None)", APIContext::Bzl, "globals/bzl.bzl", "rule");
-        assert_virtual_goto("gl$0ob([\"*.rs\"])", APIContext::Build, "globals/bzl.bzl", "glob");
-        assert_virtual_goto("bazel_$0dep(name = \"foo\", version = \"1.0\")", APIContext::Module, "globals/module_bazel.bzl", "bazel_dep");
-        assert_virtual_goto("re$0po(default_visibility = [])", APIContext::Repo, "globals/repo.bzl", "repo");
-        assert_virtual_goto("l$0en([1, 2])", APIContext::Bzl, "globals/intrinsics.bzl", "len");
-        assert_virtual_goto("so$0rted([1, 2])", APIContext::Bzl, "globals/intrinsics.bzl", "sorted");
-        assert_virtual_goto("at$0tr.string()", APIContext::Bzl, "types/attr.bzl", "# Builtin Bazel type: attr");
+        assert_virtual_goto(
+            "ru$0le(implementation = lambda c: None)",
+            APIContext::Bzl,
+            "globals/bzl.bzl",
+            "rule",
+        );
+        assert_virtual_goto(
+            "gl$0ob([\"*.rs\"])",
+            APIContext::Build,
+            "globals/bzl.bzl",
+            "glob",
+        );
+        assert_virtual_goto(
+            "bazel_$0dep(name = \"foo\", version = \"1.0\")",
+            APIContext::Module,
+            "globals/module_bazel.bzl",
+            "bazel_dep",
+        );
+        assert_virtual_goto(
+            "re$0po(default_visibility = [])",
+            APIContext::Repo,
+            "globals/repo.bzl",
+            "repo",
+        );
+        assert_virtual_goto(
+            "l$0en([1, 2])",
+            APIContext::Bzl,
+            "globals/intrinsics.bzl",
+            "len",
+        );
+        assert_virtual_goto(
+            "so$0rted([1, 2])",
+            APIContext::Bzl,
+            "globals/intrinsics.bzl",
+            "sorted",
+        );
+        assert_virtual_goto(
+            "at$0tr.string()",
+            APIContext::Bzl,
+            "types/attr.bzl",
+            "# Builtin Bazel type: attr",
+        );
     }
 
     #[test]
     fn test_builtin_members_and_intrinsic_methods() {
-        assert_virtual_goto("attr.str$0ing()", APIContext::Bzl, "types/attr.bzl", "string");
-        assert_virtual_goto("def f(c: ctx):\n    c.act$0ions", APIContext::Bzl, "types/ctx.bzl", "actions");
-        assert_virtual_goto("def f(c: ctx):\n    c.actions.r$0un(outputs = [])", APIContext::Bzl, "types/actions.bzl", "run");
-        assert_virtual_goto("def f(fl: File):\n    fl.pa$0th", APIContext::Bzl, "types/File.bzl", "path");
-        assert_virtual_goto("def f(info: DefaultInfo):\n    info.fi$0les", APIContext::Bzl, "providers/DefaultInfo.bzl", "files");
-        assert_virtual_goto("\"a\".sp$0lit(\",\")", APIContext::Bzl, "types/string.bzl", "split");
-        assert_virtual_goto("[].app$0end(1)", APIContext::Bzl, "types/list.bzl", "append");
+        assert_virtual_goto(
+            "attr.str$0ing()",
+            APIContext::Bzl,
+            "types/attr.bzl",
+            "string",
+        );
+        assert_virtual_goto(
+            "def f(c: ctx):\n    c.act$0ions",
+            APIContext::Bzl,
+            "types/ctx.bzl",
+            "actions",
+        );
+        assert_virtual_goto(
+            "def f(c: ctx):\n    c.actions.r$0un(outputs = [])",
+            APIContext::Bzl,
+            "types/actions.bzl",
+            "run",
+        );
+        assert_virtual_goto(
+            "def f(fl: File):\n    fl.pa$0th",
+            APIContext::Bzl,
+            "types/File.bzl",
+            "path",
+        );
+        assert_virtual_goto(
+            "def f(info: DefaultInfo):\n    info.fi$0les",
+            APIContext::Bzl,
+            "providers/DefaultInfo.bzl",
+            "files",
+        );
+        assert_virtual_goto(
+            "\"a\".sp$0lit(\",\")",
+            APIContext::Bzl,
+            "types/string.bzl",
+            "split",
+        );
+        assert_virtual_goto(
+            "[].app$0end(1)",
+            APIContext::Bzl,
+            "types/list.bzl",
+            "append",
+        );
         assert_virtual_goto("{}.g$0et(\"k\")", APIContext::Bzl, "types/dict.bzl", "get");
-        assert_virtual_goto("depset([]).to_$0list()", APIContext::Bzl, "types/depset.bzl", "to_list");
+        assert_virtual_goto(
+            "depset([]).to_$0list()",
+            APIContext::Bzl,
+            "types/depset.bzl",
+            "to_list",
+        );
     }
 
     #[test]

@@ -540,7 +540,10 @@ fn emit_function(stub: &mut RenderedStub, func: &BuiltinFuncInfo, symbol_key: &s
             if !param.orig_name.is_empty() {
                 stub.params.insert(
                     (func.name.clone(), param.orig_name.clone()),
-                    (TextRange::new(p_start, p_end), TextRange::new(pn_start, pn_end)),
+                    (
+                        TextRange::new(p_start, p_end),
+                        TextRange::new(pn_start, pn_end),
+                    ),
                 );
             }
         }
@@ -557,7 +560,10 @@ fn emit_function(stub: &mut RenderedStub, func: &BuiltinFuncInfo, symbol_key: &s
             if !param.orig_name.is_empty() {
                 stub.params.insert(
                     (func.name.clone(), param.orig_name.clone()),
-                    (TextRange::new(p_start, p_end), TextRange::new(pn_start, pn_end)),
+                    (
+                        TextRange::new(p_start, p_end),
+                        TextRange::new(pn_start, pn_end),
+                    ),
                 );
             }
             stub.push_str(",\n");
@@ -914,10 +920,7 @@ fn render_bazeliskrc_options() -> RenderedStub {
         let line_start = stub.offset();
         stub.push_str(spec.key);
         let key_end = stub.offset();
-        let example_val = spec
-            .example
-            .split_once('=')
-            .map_or("", |(_, v)| v);
+        let example_val = spec.example.split_once('=').map_or("", |(_, v)| v);
         let _ = writeln!(stub.contents, "={example_val}");
         let line_end = stub.offset();
         stub.symbols.insert(
@@ -1090,10 +1093,7 @@ pub(crate) fn resolve_bazelrc_command(
     }])
 }
 
-pub(crate) fn resolve_bazelrc_directive(
-    kind: ImportKind,
-    origin: TextRange,
-) -> Vec<LocationLink> {
+pub(crate) fn resolve_bazelrc_directive(kind: ImportKind, origin: TextRange) -> Vec<LocationLink> {
     let stub = render_bazelrc_directives();
     let (target_range, target_selection_range) = stub.range_for_symbol(Some(kind.as_str()));
     vec![LocationLink::Virtual {
@@ -1179,11 +1179,7 @@ pub(crate) fn virtual_goto_definition(
 }
 
 #[expect(clippy::case_sensitive_file_extension_comparisons)]
-pub(crate) fn virtual_hover(
-    db: &Database,
-    virtual_path: &str,
-    pos: TextSize,
-) -> Option<Hover> {
+pub(crate) fn virtual_hover(db: &Database, virtual_path: &str, pos: TextSize) -> Option<Hover> {
     if !virtual_path.ends_with(".bzl") {
         return None;
     }
@@ -1430,7 +1426,11 @@ mod tests {
             default_value: Some("fastbuild".to_string()),
             option_expansions: vec![],
             type_converter: Some("fastbuild|dbg|opt".to_string()),
-            enum_values: vec!["fastbuild".to_string(), "dbg".to_string(), "opt".to_string()],
+            enum_values: vec![
+                "fastbuild".to_string(),
+                "dbg".to_string(),
+                "opt".to_string(),
+            ],
         }]));
         analysis
     }
@@ -1473,7 +1473,9 @@ mod tests {
 
         let flag = render_virtual_document(db, "bazelrc/flags/compilation_mode.bazelrc").unwrap();
         assert!(flag.contains("build --compilation_mode=fastbuild"));
-        assert!(flag.contains("https://bazel.build/reference/command-line-reference#flag--compilation_mode"));
+        assert!(flag.contains(
+            "https://bazel.build/reference/command-line-reference#flag--compilation_mode"
+        ));
 
         let cmd = render_virtual_document(db, "bazelrc/commands/build.bazelrc").unwrap();
         assert!(cmd.contains("--compilation_mode"));
@@ -1485,7 +1487,8 @@ mod tests {
         let bzlisk = render_virtual_document(db, BAZELISKRC_OPTIONS_PATH).unwrap();
         assert!(bzlisk.contains("USE_BAZEL_VERSION="));
 
-        let links = resolve_bazelrc_directive(ImportKind::TryImport, TextRange::empty(TextSize::from(0)));
+        let links =
+            resolve_bazelrc_directive(ImportKind::TryImport, TextRange::empty(TextSize::from(0)));
         assert_eq!(links.len(), 1);
     }
 
@@ -1496,15 +1499,23 @@ mod tests {
 
         let ctx_stub = render_virtual_document(db, "types/ctx.bzl").unwrap();
         let actions_ty_offset = ctx_stub.find(": actions").unwrap() + 3;
-        let links = virtual_goto_definition(db, "types/ctx.bzl", TextSize::from(actions_ty_offset as u32))
-            .expect("expected goto_def on actions type");
+        let links = virtual_goto_definition(
+            db,
+            "types/ctx.bzl",
+            TextSize::from(actions_ty_offset as u32),
+        )
+        .expect("expected goto_def on actions type");
         assert!(matches!(
             &links[0],
             LocationLink::Virtual { virtual_path, .. } if virtual_path == "types/actions.bzl"
         ));
 
-        let hover = virtual_hover(db, "types/ctx.bzl", TextSize::from(actions_ty_offset as u32))
-            .expect("expected hover on actions type");
+        let hover = virtual_hover(
+            db,
+            "types/ctx.bzl",
+            TextSize::from(actions_ty_offset as u32),
+        )
+        .expect("expected hover on actions type");
         assert!(hover.contents.value.contains("(type) actions"));
 
         let syms = virtual_document_symbols(db, "types/actions.bzl").unwrap();

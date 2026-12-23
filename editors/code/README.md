@@ -81,6 +81,17 @@ Default editor indentation for `[starlark]` is set to 4 spaces.
 
 ## Debugging & Tasks
 
+Explorer, target tree and CodeLens actions use the selected resource. Palette
+commands use the active document and ask you to choose a workspace when the
+origin is ambiguous. Cancelling leaves all workspaces untouched.
+
+Labels and default working directories use the nearest Bazel root, even when
+you open a subfolder in VS Code. For example, opening `editors/code` inside
+Pesto keeps the target label `//editors/code:bundle`. **Run Pesto Check**
+checks the Bazel root with the selected folder's `pesto.bazelPath`.
+Settings and `${workspaceFolder}` still refer to the VS Code folder. An
+explicit `cwd` in a task or debug configuration overrides the default.
+
 ### `launch.json` (Starlark DAP)
 
 ```json

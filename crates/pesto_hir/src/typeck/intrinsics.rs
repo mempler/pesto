@@ -146,40 +146,38 @@ where
                     ty.clone(),
                 );
             }
-            Argument::Simple { .. } | Argument::UnpackedDict { .. } => {
-                match ty.kind() {
-                    TyKind::Dict(dk, dv, lit) => {
-                        let has_known = lit.as_ref().is_some_and(|l| !l.known_keys.is_empty());
-                        if let Some(lit) = lit {
-                            for (k, v) in &lit.known_keys {
-                                insert_or_replace(*k, v.clone());
-                            }
+            Argument::Simple { .. } | Argument::UnpackedDict { .. } => match ty.kind() {
+                TyKind::Dict(dk, dv, lit) => {
+                    let has_known = lit.as_ref().is_some_and(|l| !l.known_keys.is_empty());
+                    if let Some(lit) = lit {
+                        for (k, v) in &lit.known_keys {
+                            insert_or_replace(*k, v.clone());
                         }
-                        if !has_known {
-                            let is_unpacked = matches!(arg, Argument::UnpackedDict { .. });
-                            if is_unpacked {
-                                if !dk.is_unknown() || !dv.is_unknown() {
-                                    extra_key_tys.push(Ty::string());
-                                    if !dv.is_unknown() {
-                                        extra_val_tys.push(dv.clone().normalize());
-                                    }
-                                }
-                            } else {
-                                if !dk.is_unknown() {
-                                    extra_key_tys.push(dk.clone().normalize());
-                                }
+                    }
+                    if !has_known {
+                        let is_unpacked = matches!(arg, Argument::UnpackedDict { .. });
+                        if is_unpacked {
+                            if !dk.is_unknown() || !dv.is_unknown() {
+                                extra_key_tys.push(Ty::string());
                                 if !dv.is_unknown() {
                                     extra_val_tys.push(dv.clone().normalize());
                                 }
                             }
+                        } else {
+                            if !dk.is_unknown() {
+                                extra_key_tys.push(dk.clone().normalize());
+                            }
+                            if !dv.is_unknown() {
+                                extra_val_tys.push(dv.clone().normalize());
+                            }
                         }
                     }
-                    _ if matches!(arg, Argument::Simple { .. }) => {
-                        collect_dict_pair_tys(ty, &mut extra_key_tys, &mut extra_val_tys);
-                    }
-                    _ => {}
                 }
-            }
+                _ if matches!(arg, Argument::Simple { .. }) => {
+                    collect_dict_pair_tys(ty, &mut extra_key_tys, &mut extra_val_tys);
+                }
+                _ => {}
+            },
             Argument::UnpackedList { .. } => {}
         }
     }
@@ -342,7 +340,10 @@ impl IntrinsicFunction {
                         if matches!(ty.kind(), TyKind::Tuple(TupleVariants::Simple(_))) {
                             Some(ty.clone())
                         } else {
-                            Some(TyKind::Tuple(TupleVariants::Variable(iterable_elem_ty(ty))).intern())
+                            Some(
+                                TyKind::Tuple(TupleVariants::Variable(iterable_elem_ty(ty)))
+                                    .intern(),
+                            )
                         }
                     }
                 }

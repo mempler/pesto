@@ -52,8 +52,7 @@ impl CodeFlowGraphPrettyCtx<'_> {
             wln!(&mut self.result, "{}data: {:?}", self.indent, flow_node);
             w!(&mut self.result, "{}antecedents: [", self.indent);
             match flow_node {
-                FlowNode::Assign { antecedent, .. }
-                | FlowNode::Condition { antecedent, .. } => {
+                FlowNode::Assign { antecedent, .. } | FlowNode::Condition { antecedent, .. } => {
                     self.result
                         .push_str(&Self::format_flow_node_id(*antecedent));
                 }

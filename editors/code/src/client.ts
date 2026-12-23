@@ -12,10 +12,11 @@ import {
   State,
   Trace,
 } from 'vscode-languageclient/node';
-import { BazelWorkspaceMode, detectWorkspaceMode } from './bazel.js';
+import { BazelWorkspaceMode, detectWorkspaceMode, findNearestBazelRoot } from './bazel.js';
 import { BinaryResolutionResult, queryBinaryVersion, resolveServerBinary } from './binary.js';
 import { buildServerArgs, SERVER_RESTART_SETTINGS, ServerTraceLevel } from './config.js';
 import { StatusController } from './status.js';
+import { provideCodeLenses } from './tasks.js';
 import {
   errorMessage,
   findBazelWorkspaceFolders,
@@ -249,11 +250,12 @@ export class PestoClientManager implements vscode.Disposable {
     }
 
     const config = readPestoConfig(folder);
+    const root = folder ? await findNearestBazelRoot(folder.uri.fsPath) ?? folder.uri.fsPath : undefined;
     const args = buildServerArgs(config.server, folder?.uri.fsPath);
     const executable: Executable = {
       command: resolution.path,
       args,
-      options: folder ? { cwd: folder.uri.fsPath } : undefined,
+      options: root ? { cwd: root } : undefined,
     };
     const serverOptions: ServerOptions = {
       run: executable,
@@ -282,6 +284,7 @@ export class PestoClientManager implements vscode.Disposable {
     const clientOptions: LanguageClientOptions = {
       documentSelector,
       workspaceFolder: folder,
+      middleware: { provideCodeLenses },
       outputChannel: this.log,
       traceOutputChannel: this.log,
       errorHandler: new PestoErrorHandler(this.log, this.status, label),
@@ -300,7 +303,7 @@ export class PestoClientManager implements vscode.Disposable {
       clientOptions,
     );
 
-    const workspaceMode = folder ? await detectWorkspaceMode(folder.uri.fsPath) : undefined;
+    const workspaceMode = root ? await detectWorkspaceMode(root) : undefined;
 
     const disposables: vscode.Disposable[] = [watcher];
     disposables.push(

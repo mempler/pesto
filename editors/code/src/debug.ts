@@ -1,27 +1,50 @@
+import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { computePackagePath, formatTargetLabel, isBuildFileName, parseBuildFileTargets } from './bazel.js';
+import {
+  computePackagePath,
+  findNearestBazelRootSync,
+  findTargetAtLine,
+  formatTargetLabel,
+  isBuildFileName,
+  parseBuildFileTargets,
+} from './bazel.js';
 import { resolveServerBinary } from './binary.js';
 import { buildDapArgs, expandPathVariables } from './config.js';
 import { StatusController } from './status.js';
 import { resolveTargetForCommand } from './tasks.js';
-import { getWorkspaceFolderForUri, readPestoConfig, showNotification } from './util.js';
+import { readPestoConfig, resolveCommandOrigin, showNotification } from './util.js';
 
 export const STARLARK_DEBUG_TYPE = 'starlark';
+
+function activeEditorIn(folder: vscode.WorkspaceFolder): vscode.TextEditor | undefined {
+  const active = vscode.window.activeTextEditor;
+  if (!active || active.document.uri.scheme !== 'file') {
+    return undefined;
+  }
+  const owner = vscode.workspace.getWorkspaceFolder(active.document.uri);
+  return owner?.uri.toString() === folder.uri.toString() ? active : undefined;
+}
 
 export class StarlarkDebugConfigurationProvider implements vscode.DebugConfigurationProvider {
   provideDebugConfigurations(folder: vscode.WorkspaceFolder | undefined): vscode.DebugConfiguration[] {
     let defaultTargets = ['//...'];
-    const editor = vscode.window.activeTextEditor;
-    if (editor && folder && editor.document.uri.scheme === 'file') {
-      const fileName = editor.document.uri.fsPath.split(/[\\/]/).pop() ?? '';
-      if (isBuildFileName(fileName)) {
+    let cwd = '${workspaceFolder}';
+    if (folder) {
+      const editor = activeEditorIn(folder);
+      const file = editor?.document.uri.fsPath;
+      const root = findNearestBazelRootSync(file ?? folder.uri.fsPath) ?? folder.uri.fsPath;
+      const relativeRoot = path.relative(folder.uri.fsPath, root);
+      if (relativeRoot) {
+        cwd += '/' + relativeRoot.split(path.sep).join('/');
+      }
+      if (editor && file && isBuildFileName(path.basename(file))) {
         const targets = parseBuildFileTargets(editor.document.getText());
-        if (targets[0]) {
-          const pkg = computePackagePath(
-            folder.uri.fsPath,
-            vscode.Uri.joinPath(editor.document.uri, '..').fsPath,
-          );
-          defaultTargets = [formatTargetLabel(pkg, targets[0].name)];
+        const target = findTargetAtLine(targets, editor.selection.active.line);
+        if (target) {
+          const pkg = computePackagePath(root, path.dirname(file));
+          defaultTargets = [formatTargetLabel(pkg, target.name)];
+        } else {
+          defaultTargets = [];
         }
       }
     }
@@ -32,7 +55,7 @@ export class StarlarkDebugConfigurationProvider implements vscode.DebugConfigura
         request: 'launch',
         name: 'Debug Bazel Starlark',
         targets: defaultTargets,
-        cwd: '${workspaceFolder}',
+        cwd,
         nobuild: true,
         resetAnalysis: true,
       },
@@ -50,9 +73,6 @@ export class StarlarkDebugConfigurationProvider implements vscode.DebugConfigura
     folder: vscode.WorkspaceFolder | undefined,
     config: vscode.DebugConfiguration,
   ): Promise<vscode.DebugConfiguration | undefined> {
-    const resolvedFolder = folder ?? getWorkspaceFolderForUri();
-    const pestoConfig = readPestoConfig(resolvedFolder);
-
     if (!config.type && !config.request && !config.name) {
       config.type = STARLARK_DEBUG_TYPE;
       config.name = 'Debug Bazel Starlark';
@@ -63,24 +83,29 @@ export class StarlarkDebugConfigurationProvider implements vscode.DebugConfigura
       const hasTargets =
         (Array.isArray(config.targets) && config.targets.length > 0) ||
         (typeof config.target === 'string' && config.target.trim().length > 0);
-      if (!hasTargets) {
-        const picked = await resolveTargetForCommand(
-          undefined,
-          'all',
-          'Enter the Bazel target to debug (e.g. //pkg:target)',
-        );
-        if (!picked) {
-          return undefined;
-        }
-        config.targets = [picked.target];
+      const scope = folder ? { workspaceFolder: folder } : undefined;
+      const resource = folder ? activeEditorIn(folder)?.document.uri ?? scope : undefined;
+      const origin = hasTargets
+        ? await resolveCommandOrigin(scope)
+        : await resolveTargetForCommand(
+            resource, 'all', 'Enter the Bazel target to debug (e.g. //pkg:target)',
+          );
+      if (!origin) {
+        return undefined;
       }
-      if (!config.cwd && resolvedFolder) {
-        config.cwd = resolvedFolder.uri.fsPath;
+      if ('target' in origin) {
+        config.targets = [origin.target];
       }
+      if (!folder) {
+        // Keep a palette selection stable through adapter creation.
+        config.__pestoFolder = origin.folder.uri.toString();
+      }
+      config.cwd ??= origin.root;
+      const pestoConfig = readPestoConfig(origin.folder);
       if (!config.bazelPath && pestoConfig.server.bazelPath) {
         config.bazelPath = expandPathVariables(
           pestoConfig.server.bazelPath,
-          resolvedFolder?.uri.fsPath,
+          origin.folder.uri.fsPath,
         );
       }
       if (config.nobuild === undefined) {
@@ -108,7 +133,12 @@ export function createDebugAdapterDescriptorFactory(
         throw new Error(msg);
       }
 
-      const folder = session.workspaceFolder ?? getWorkspaceFolderForUri();
+      const folder = session.workspaceFolder ?? vscode.workspace.workspaceFolders?.find(
+        (candidate) => candidate.uri.toString() === session.configuration.__pestoFolder,
+      );
+      if (!folder && session.configuration.__pestoFolder) {
+        throw new Error('The selected workspace folder is no longer open.');
+      }
       const config = readPestoConfig(folder);
       const binary = resolveServerBinary({
         extensionPath,

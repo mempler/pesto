@@ -21,7 +21,6 @@ use pesto_common::FileId;
 use pesto_common::FileInfo;
 use pesto_common::Severity;
 use pesto_ide::Analysis;
-use pesto_ide::AnalysisSnapshot;
 use pesto_ide::Change;
 use walkdir::DirEntry;
 use walkdir::WalkDir;
@@ -256,15 +255,14 @@ impl Checker {
     }
 
     fn report_diagnostics_for_file(
-        snapshot: &AnalysisSnapshot,
-        file_id: FileId,
+        diagnostics: &[Diagnostic],
         metadata: &FileMetadata,
         num_errors: &mut usize,
         num_warnings: &mut usize,
         num_infos: &mut usize,
-    ) -> anyhow::Result<()> {
+    ) {
         let renderer = Renderer::styled();
-        for diagnostic in snapshot.diagnostics(file_id)? {
+        for diagnostic in diagnostics {
             match diagnostic.severity {
                 Severity::Info => *num_infos += 1,
                 Severity::Warning => *num_warnings += 1,
@@ -272,22 +270,32 @@ impl Checker {
             }
             anstream::print!(
                 "{}\n\n",
-                renderer.render(&[diagnostic_to_message(&diagnostic, metadata)])
+                renderer.render(&[diagnostic_to_message(diagnostic, metadata)])
             );
         }
-        Ok(())
     }
 
-    fn prefetch_external_repos(&mut self) -> anyhow::Result<()> {
+    // Only discard a pass if fetching dependencies invalidated its results.
+    fn collect_diagnostics(&mut self) -> anyhow::Result<Vec<(FileId, Vec<Diagnostic>)>> {
         const MAX_PREFETCH_PASSES: usize = 4;
         let mut fetched_repos = HashSet::new();
-
-        for _ in 0..MAX_PREFETCH_PASSES {
+        let mut files = self.files.keys().copied().collect::<Vec<_>>();
+        files.sort_unstable();
+        let mut remaining = if self.no_fetch {
+            0
+        } else {
+            MAX_PREFETCH_PASSES
+        };
+        loop {
             let snapshot = self.analysis.snapshot();
-            for &file_id in self.files.keys() {
-                let _ = snapshot.diagnostics(file_id)?;
+            let mut diagnostics = Vec::with_capacity(files.len());
+            for &file_id in &files {
+                diagnostics.push((file_id, snapshot.diagnostics(file_id)?));
             }
             drop(snapshot);
+            if remaining == 0 {
+                return Ok(diagnostics);
+            }
 
             let mut to_fetch = Vec::new();
             while let Ok(task) = self.fetch_repo_receiver.try_recv() {
@@ -298,8 +306,9 @@ impl Checker {
                 }
             }
             if to_fetch.is_empty() {
-                break;
+                return Ok(diagnostics);
             }
+            remaining -= 1;
             if self.bzlmod_enabled {
                 let _ = self.bazel_client.fetch_repos(&to_fetch);
             } else {
@@ -310,14 +319,10 @@ impl Checker {
             self.loader.clear_load_cache();
             self.analysis.invalidate_type_inference();
         }
-        Ok(())
     }
 
     fn report_diagnostics(&mut self) -> anyhow::Result<()> {
-        if !self.no_fetch {
-            self.prefetch_external_repos()?;
-        }
-        let snapshot = self.analysis.snapshot();
+        let diagnostics = self.collect_diagnostics()?;
         let mut num_errors = 0;
         let mut num_warnings = 0;
         let mut num_infos = 0;
@@ -335,18 +340,14 @@ impl Checker {
             num_warnings += 1;
         }
 
-        let mut files = self.files.iter().collect::<Vec<_>>();
-        files.sort_by_key(|(file_id, _)| **file_id);
-
-        for (file_id, metadata) in files {
+        for (file_id, diagnostics) in diagnostics {
             Self::report_diagnostics_for_file(
-                &snapshot,
-                *file_id,
-                metadata,
+                &diagnostics,
+                &self.files[&file_id],
                 &mut num_errors,
                 &mut num_warnings,
                 &mut num_infos,
-            )?;
+            );
         }
 
         if num_errors > 0 {

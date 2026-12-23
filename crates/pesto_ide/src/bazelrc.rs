@@ -10,12 +10,13 @@ use pesto_bazel::APIContext;
 use pesto_bazel::bazel_flags::BazelFlag;
 use pesto_bazel::bazel_flags::FlagCatalog;
 use pesto_bazel::bazel_flags::PLATFORM_CONFIGS;
+use pesto_bazel::bazelrc::BazelrcArg;
 use pesto_bazel::bazelrc::BazelrcArgKind;
 use pesto_bazel::bazelrc::BazelrcFile;
 use pesto_bazel::bazelrc::BazelrcItem;
 use pesto_bazel::bazelrc::ImportKind;
 use pesto_bazel::bazelrc::Span;
-use pesto_bazel::bazelrc::parse;
+use pesto_bazel::bazelrc::parse_with_catalog;
 use pesto_bazel::bazelrc::resolve_import_path;
 use pesto_common::Db as _;
 use pesto_common::Diagnostic;
@@ -125,7 +126,7 @@ fn collect_rc_graph(db: &Database, root_file_id: FileId) -> RcGraph {
     let Some(root_file) = db.get_file(root_file_id) else {
         return graph;
     };
-    let root_parsed = parse(root_file.contents(db));
+    let root_parsed = parse_with_catalog(root_file.contents(db), &db.flag_catalog);
     visit_parsed(
         db,
         &root_parsed,
@@ -185,7 +186,7 @@ fn visit_parsed(
                     continue;
                 }
                 if let Some((imp_fid, contents)) = read_rc_source(db, &resolved) {
-                    let sub_parsed = parse(&contents);
+                    let sub_parsed = parse_with_catalog(&contents, &db.flag_catalog);
                     visit_parsed(db, &sub_parsed, imp_fid, Some(&resolved), visited, graph);
                 } else if imp.kind == ImportKind::TryImport {
                     graph.has_missing_try_import = true;
@@ -275,11 +276,32 @@ fn is_bazel_label_like(s: &str) -> bool {
     s.starts_with("//") || s.starts_with('@')
 }
 
+// A token like -O1 looks like a short flag until the option catalog tells us
+// that the preceding flag takes an argument. Keep its original source span.
+fn flag_argument<'a>(
+    args: &'a [BazelrcArg],
+    idx: &mut usize,
+    inline: Option<&'a str>,
+    span: Option<Span>,
+    required: bool,
+) -> (Option<&'a str>, Option<Span>) {
+    if inline.is_some() || !required {
+        return (inline, span);
+    }
+    if let Some(next) = args.get(*idx + 1)
+        && matches!(next.kind, BazelrcArgKind::Value)
+    {
+        *idx += 1;
+        return (Some(&next.unquoted), Some(next.span));
+    }
+    (None, None)
+}
+
 pub(crate) fn diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnostic> {
     let Some(file) = db.get_file(file_id) else {
         return Vec::new();
     };
-    let parsed = parse(file.contents(db));
+    let parsed = parse_with_catalog(file.contents(db), &db.flag_catalog);
     let catalog = &db.flag_catalog;
     let ws_root = db.loader.workspace_root();
     let cur_path = db.loader.file_path(file_id);
@@ -387,17 +409,13 @@ pub(crate) fn diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnostic> {
                                         tags: None,
                                     });
                                 }
-                                let (eff_val, eff_val_span) = if let Some(v) = value.as_deref() {
-                                    (Some(v), *value_span)
-                                } else if flag.requires_value
-                                    && let Some(next) = line.args.get(idx + 1)
-                                    && matches!(next.kind, BazelrcArgKind::Value)
-                                {
-                                    idx += 1;
-                                    (Some(next.unquoted.as_str()), Some(next.span))
-                                } else {
-                                    (None, None)
-                                };
+                                let (eff_val, eff_val_span) = flag_argument(
+                                    &line.args,
+                                    &mut idx,
+                                    value.as_deref(),
+                                    *value_span,
+                                    flag.requires_value,
+                                );
                                 if flag.requires_value && eff_val.is_none() {
                                     diags.push(Diagnostic {
                                         message: format!(
@@ -413,7 +431,7 @@ pub(crate) fn diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnostic> {
                                     });
                                 } else if !flag.enum_values.is_empty()
                                     && let (Some(v), Some(v_span)) = (eff_val, eff_val_span)
-                                    && !flag.enum_values.iter().any(|ev| ev == v)
+                                    && !flag.enum_values.iter().any(|ev| ev.eq_ignore_ascii_case(v))
                                 {
                                     diags.push(Diagnostic {
                                         message: format!(
@@ -520,18 +538,13 @@ pub(crate) fn diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnostic> {
                                 });
                             }
 
-                            let (eff_val, eff_val_span) = if let Some(v) = value.as_deref() {
-                                (Some(v), *value_span)
-                            } else if !matched.negated
-                                && flag.requires_value
-                                && let Some(next) = line.args.get(idx + 1)
-                                && matches!(next.kind, BazelrcArgKind::Value)
-                            {
-                                idx += 1;
-                                (Some(next.unquoted.as_str()), Some(next.span))
-                            } else {
-                                (None, None)
-                            };
+                            let (eff_val, eff_val_span) = flag_argument(
+                                &line.args,
+                                &mut idx,
+                                value.as_deref(),
+                                *value_span,
+                                !matched.negated && flag.requires_value,
+                            );
 
                             if !matched.negated && flag.requires_value && eff_val.is_none() {
                                 diags.push(Diagnostic {
@@ -548,7 +561,7 @@ pub(crate) fn diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnostic> {
                             if !matched.negated
                                 && !flag.enum_values.is_empty()
                                 && let (Some(v), Some(v_span)) = (eff_val, eff_val_span)
-                                && !flag.enum_values.iter().any(|ev| ev == v)
+                                && !flag.enum_values.iter().any(|ev| ev.eq_ignore_ascii_case(v))
                             {
                                 diags.push(Diagnostic {
                                     message: format!(
@@ -666,7 +679,7 @@ pub(crate) fn completions(
             for name in &graph.defined_config_names {
                 names.insert(name.clone(), "Defined config");
             }
-            let parsed = parse(contents);
+            let parsed = parse_with_catalog(contents, &db.flag_catalog);
             for (name, _) in parsed.referenced_configs() {
                 names.entry(name.to_string()).or_insert("Referenced config");
             }
@@ -1099,7 +1112,7 @@ fn add_import_path_completions(
 
 pub(crate) fn hover(db: &Database, pos: FilePosition) -> Option<Hover> {
     let file = db.get_file(pos.file_id)?;
-    let parsed = parse(file.contents(db));
+    let parsed = parse_with_catalog(file.contents(db), &db.flag_catalog);
     let offset: usize = pos.pos.into();
     let catalog = &db.flag_catalog;
     let ws_root = db.loader.workspace_root();
@@ -1184,13 +1197,15 @@ pub(crate) fn hover(db: &Database, pos: FilePosition) -> Option<Hover> {
                     }
                     match &arg.kind {
                         BazelrcArgKind::LongFlag {
-                            name, value_span, ..
+                            name,
+                            value,
+                            value_span,
+                            ..
                         } => {
                             if name == "config"
-                                && let Some(v_span) = value_span
+                                && let (Some(cfg), Some(v_span)) = (value.as_deref(), value_span)
                                 && v_span.contains_inclusive(offset)
                             {
-                                let cfg = &file.contents(db)[v_span.start..v_span.end];
                                 let graph = collect_rc_graph(db, pos.file_id);
                                 let defs: Vec<&str> = graph
                                     .defined_configs
@@ -1240,8 +1255,9 @@ pub(crate) fn hover(db: &Database, pos: FilePosition) -> Option<Hover> {
                         }
                         BazelrcArgKind::Value => {
                             if idx > 0
-                                && let BazelrcArgKind::LongFlag { name, .. } =
-                                    &line.args[idx - 1].kind
+                                && let BazelrcArgKind::LongFlag {
+                                    name, value: None, ..
+                                } = &line.args[idx - 1].kind
                                 && name == "config"
                             {
                                 let graph = collect_rc_graph(db, pos.file_id);
@@ -1272,7 +1288,7 @@ pub(crate) fn hover(db: &Database, pos: FilePosition) -> Option<Hover> {
 
 pub(crate) fn goto_definition(db: &Database, pos: FilePosition) -> Option<Vec<LocationLink>> {
     let file = db.get_file(pos.file_id)?;
-    let parsed = parse(file.contents(db));
+    let parsed = parse_with_catalog(file.contents(db), &db.flag_catalog);
     let offset: usize = pos.pos.into();
     let ws_root = db.loader.workspace_root();
     let cur_path = db.loader.file_path(pos.file_id);
@@ -1374,8 +1390,9 @@ pub(crate) fn goto_definition(db: &Database, pos: FilePosition) -> Option<Vec<Lo
                         }
                         BazelrcArgKind::Value => {
                             if idx > 0
-                                && let BazelrcArgKind::LongFlag { name, .. } =
-                                    &line.args[idx - 1].kind
+                                && let BazelrcArgKind::LongFlag {
+                                    name, value: None, ..
+                                } = &line.args[idx - 1].kind
                                 && name == "config"
                             {
                                 return Some(config_def_links(
@@ -1394,7 +1411,7 @@ pub(crate) fn goto_definition(db: &Database, pos: FilePosition) -> Option<Vec<Lo
                                 );
                             }
                         }
-                        _ => {}
+                        BazelrcArgKind::DoubleDash => {}
                     }
                 }
             }
@@ -1461,7 +1478,7 @@ fn resolve_label_link(
 
 pub(crate) fn document_links(db: &Database, file_id: FileId) -> Option<Vec<DocumentLink>> {
     let file = db.get_file(file_id)?;
-    let parsed = parse(file.contents(db));
+    let parsed = parse_with_catalog(file.contents(db), &db.flag_catalog);
     let ws_root = db.loader.workspace_root();
     let cur_path = db.loader.file_path(file_id);
     let cur_dir = cur_path.as_deref().and_then(Path::parent);
@@ -1532,7 +1549,7 @@ pub(crate) fn document_links(db: &Database, file_id: FileId) -> Option<Vec<Docum
 
 pub(crate) fn document_symbols(db: &Database, file_id: FileId) -> Option<Vec<DocumentSymbol>> {
     let file = db.get_file(file_id)?;
-    let parsed = parse(file.contents(db));
+    let parsed = parse_with_catalog(file.contents(db), &db.flag_catalog);
     let mut symbols = Vec::new();
     let mut groups: BTreeMap<String, (TextRange, Vec<DocumentSymbol>)> = BTreeMap::new();
 
@@ -1597,44 +1614,12 @@ pub(crate) fn document_symbols(db: &Database, file_id: FileId) -> Option<Vec<Doc
     Some(symbols)
 }
 
-fn config_at_offset(parsed: &BazelrcFile, offset: usize) -> Option<(String, Span, bool)> {
-    for item in &parsed.items {
-        let BazelrcItem::OptionLine(line) = item else {
-            continue;
-        };
-        if let (Some(cfg), Some(cfg_span)) = (&line.config, line.config_span)
-            && cfg_span.contains_inclusive(offset)
-        {
-            return Some((cfg.clone(), cfg_span, true));
-        }
-        let mut idx = 0;
-        while idx < line.args.len() {
-            let arg = &line.args[idx];
-            if let BazelrcArgKind::LongFlag {
-                name,
-                value,
-                value_span,
-                ..
-            } = &arg.kind
-                && name == "config"
-            {
-                if let (Some(val), Some(val_span)) = (value.as_deref(), *value_span) {
-                    if val_span.contains_inclusive(offset) {
-                        return Some((val.to_string(), val_span, false));
-                    }
-                } else if let Some(next) = line.args.get(idx + 1)
-                    && matches!(next.kind, BazelrcArgKind::Value)
-                {
-                    if next.span.contains_inclusive(offset) {
-                        return Some((next.unquoted.clone(), next.span, false));
-                    }
-                    idx += 1;
-                }
-            }
-            idx += 1;
-        }
-    }
-    None
+fn config_at_offset(parsed: &BazelrcFile, offset: usize) -> Option<(&str, Span)> {
+    parsed
+        .defined_configs()
+        .into_iter()
+        .chain(parsed.referenced_configs())
+        .find(|(_, span)| span.contains_inclusive(offset))
 }
 
 fn collect_config_occurrences(
@@ -1649,7 +1634,7 @@ fn collect_config_occurrences(
         if file.api_context(db) != APIContext::Bazelrc {
             continue;
         }
-        let parsed = parse(file.contents(db));
+        let parsed = parse_with_catalog(file.contents(db), &db.flag_catalog);
         if include_declaration {
             for (name, span) in parsed.defined_configs() {
                 if name == config_name {
@@ -1684,9 +1669,9 @@ pub(crate) fn find_references(
     include_declaration: bool,
 ) -> Option<Vec<Location>> {
     let file = db.get_file(pos.file_id)?;
-    let parsed = parse(file.contents(db));
-    let (config_name, _, _) = config_at_offset(&parsed, pos.pos.into())?;
-    let locs = collect_config_occurrences(db, &config_name, include_declaration)
+    let parsed = parse_with_catalog(file.contents(db), &db.flag_catalog);
+    let (config_name, _) = config_at_offset(&parsed, pos.pos.into())?;
+    let locs = collect_config_occurrences(db, config_name, include_declaration)
         .into_iter()
         .map(|(loc, _)| loc)
         .collect();
@@ -1698,10 +1683,10 @@ pub(crate) fn document_highlight(
     pos: FilePosition,
 ) -> Option<Vec<DocumentHighlight>> {
     let file = db.get_file(pos.file_id)?;
-    let parsed = parse(file.contents(db));
+    let parsed = parse_with_catalog(file.contents(db), &db.flag_catalog);
     let offset: usize = pos.pos.into();
 
-    if let Some((config_name, _, _)) = config_at_offset(&parsed, offset) {
+    if let Some((config_name, _)) = config_at_offset(&parsed, offset) {
         let mut highlights = Vec::new();
         for (name, span) in parsed.defined_configs() {
             if name == config_name {
@@ -1772,9 +1757,9 @@ pub(crate) fn document_highlight(
 
 pub(crate) fn prepare_rename(db: &Database, pos: FilePosition) -> Option<(TextRange, String)> {
     let file = db.get_file(pos.file_id)?;
-    let parsed = parse(file.contents(db));
-    let (config_name, span, _) = config_at_offset(&parsed, pos.pos.into())?;
-    Some((to_text_range(span), config_name))
+    let parsed = parse_with_catalog(file.contents(db), &db.flag_catalog);
+    let (config_name, span) = config_at_offset(&parsed, pos.pos.into())?;
+    Some((to_text_range(span), config_name.to_owned()))
 }
 
 pub(crate) fn rename(
@@ -1794,12 +1779,12 @@ pub(crate) fn rename(
     let Some(file) = db.get_file(pos.file_id) else {
         return Ok(None);
     };
-    let parsed = parse(file.contents(db));
-    let Some((config_name, _, _)) = config_at_offset(&parsed, pos.pos.into()) else {
+    let parsed = parse_with_catalog(file.contents(db), &db.flag_catalog);
+    let Some((config_name, _)) = config_at_offset(&parsed, pos.pos.into()) else {
         return Ok(None);
     };
     let mut by_file: BTreeMap<FileId, Vec<TextEdit>> = BTreeMap::new();
-    for (loc, _) in collect_config_occurrences(db, &config_name, true) {
+    for (loc, _) in collect_config_occurrences(db, config_name, true) {
         let edits = by_file.entry(loc.file_id).or_default();
         if !edits.iter().any(|e| e.range == loc.range) {
             edits.push(TextEdit {
@@ -1817,7 +1802,7 @@ pub(crate) fn semantic_tokens(
     range: Option<TextRange>,
 ) -> Option<Vec<SemanticToken>> {
     let file = db.get_file(file_id)?;
-    let parsed = parse(file.contents(db));
+    let parsed = parse_with_catalog(file.contents(db), &db.flag_catalog);
     let catalog = &db.flag_catalog;
     let mut tokens = Vec::new();
 
@@ -1838,6 +1823,9 @@ pub(crate) fn semantic_tokens(
         });
     };
 
+    for (_, span) in parsed.referenced_configs() {
+        push(span, SemanticTokenType::Type, 0);
+    }
     for item in &parsed.items {
         match item {
             BazelrcItem::Import(imp) => {
@@ -1852,15 +1840,10 @@ pub(crate) fn semantic_tokens(
                         semantic_token_modifier::DECLARATION,
                     );
                 }
-                let mut idx = 0;
-                while idx < line.args.len() {
-                    let arg = &line.args[idx];
+                for arg in &line.args {
                     match &arg.kind {
                         BazelrcArgKind::LongFlag {
-                            name,
-                            name_span,
-                            value_span,
-                            ..
+                            name, name_span, ..
                         } => {
                             let full_flag_span = Span::new(arg.span.start, name_span.end);
                             let mut mods = 0;
@@ -1870,16 +1853,6 @@ pub(crate) fn semantic_tokens(
                                 mods |= semantic_token_modifier::DEPRECATED;
                             }
                             push(full_flag_span, SemanticTokenType::Property, mods);
-                            if name == "config" {
-                                if let Some(val_span) = *value_span {
-                                    push(val_span, SemanticTokenType::Type, 0);
-                                } else if let Some(next) = line.args.get(idx + 1)
-                                    && matches!(next.kind, BazelrcArgKind::Value)
-                                {
-                                    push(next.span, SemanticTokenType::Type, 0);
-                                    idx += 1;
-                                }
-                            }
                         }
                         BazelrcArgKind::StarlarkFlag { label_span, .. } => {
                             push(*label_span, SemanticTokenType::Namespace, 0);
@@ -1893,7 +1866,6 @@ pub(crate) fn semantic_tokens(
                         }
                         _ => {}
                     }
-                    idx += 1;
                 }
             }
             _ => {}
@@ -1906,7 +1878,7 @@ pub(crate) fn semantic_tokens(
 
 pub(crate) fn folding_ranges(db: &Database, file_id: FileId) -> Option<Vec<FoldingRange>> {
     let file = db.get_file(file_id)?;
-    let parsed = parse(file.contents(db));
+    let parsed = parse_with_catalog(file.contents(db), &db.flag_catalog);
     let li = line_index(db, file);
     let mut ranges = Vec::new();
 
@@ -1994,7 +1966,7 @@ pub(crate) fn code_actions(
     range: TextRange,
 ) -> Option<Vec<CodeAction>> {
     let file = db.get_file(file_id)?;
-    let parsed = parse(file.contents(db));
+    let parsed = parse_with_catalog(file.contents(db), &db.flag_catalog);
     let catalog = &db.flag_catalog;
     let ws_root = db.loader.workspace_root();
     let cur_path = db.loader.file_path(file_id);
@@ -2105,7 +2077,7 @@ pub(crate) fn selection_ranges(
 ) -> Option<Vec<SelectionRange>> {
     let file = db.get_file(file_id)?;
     let contents = file.contents(db);
-    let parsed = parse(contents);
+    let parsed = parse_with_catalog(contents, &db.flag_catalog);
     let full = TextRange::new(TextSize::from(0), TextSize::from(contents.len() as u32));
 
     let out = positions
@@ -2184,7 +2156,7 @@ pub(crate) fn selection_ranges(
 
 pub(crate) fn show_syntax_tree(db: &Database, file_id: FileId) -> Option<String> {
     let file = db.get_file(file_id)?;
-    Some(parse(file.contents(db)).format_syntax_tree())
+    Some(parse_with_catalog(file.contents(db), &db.flag_catalog).format_syntax_tree())
 }
 
 #[cfg(test)]
@@ -2283,11 +2255,8 @@ mod tests {
 
     #[test]
     fn repo_bazelrc_has_zero_diagnostics_when_catalog_unloaded() {
-        let contents = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.bazelrc"),
-        )
-        .unwrap();
-        let (analysis, ids) = make_analysis(&[(".bazelrc", &contents)]);
+        let contents = include_str!("../../../.bazelrc");
+        let (analysis, ids) = make_analysis(&[(".bazelrc", contents)]);
         let diags = analysis.snapshot().diagnostics(ids[0]).unwrap();
         assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
     }
@@ -2527,5 +2496,97 @@ test --notest_output
             crate::LocationLink::Virtual { virtual_path, .. }
                 if virtual_path == "bazelrc/flags/test_output.bazelrc"
         ));
+    }
+
+    #[test]
+    fn catalog_binds_dash_values_and_enum_spellings() {
+        let mut flags = test_flag_catalog().all_flags().to_vec();
+        let mut copt = flags
+            .iter()
+            .find(|f| f.name == "output_base")
+            .unwrap()
+            .clone();
+        copt.name = "copt".into();
+        copt.commands = vec!["build".into()];
+        copt.abbreviation = Some("c".into());
+        copt.allows_multiple = true;
+        flags.push(copt);
+        let src = "build --copt -fsanitize=address --copt -O1 -c -g \\\n  --copt '-DDEFINE' --copt -fno-omit-frame-pointer --test_output=ERRORS\n\
+                   build --test_output 'eRrOrS' -- --unknown\n\
+                   build --test_output=bad\n\
+                   build -c\n\
+                   build --copt --\n";
+        let (mut analysis, ids) = make_analysis(&[(".bazelrc", src)]);
+        analysis.set_flag_catalog(FlagCatalog::from_flags(flags));
+        let diags = analysis.snapshot().diagnostics(ids[0]).unwrap();
+        let spans: Vec<_> = diags
+            .iter()
+            .map(|d| &src[std::ops::Range::<usize>::from(d.range.range)])
+            .collect();
+        assert_eq!(spans, ["bad", "-c", "--copt"], "{diags:?}");
+    }
+
+    #[test]
+    fn config_rename_skips_flag_values_and_preserves_quotes() {
+        let mut flags = test_flag_catalog().all_flags().to_vec();
+        let mut copt = flags
+            .iter()
+            .find(|f| f.name == "output_base")
+            .unwrap()
+            .clone();
+        copt.name = "copt".into();
+        copt.commands = vec!["build".into()];
+        copt.abbreviation = Some("c".into());
+        copt.allows_multiple = true;
+        let mut config = copt.clone();
+        config.name = "config".into();
+        config.abbreviation = None;
+        flags.extend([copt, config]);
+        let src = r#"build:ci --keep_going
+build --copt --config=ci -c --config=missing
+build --copt --config ci
+build -- --config=ci --config=missing
+build --config='ci' --config "ci"
+"#;
+        let (mut analysis, ids) = make_analysis(&[(".bazelrc", src)]);
+        analysis.set_flag_catalog(FlagCatalog::from_flags(flags));
+        let snap = analysis.snapshot();
+        let id = ids[0];
+        let diagnostics = snap.diagnostics(id).unwrap();
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let at = |offset: usize| FilePosition {
+            file_id: id,
+            pos: (offset as u32).into(),
+        };
+        for ignored in [src.find("=ci").unwrap(), src.rfind("=ci").unwrap()] {
+            assert!(snap.prepare_rename(at(ignored + 1)).unwrap().is_none());
+        }
+        let pos = at(src.find("'ci'").unwrap() + 1);
+        let refs = snap.find_references(pos, true).unwrap().unwrap();
+        assert_eq!(refs.len(), 3);
+        for loc in refs {
+            assert_eq!(&src[std::ops::Range::<usize>::from(loc.range)], "ci");
+        }
+        let tokens = snap.semantic_tokens(id, None).unwrap().unwrap();
+        assert_eq!(
+            tokens
+                .iter()
+                .filter(|t| t.token_type == crate::SemanticTokenType::Type)
+                .count(),
+            3
+        );
+        let edits = snap.rename(pos, "release").unwrap().unwrap().unwrap();
+        let mut updated = src.to_owned();
+        let mut edits = edits[0].1.clone();
+        edits.sort_by_key(|e| std::cmp::Reverse(e.range.start()));
+        for e in edits {
+            updated.replace_range(std::ops::Range::<usize>::from(e.range), &e.new_text);
+        }
+        assert_eq!(
+            updated,
+            src.replace("build:ci", "build:release")
+                .replace("'ci'", "'release'")
+                .replace("\"ci\"", "\"release\"")
+        );
     }
 }

@@ -37,52 +37,46 @@ use pesto_common::ResolvedPath;
 use pesto_ide::FileLoader;
 use pesto_ide::LoadFileResult;
 use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 use rustc_hash::FxHasher;
 
 use crate::event_loop::FetchExternalRepoRequest;
 use crate::event_loop::Task;
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum DocumentSource {
-    Editor(i32),
-    Disk,
-}
-
-impl From<Option<i32>> for DocumentSource {
-    fn from(value: Option<i32>) -> Self {
-        value.map_or(Self::Disk, Self::Editor)
-    }
-}
-
-/// Represents an active text document. Text documents may either be sourced from disk
-/// or from the editor.
+/// Effective contents, including any open editor overlay.
 pub(crate) struct Document {
     pub(crate) contents: String,
     pub(crate) info: FileInfo,
-    pub(crate) source: DocumentSource,
-}
-
-impl Document {
-    fn new(contents: String, info: FileInfo, version: Option<i32>) -> Self {
-        Self {
-            contents,
-            info,
-            source: version.into(),
-        }
-    }
 }
 
 pub(crate) enum DocumentChangeKind {
     Create,
     Update,
+    Remove,
+}
+
+/// A version is only unique within one didOpen/didClose session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DocumentStamp {
+    pub(crate) file_id: FileId,
+    pub(crate) version: i32,
+    session: u64,
+}
+
+struct OpenSession {
+    id: u64,
+    version: i32,
+    // Preserve the last known disk state independently of the editor overlay.
+    disk: Option<String>,
 }
 
 /// A collection of documents.
 pub(crate) struct DocumentManager {
     documents: HashMap<FileId, Document>,
+    sessions: FxHashMap<FileId, OpenSession>,
+    next_session: u64,
     has_closed_or_opened_documents: bool,
     changed_file_ids: Vec<(FileId, DocumentChangeKind)>,
-    opened_file_ids: Vec<FileId>,
     path_interner: Arc<PathInterner>,
     workspace: PathBuf,
     external_output_base: PathBuf,
@@ -96,9 +90,10 @@ impl DocumentManager {
     ) -> Self {
         Self {
             documents: Default::default(),
+            sessions: Default::default(),
+            next_session: 0,
             has_closed_or_opened_documents: false,
             changed_file_ids: Default::default(),
-            opened_file_ids: Default::default(),
             path_interner,
             workspace,
             external_output_base,
@@ -111,8 +106,6 @@ impl DocumentManager {
     }
 
     pub(crate) fn open(&mut self, path: PathBuf, version: i32, contents: String) {
-        // Create/update the document with the given contents.
-        self.has_closed_or_opened_documents = true;
         let (ws_root, is_external) = self.workspace_for_path(&path);
         let Some(api_context) = api_context_for_workspace_path(&ws_root, &path) else {
             return;
@@ -122,22 +115,33 @@ impl DocumentManager {
             is_external,
         };
         let file_id = self.path_interner.intern_path(path);
-        if let Some(doc) = self.documents.get_mut(&file_id) {
-            doc.source = DocumentSource::Editor(version);
+        let disk = if let Some(doc) = self.documents.get_mut(&file_id) {
             doc.info = info;
-            if doc.contents != contents {
-                doc.contents = contents;
+            let previous = mem::replace(&mut doc.contents, contents);
+            if doc.contents != previous {
                 self.changed_file_ids
                     .push((file_id, DocumentChangeKind::Update));
-            } else {
-                self.opened_file_ids.push(file_id);
             }
+            // Duplicate didOpen starts a new session but never promotes a draft to disk.
+            self.sessions
+                .remove(&file_id)
+                .map_or(Some(previous), |session| session.disk)
         } else {
-            self.documents
-                .insert(file_id, Document::new(contents, info, Some(version)));
+            self.documents.insert(file_id, Document { contents, info });
             self.changed_file_ids
                 .push((file_id, DocumentChangeKind::Create));
-        }
+            None
+        };
+        self.has_closed_or_opened_documents = true;
+        self.next_session += 1;
+        self.sessions.insert(
+            file_id,
+            OpenSession {
+                id: self.next_session,
+                version,
+                disk,
+            },
+        );
     }
 
     fn workspace_for_path(&self, path: &Path) -> (PathBuf, bool) {
@@ -151,12 +155,6 @@ impl DocumentManager {
             return (self.workspace.clone(), false);
         }
         (self.workspace.clone(), true)
-    }
-
-    pub(crate) fn is_open(&self, file_id: FileId) -> bool {
-        self.documents
-            .get(&file_id)
-            .is_some_and(|doc| matches!(doc.source, DocumentSource::Editor(_)))
     }
 
     pub(crate) fn indexed_build_files(&self) -> Vec<(FileId, PathBuf, String)> {
@@ -181,43 +179,65 @@ impl DocumentManager {
     }
 
     pub(crate) fn open_file_ids(&self) -> Vec<FileId> {
-        self.documents
+        self.sessions.keys().copied().collect()
+    }
+
+    pub(crate) fn stamp(&self, file_id: FileId) -> Option<DocumentStamp> {
+        let session = self.sessions.get(&file_id)?;
+        Some(DocumentStamp {
+            file_id,
+            version: session.version,
+            session: session.id,
+        })
+    }
+
+    pub(crate) fn open_versions(&self) -> FxHashMap<FileId, i32> {
+        self.sessions
             .iter()
-            .filter_map(|(&file_id, doc)| {
-                matches!(doc.source, DocumentSource::Editor(_)).then_some(file_id)
-            })
+            .map(|(&id, session)| (id, session.version))
             .collect()
     }
 
     pub(crate) fn close(&mut self, path: &PathBuf) {
-        if let Some(file_id) = self.path_interner.lookup_by_path_buf(path) {
-            self.has_closed_or_opened_documents = true;
-            if let Some(document) = self.documents.get_mut(&file_id) {
-                document.source = DocumentSource::Disk;
+        let Some(file_id) = self.path_interner.lookup_by_path_buf(path) else {
+            return;
+        };
+        let Some(session) = self.sessions.remove(&file_id) else {
+            return;
+        };
+        self.has_closed_or_opened_documents = true;
+
+        // A save or external write may not have produced a watcher notification yet.
+        let disk = match fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                log::warn!("could not refresh {} on close: {err}", path.display());
+                session.disk
             }
+        };
+        match disk {
+            Some(contents) => self.load_disk_file(path.clone(), contents),
+            None => self.remove_disk_file(path),
         }
     }
 
-    pub(crate) fn modify(&mut self, file_id: FileId, contents: String, version: Option<i32>) {
-        if let Some(document) = self.documents.get_mut(&file_id) {
+    pub(crate) fn modify(&mut self, file_id: FileId, contents: String, version: i32) {
+        if let Some(session) = self.sessions.get_mut(&file_id)
+            && version > session.version
+            && let Some(document) = self.documents.get_mut(&file_id)
+        {
             document.contents = contents;
-            document.source = version.into();
+            session.version = version;
             self.changed_file_ids
                 .push((file_id, DocumentChangeKind::Update));
         }
     }
 
-    pub(crate) fn take_changes(
-        &mut self,
-    ) -> (bool, Vec<(FileId, DocumentChangeKind)>, Vec<FileId>) {
-        let changed_documents = mem::take(&mut self.changed_file_ids);
-        let opened_documents = mem::take(&mut self.opened_file_ids);
-        let has_opened_or_closed_documents = self.has_closed_or_opened_documents;
-        self.has_closed_or_opened_documents = false;
+    pub(crate) fn take_changes(&mut self) -> (bool, Vec<(FileId, DocumentChangeKind)>) {
         (
-            has_opened_or_closed_documents,
-            changed_documents,
-            opened_documents,
+            mem::take(&mut self.has_closed_or_opened_documents),
+            mem::take(&mut self.changed_file_ids),
         )
     }
 
@@ -243,6 +263,20 @@ impl DocumentManager {
         Some(format!("//{dir}:{file_name}"))
     }
 
+    pub(crate) fn load_indexed_file(&mut self, path: PathBuf, contents: String) {
+        // A watcher or editor notification can arrive after this file was read by the indexer.
+        if self
+            .path_interner
+            .lookup_by_path_buf(&path)
+            .is_some_and(|id| {
+                self.documents.contains_key(&id) || self.path_interner.missing.read().contains(&id)
+            })
+        {
+            return;
+        }
+        self.load_disk_file(path, contents);
+    }
+
     pub(crate) fn load_disk_file(&mut self, path: PathBuf, contents: String) {
         let (ws_root, is_external) = self.workspace_for_path(&path);
         let Some(api_context) = api_context_for_workspace_path(&ws_root, &path) else {
@@ -254,7 +288,8 @@ impl DocumentManager {
         };
         let file_id = self.path_interner.intern_path(path);
         if let Some(doc) = self.documents.get_mut(&file_id) {
-            if matches!(doc.source, DocumentSource::Editor(_)) {
+            if let Some(session) = self.sessions.get_mut(&file_id) {
+                session.disk = Some(contents);
                 return;
             }
             if doc.contents != contents {
@@ -263,34 +298,41 @@ impl DocumentManager {
                     .push((file_id, DocumentChangeKind::Update));
             }
         } else {
-            self.documents
-                .insert(file_id, Document::new(contents, info, None));
+            self.documents.insert(file_id, Document { contents, info });
             self.changed_file_ids
                 .push((file_id, DocumentChangeKind::Create));
         }
     }
 
     pub(crate) fn remove_disk_file(&mut self, path: &PathBuf) {
-        if let Some(file_id) = self.path_interner.lookup_by_path_buf(path)
-            && let Some(doc) = self.documents.get_mut(&file_id)
-            && matches!(doc.source, DocumentSource::Disk)
-        {
-            doc.contents.clear();
+        let Some(file_id) = self.path_interner.lookup_by_path_buf(path) else {
+            return;
+        };
+        if let Some(session) = self.sessions.get_mut(&file_id) {
+            session.disk = None;
+        } else {
+            self.documents.remove(&file_id);
+            self.path_interner.missing.write().insert(file_id);
             self.changed_file_ids
-                .push((file_id, DocumentChangeKind::Update));
+                .push((file_id, DocumentChangeKind::Remove));
         }
     }
 }
 
 #[derive(Default, Debug)]
 pub(crate) struct PathInterner {
+    // IDs remain stable across deletion/recreation. A deleted ID no longer implies
+    // that the analysis database has a corresponding input.
+    missing: RwLock<FxHashSet<FileId>>,
     map: RwLock<IndexSet<PathBuf, BuildHasherDefault<FxHasher>>>,
 }
 
 impl PathInterner {
     pub(crate) fn intern_path(&self, path: PathBuf) -> FileId {
         let index = self.map.write().insert_full(path).0;
-        FileId(index as u32)
+        let id = FileId(index as u32);
+        self.missing.write().remove(&id);
+        id
     }
 
     pub(crate) fn lookup_by_path_buf(&self, path: &PathBuf) -> Option<FileId> {
@@ -733,7 +775,9 @@ impl DefaultFileLoader {
         fetch_repo_on_err: Option<String>,
     ) -> anyhow::Result<(FileId, Option<String>)> {
         // If we've already interned this file, then simply return the file id.
-        let (file_id, contents) = if let Some(file_id) = self.interner.lookup_by_path_buf(&path) {
+        let (file_id, contents) = if let Some(file_id) = self.interner.lookup_by_path_buf(&path)
+            && !self.interner.missing.read().contains(&file_id)
+        {
             (file_id, None)
         } else {
             let contents = match fs::read_to_string(&path) {
@@ -895,7 +939,15 @@ impl FileLoader for DefaultFileLoader {
         // Compute `is_external` before canonicalizing so vendored external repos keep
         // their external classification even when symlinks resolve into the workspace.
         let is_external = !uncanon_path.starts_with(&self.info.read().workspace);
-        let resolved_path = uncanon_path.canonicalize().unwrap_or_else(|_| uncanon_path.clone());
+        // Preserve the identity of an existing editor overlay, including when
+        // a workspace path is a symlink (e.g. /var on macOS).
+        let resolved_path = if self.interner.lookup_by_path_buf(&uncanon_path).is_some() {
+            uncanon_path.clone()
+        } else {
+            uncanon_path
+                .canonicalize()
+                .unwrap_or_else(|_| uncanon_path.clone())
+        };
         let api_context = if is_scl {
             APIContext::Scl
         } else {
@@ -1759,17 +1811,17 @@ mod tests {
         let mut dm = DocumentManager::new(interner, workspace, ext);
 
         dm.load_disk_file(build_path.clone(), contents.clone());
-        let (_, initial_changes, initial_opened) = dm.take_changes();
+        let (sessions_changed, initial_changes) = dm.take_changes();
         assert_eq!(initial_changes.len(), 1);
-        assert!(initial_opened.is_empty());
+        assert!(!sessions_changed);
         let file_id = dm.lookup_by_path_buf(&build_path).unwrap();
-        assert!(!dm.is_open(file_id));
+        assert!(dm.stamp(file_id).is_none());
 
         dm.open(build_path, 1, contents);
-        let (_, changes, opened) = dm.take_changes();
+        let (sessions_changed, changes) = dm.take_changes();
         assert!(changes.is_empty());
-        assert_eq!(opened, vec![file_id]);
-        assert!(dm.is_open(file_id));
+        assert!(sessions_changed);
+        assert_eq!(dm.stamp(file_id).unwrap().version, 1);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -24,7 +24,10 @@ impl<T> TaskPool<T> {
     {
         self.inner.spawn({
             let sender = self.sender.clone();
-            move || sender.send(f()).unwrap()
+            move || {
+                // A request can finish after the client shut down.
+                let _ = sender.send(f());
+            }
         });
     }
 

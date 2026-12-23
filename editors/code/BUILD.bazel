@@ -77,6 +77,7 @@ ts_project(
     tsconfig = ":tsconfig.test.json",
     deps = [
         ":node_modules/@types/node",
+        ":node_modules/esbuild",
     ],
 )
 
@@ -84,7 +85,8 @@ js_test(
     name = "unit_test",
     data = [
         "package.json",
+        ":node_modules/esbuild",
         ":test_build",
-    ],
+    ] + glob(["src/**/*.ts"]),
     entry_point = "run_tests.mjs",
 )

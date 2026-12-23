@@ -51,6 +51,7 @@ use crate::typeck::intrinsics::intrinsic_types;
 
 mod call;
 mod infer;
+mod termination;
 
 #[cfg(test)]
 mod tests;
@@ -967,8 +968,7 @@ impl Ty {
 
     pub(crate) fn merge_compatible_container(ty1: &Self, ty2: &Self) -> Option<Self> {
         if Self::eq(ty1, ty2) {
-            if let (TyKind::Dict(k1, v1, lit1), TyKind::Dict(_, _, lit2)) =
-                (ty1.kind(), ty2.kind())
+            if let (TyKind::Dict(k1, v1, lit1), TyKind::Dict(_, _, lit2)) = (ty1.kind(), ty2.kind())
                 && lit1 != lit2
             {
                 return Some(Self::dict(k1.clone(), v1.clone(), None));
@@ -1223,7 +1223,7 @@ impl Param {
                     })
             }
             ParamInner::RuleParam(RuleParam::Keyword { attr, .. })
-            | ParamInner::TagParam(TagParam::Keyword { attr, .. }) => attr.source.clone(),
+            | ParamInner::TagParam(TagParam::Keyword { attr, .. }) => attr.source,
             _ => None,
         }
     }
@@ -2083,6 +2083,9 @@ pub(crate) type SpecializedFuncKey = (InFile<StmtId>, SmallVec<[(usize, Ty); 4]>
 
 #[derive(Default)]
 pub(crate) struct InferenceContext {
+    checked_files: FxHashSet<File>,
+    termination: FxHashMap<termination::Key, termination::State>,
+    specialized_params: SmallVec<[FileParamId; 4]>,
     pub(crate) diagnostics: Vec<Diagnostic>,
     pub(crate) resolved_load_stmts: FxHashMap<FileLoadStmt, Option<File>>,
     pub(crate) load_resolution_stack: Vec<(File, LoadStmt)>,

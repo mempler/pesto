@@ -247,7 +247,10 @@ wrap(name = "a", cou$0nt = 2)
         text.contains("(parameter) count: int"),
         "unexpected hover: {text}"
     );
-    assert!(text.contains("Number of items."), "unexpected hover: {text}");
+    assert!(
+        text.contains("Number of items."),
+        "unexpected hover: {text}"
+    );
     assert!(
         text.contains("*Forwarded via `**kwargs`*"),
         "unexpected hover: {text}"
@@ -265,7 +268,10 @@ def connect(**kwa$0rgs):
     let hover = analysis.snapshot().hover(pos).unwrap().unwrap();
     let text = &hover.contents.value;
     assert!(text.contains("**Keys**"), "unexpected hover: {text}");
-    assert!(text.contains("`host`: `string`"), "unexpected hover: {text}");
+    assert!(
+        text.contains("`host`: `string`"),
+        "unexpected hover: {text}"
+    );
     assert!(text.contains("`port`: `int`"), "unexpected hover: {text}");
 }
 

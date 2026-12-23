@@ -4229,7 +4229,11 @@ s_a = s.a
 fn test_kwargs_forwarding_and_dict_methods() {
     let mut builder = TestDatabaseBuilder::default();
     builder.add_function("rule");
-    builder.add_type(FixtureType::new("attr", vec![], vec!["label_list", "string"]));
+    builder.add_type(FixtureType::new(
+        "attr",
+        vec![],
+        vec!["label_list", "string"],
+    ));
     builder.add_global("attr", "attr");
     builder.set_inference_options(InferenceOptions {
         allow_unused_definitions: true,
@@ -4324,7 +4328,11 @@ def rec_b(**kwargs):
 fn test_kwargs_call_site_diagnostics() {
     let mut builder = TestDatabaseBuilder::default();
     builder.add_function("rule");
-    builder.add_type(FixtureType::new("attr", vec![], vec!["label_list", "string"]));
+    builder.add_type(FixtureType::new(
+        "attr",
+        vec![],
+        vec!["label_list", "string"],
+    ));
     builder.add_global("attr", "attr");
     builder.set_inference_options(InferenceOptions {
         allow_unused_definitions: true,
@@ -4577,11 +4585,7 @@ fn test_rules_rust_all_crate_deps_type_resolution() {
     builder.add_function("fail");
     builder.add_function("Label");
     builder.add_type(FixtureType::new("Label", vec![], vec![]));
-    builder.add_type(FixtureType::new(
-        "native",
-        vec![],
-        vec!["package_name"],
-    ));
+    builder.add_type(FixtureType::new("native", vec![], vec!["package_name"]));
     builder.add_global("native", "native");
     builder.set_inference_options(InferenceOptions {
         allow_unused_definitions: true,
@@ -4871,7 +4875,10 @@ _NORMAL_ALIASES = {{
         find_var_ty_in("all_crate_deps", "deps_after"),
         "dict[string, dict[string, Label]]"
     );
-    assert_eq!(find_var_ty_in("all_crate_deps", "crate_deps"), "list[Label]");
+    assert_eq!(
+        find_var_ty_in("all_crate_deps", "crate_deps"),
+        "list[Label]"
+    );
     assert_eq!(find_var_ty_in("all_crate_deps", "cond_var"), "string");
     assert_eq!(
         find_var_ty_in("all_crate_deps", "deps_var"),
@@ -4902,4 +4909,276 @@ _NORMAL_ALIASES = {{
         diagnostics.is_empty(),
         "expected zero diagnostics on crates.bzl fixture, got: {diagnostics:#?}"
     );
+}
+
+thread_local! {
+    static TERMINATION_VISITS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn record_termination_visit() {
+    if let Some(count) = TERMINATION_VISITS.get() {
+        // Stop an exponential regression before it stalls the test suite.
+        assert!(count < 2_000, "excessive recursive call termination checks");
+        TERMINATION_VISITS.set(Some(count + 1));
+    }
+}
+
+#[test]
+fn repeated_calls_in_loop_have_bounded_termination_work() {
+    let mut builder = TestDatabaseBuilder::default();
+    builder.add_function("print");
+    let mut db = builder.build();
+    let file = db.create_file(
+        FileId(0),
+        FileInfo {
+            api_context: APIContext::Bzl,
+            is_external: false,
+        },
+        format!(
+            r"def noop(i=1):
+    return i
+
+def f(x):
+    for i in [1, 2]:
+{}        print(x, i)
+
+f(noop)
+",
+            "        x(i)\n".repeat(14)
+        ),
+    );
+    TERMINATION_VISITS.set(Some(0));
+    let diagnostics = db.gcx.with_tcx(&db, |tcx| tcx.diagnostics_for_file(file));
+    let visits = TERMINATION_VISITS.take().unwrap();
+    assert!(visits > 0, "flow analysis was skipped");
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+}
+
+#[test]
+fn termination_respects_definition_identity_and_load_aliases() {
+    let mut builder = TestDatabaseBuilder::default();
+    builder.add_function("fail");
+    let mut db = builder.build();
+    let info = FileInfo {
+        api_context: APIContext::Bzl,
+        is_external: false,
+    };
+    db.create_file(
+        FileId(0),
+        info.clone(),
+        "def stop():\n    fail(\"missing\")\n".into(),
+    );
+    db.register_load(":lib.bzl", FileId(0));
+    db.create_file(
+        FileId(1),
+        info.clone(),
+        "load(\":lib.bzl\", renamed = \"stop\")\nexported = renamed\n".into(),
+    );
+    db.register_load(":middle.bzl", FileId(1));
+    let file = db.create_file(
+        FileId(2),
+        info,
+        r#"
+load(":lib.bzl", imported = "stop")
+load(":middle.bzl", "exported")
+
+def stop():
+    fail("missing")
+
+def recurse():
+    recurse()
+
+def local(x: int | None):
+    if x == None:
+        stop()
+    after_local = x
+    return after_local
+
+def from_load(x: int | None):
+    if x == None:
+        imported()
+    after_import = x
+    return after_import
+
+def from_reexport(x: int | None):
+    if x == None:
+        exported()
+    after_export = x
+    return after_export
+
+def shadowed(x: int | None, fail):
+    if x == None:
+        fail("missing")
+    after_shadow = x
+    return after_shadow
+
+def mutable(x: int | None):
+    call = stop
+    call = lambda: None
+    if x == None:
+        call()
+    after_mutable = x
+    return after_mutable
+
+def cycle(x: int | None):
+    if x == None:
+        recurse()
+    after_cycle = x
+    return after_cycle
+
+def conditional(x: int | None, flag: bool):
+    call = stop
+    if flag:
+        call = lambda: None
+    if x == None:
+        call()
+    after_conditional = x
+    return after_conditional
+
+def sometimes(flag):
+    if flag:
+        return
+    fail("missing")
+
+def first_returns(x: int | None, flag: bool):
+    if x == None:
+        sometimes(flag)
+    after_return = x
+    return after_return
+
+def lambda_wrapper(x: int | None):
+    fn = lambda: fail("missing")
+    if x == None:
+        fn()
+    after_lambda = x
+    return after_lambda
+
+def log_and_stop(log):
+    log()
+    fail("missing")
+
+def with_log(x: int | None, log):
+    if x == None:
+        log_and_stop(log)
+    after_log = x
+    return after_log
+
+def narrow(fn, x: int | None):
+    if x == None:
+        fn()
+    return x
+
+def noop():
+    pass
+
+with_stop = narrow(stop, 1)
+without_stop = narrow(noop, None)
+"#
+        .into(),
+    );
+    let type_after = |db: &crate::test_database::TestDatabase, name: &str| {
+        let sema = crate::Semantics::new(db);
+        sema.parse(file)
+            .tree(db)
+            .syntax()
+            .descendants()
+            .filter_map(pesto_syntax::ast::AssignStmt::cast)
+            .find_map(|s| {
+                let lhs = s.lhs()?;
+                if lhs.syntax().text() != name {
+                    return None;
+                }
+                sema.type_of_expr(file, &lhs)
+            })
+            .unwrap()
+            .display(db)
+            .to_string()
+    };
+    for (name, expected) in [
+        ("after_local", "int"),
+        ("after_import", "int"),
+        ("after_export", "int"),
+        ("after_shadow", "None | int"),
+        ("after_mutable", "None | int"),
+        ("after_cycle", "None | int"),
+        ("after_conditional", "None | int"),
+        ("after_return", "None | int"),
+        ("after_lambda", "int"),
+        ("after_log", "int"),
+        ("with_stop", "int"),
+        ("without_stop", "None | int"),
+    ] {
+        assert_eq!(type_after(&db, name), expected, "{name}");
+    }
+
+    // Reversing the imported definition must invalidate both direct and
+    // re-exported proofs, even when the importing file is unchanged.
+    let gcx = std::sync::Arc::clone(&db.gcx);
+    let guard = gcx.cancel();
+    db.update_file(FileId(0), "def stop():\n    pass\n".into());
+    drop(guard);
+    assert_eq!(type_after(&db, "after_import"), "None | int");
+    assert_eq!(type_after(&db, "after_export"), "None | int");
+    assert_eq!(type_after(&db, "after_local"), "int");
+}
+
+#[test]
+fn prefetch_and_reporting_are_idempotent() {
+    let mut db = TestDatabaseBuilder::default().build();
+    let file = db.create_file(
+        FileId(0),
+        FileInfo {
+            api_context: APIContext::Bzl,
+            is_external: false,
+        },
+        "def wrong():\n    # type: () -> int\n    return \"bad\"\n\nother = undefined_name\n"
+            .into(),
+    );
+    let read = || db.gcx.with_tcx(&db, |tcx| tcx.diagnostics_for_file(file));
+    let first = read();
+    assert!(
+        first
+            .iter()
+            .any(|d| d.message.contains("declared return type"))
+    );
+    assert!(first.iter().any(|d| d.message.contains("undefined_name")));
+    assert_eq!(read(), first);
+    assert_eq!(read(), first);
+}
+
+#[test]
+fn shared_predecessors_in_provisional_flow_are_visited_once() {
+    // When resolving a parameter from its callers, the global flow cache
+    // must not be populated. This still needs to visit shared predecessors
+    // once instead of walking all 2^14 paths through the conditionals.
+    let mut db = TestDatabaseBuilder::default().build();
+    let info = FileInfo {
+        api_context: APIContext::Bzl,
+        is_external: false,
+    };
+    db.create_file(
+        FileId(0),
+        info.clone(),
+        format!(
+            r"def identity(x):
+    return x
+
+def caller(flag: bool, value: int):
+    identity(0)
+{}    return identity(value)
+",
+            "    if flag:\n        pass\n".repeat(14)
+        ),
+    );
+    db.register_load(":library.bzl", FileId(0));
+    let file = db.create_file(
+        FileId(1),
+        info,
+        "load(\":library.bzl\", \"identity\")\nresult = identity(1)\n".into(),
+    );
+    TERMINATION_VISITS.set(Some(0));
+    let diagnostics = db.gcx.with_tcx(&db, |tcx| tcx.diagnostics_for_file(file));
+    let visits = TERMINATION_VISITS.take().unwrap();
+    assert!(visits > 0, "flow analysis was skipped");
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
 }

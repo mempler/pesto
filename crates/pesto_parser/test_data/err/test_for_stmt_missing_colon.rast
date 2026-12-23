@@ -1,5 +1,5 @@
 MODULE
-  IF_STMT
+  FOR_STMT
     FOR "for"
     WHITESPACE " "
     LOOP_VARIABLES

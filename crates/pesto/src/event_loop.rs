@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use crossbeam_channel::select;
 use log::debug;
@@ -10,14 +11,14 @@ use rustc_hash::FxHashSet;
 
 use crate::commands::server::ServerCommand;
 use crate::config::ServerConfig;
-use crate::convert;
+use crate::diagnostics::Diagnostics;
 use crate::dispatcher::RequestDispatcher;
-use crate::document::DocumentSource;
+use crate::dispatcher::RequestWork;
 use crate::extensions;
 use crate::handlers::notifications;
 use crate::handlers::requests;
 use crate::server::Server;
-use crate::server::ServerSnapshot;
+use crate::server::TARGETS_REFRESH_COOLDOWN;
 
 #[macro_export]
 macro_rules! match_notification {
@@ -54,11 +55,9 @@ pub(crate) enum RefreshAllWorkspaceTargetsProgress {
 pub(crate) enum Task {
     AnalysisRequested(Vec<FileId>),
     /// A new set of diagnostics has been processed and is ready for forwarding.
-    DiagnosticsReady(Vec<(FileId, Vec<lsp_types::Diagnostic>)>),
-    /// A request has been evaluated and its response is ready.
-    ResponseReady(lsp_server::Response),
-    /// Retry a previously failed request (e.g. due to Salsa cancellation).
-    Retry(lsp_server::Request),
+    DiagnosticsReady(Vec<Diagnostics>),
+    /// No response means Salsa cancelled the request during analysis.
+    ResponseReady(Box<RequestWork>, Option<lsp_server::Response>),
     /// Events from fetching external repositories.
     FetchExternalRepos(FetchExternalReposProgress),
     /// A request to fetch an external repository.
@@ -66,7 +65,11 @@ pub(crate) enum Task {
     /// Events from refreshing targets for the current workspace.
     RefreshAllWorkspaceTargets(RefreshAllWorkspaceTargetsProgress),
     /// Background-indexed Starlark files from the workspace.
-    WorkspaceFilesIndexed(Vec<(PathBuf, String)>),
+    WorkspaceFilesIndexed {
+        run: u64,
+        files: Vec<(PathBuf, String)>,
+        complete: bool,
+    },
     /// BCR metadata / lockfile / mod-graph refresh completed.
     BcrMetadataLoaded(Vec<FileId>),
     /// Background retry of `BazelContext::new` completed.
@@ -77,6 +80,7 @@ pub(crate) enum Task {
 
 #[derive(Debug)]
 pub(crate) enum Event {
+    TargetsRefreshDue,
     Message(lsp_server::Message),
     Task(Task),
 }
@@ -109,39 +113,53 @@ impl Server {
             if let Event::Message(lsp_server::Message::Request(req)) = &event
                 && self.connection.handle_shutdown(req)?
             {
-                return Ok(());
+                break;
             }
 
-            self.handle_event(event)?;
+            self.handle_event(event);
+        }
+        for (_, pending) in self.pending.drain() {
+            pending.store(true, Ordering::Relaxed);
         }
         Ok(())
     }
 
     fn next_event(&self) -> Option<Event> {
+        // A save during cooldown must trigger one trailing query even if
+        // the client sends no more messages. In-flight queries handle their
+        // own pending refresh on completion.
+        let refresh = match self.last_targets_refresh {
+            Some(last)
+                if self.targets_refresh_pending && !self.is_refreshing_all_workspace_targets =>
+            {
+                crossbeam_channel::at(last + TARGETS_REFRESH_COOLDOWN)
+            }
+            _ => crossbeam_channel::never(),
+        };
         let event = select! {
+            recv(refresh) -> _ => Some(Event::TargetsRefreshDue),
             recv(self.connection.receiver) -> req => req.ok().map(Event::Message),
             recv(self.task_pool_handle.receiver) -> task => Some(Event::Task(task.unwrap())),
         };
         event
     }
 
-    fn handle_event(&mut self, event: Event) -> anyhow::Result<()> {
+    fn handle_event(&mut self, event: Event) {
         match event {
+            Event::TargetsRefreshDue => self.refresh_all_workspace_targets(),
             Event::Message(lsp_server::Message::Request(req)) => {
-                self.register_and_handle_request(req);
+                self.handle_request(req, false);
             }
             Event::Message(lsp_server::Message::Notification(not)) => {
-                self.handle_notification(not)?;
+                if let Err(err) = self.handle_notification(not) {
+                    log::warn!("ignoring invalid notification: {err}");
+                }
             }
             Event::Message(lsp_server::Message::Response(resp)) => {
                 self.complete_request(resp);
             }
             Event::Task(task) => {
                 self.handle_task(task);
-
-                while let Ok(task) = self.task_pool_handle.receiver.try_recv() {
-                    self.handle_task(task);
-                }
             }
         }
 
@@ -153,90 +171,47 @@ impl Server {
         // This is done asynchronously, so any new diagnostics resulting from this won't be seen until the next turn
         // of the event loop.
         let (changed_file_ids, should_request_analysis) = self.process_changes();
-        let mut files_to_update = Vec::new();
         if should_request_analysis {
             self.analysis_requested_for_files = None;
-            self.analysis_debouncer
-                .sender
-                .send(changed_file_ids)
-                .unwrap();
-        } else if let Some(file_ids) = self.analysis_requested_for_files.take() {
-            files_to_update.extend(file_ids);
+            if self.force_analysis_for_files.is_empty() {
+                let _ = self.analysis_debouncer.sender.send(changed_file_ids);
+            } else {
+                self.update_diagnostics(changed_file_ids);
+            }
+        } else if let Some(files) = self.analysis_requested_for_files.take() {
+            self.update_diagnostics(files);
         }
-        files_to_update.extend(self.force_analysis_for_files.drain());
-        if !files_to_update.is_empty() {
-            self.update_diagnostics(files_to_update);
-        }
-
-        let changed_file_ids = self.diagnostics_manager.take_changes();
-
-        for file_id in changed_file_ids {
-            let document_manager = self.document_manager.read();
-            // Only send diagnostics for currently open editors.
-            let Some(DocumentSource::Editor(version)) = document_manager
-                .get(file_id)
-                .map(|document| document.source)
-            else {
-                continue;
-            };
-            let diagnostics = self
-                .diagnostics_manager
-                .get_diagnostics(file_id)
-                .cloned()
-                .collect::<Vec<_>>();
-            let path = document_manager.lookup_by_file_id(file_id);
-            let uri = convert::url_from_path_buf(path).unwrap();
-
-            drop(document_manager);
-
-            self.send_notification::<lsp_types::notification::PublishDiagnostics>(
-                lsp_types::PublishDiagnosticsParams {
-                    uri,
-                    diagnostics,
-                    version: Some(version),
-                },
-            );
-        }
-
-        Ok(())
+        self.force_analysis_for_files.clear();
     }
 
-    fn update_diagnostics(&mut self, file_ids: Vec<FileId>) {
-        let mut seen = FxHashSet::default();
-        let open_file_ids: Vec<FileId> = {
+    fn update_diagnostics(&self, file_ids: Vec<FileId>) {
+        let documents = {
             let dm = self.document_manager.read();
             file_ids
                 .into_iter()
-                .filter(|id| seen.insert(*id) && dm.is_open(*id))
-                .collect()
+                .filter_map(|id| dm.stamp(id))
+                .collect::<Vec<_>>()
         };
-        if open_file_ids.is_empty() {
+        if documents.is_empty() {
             return;
         }
+        let generation = self.generation;
         let snapshot = self.snapshot();
         self.task_pool_handle.spawn(move || {
-            let mut res = Vec::new();
-
-            // Query the database for diagnostics for each file and convert them to an LSP-compatible format.
-            for file_id in open_file_ids {
-                match collect_diagnostics(&snapshot, file_id) {
-                    Ok(Some(diagnostics)) => res.push((file_id, diagnostics)),
-                    Ok(None) => continue,
+            let mut results = Vec::new();
+            for document in documents {
+                match Diagnostics::collect(&snapshot, generation, document) {
+                    Ok(Some(diagnostics)) => results.push(diagnostics),
+                    Ok(None) => {}
                     Err(_) => break,
                 }
             }
-
-            Task::DiagnosticsReady(res)
+            Task::DiagnosticsReady(results)
         });
     }
 
-    fn register_and_handle_request(&mut self, req: lsp_server::Request) {
-        self.req_queue.incoming.register(req.id.clone(), ());
-        self.handle_request(req);
-    }
-
-    fn handle_request(&mut self, req: lsp_server::Request) {
-        RequestDispatcher::new(req, self)
+    pub(crate) fn handle_request(&mut self, req: lsp_server::Request, retried: bool) {
+        RequestDispatcher::new(req, self, retried)
             .on::<extensions::ShowSyntaxTree>(requests::show_syntax_tree)
             .on::<extensions::ShowHir>(requests::show_hir)
             .on::<extensions::VirtualDocument>(requests::virtual_document)
@@ -251,7 +226,7 @@ impl Server {
             .on::<lsp_types::request::DocumentSymbolRequest>(requests::document_symbols)
             .on::<lsp_types::request::ExecuteCommand>(requests::execute_command)
             .on::<lsp_types::request::FoldingRangeRequest>(requests::folding_ranges)
-            .on::<lsp_types::request::Formatting>(requests::formatting)
+            .formatting()
             .on::<lsp_types::request::GotoDefinition>(requests::goto_definition)
             .on::<lsp_types::request::GotoDeclaration>(requests::goto_declaration)
             .on::<lsp_types::request::GotoTypeDefinition>(requests::goto_type_definition)
@@ -273,6 +248,21 @@ impl Server {
     fn handle_notification(&mut self, not: lsp_server::Notification) -> anyhow::Result<()> {
         match_notification! {
             match not {
+                if lsp_types::notification::Cancel as params => {
+                    let id = match params.id {
+                        lsp_types::NumberOrString::Number(id) => lsp_server::RequestId::from(id),
+                        lsp_types::NumberOrString::String(id) => lsp_server::RequestId::from(id),
+                    };
+                    if let Some(pending) = self.pending.remove(&id) {
+                        pending.store(true, Ordering::Relaxed);
+                        self.send(lsp_server::Response::new_err(
+                            id,
+                            lsp_server::ErrorCode::RequestCanceled as i32,
+                            "cancelled by client".into(),
+                        ).into());
+                    }
+                    Ok(())
+                },
                 if lsp_types::notification::DidOpenTextDocument as params => notifications::did_open_text_document(self, params),
                 if lsp_types::notification::DidCloseTextDocument as params => notifications::did_close_text_document(self, params),
                 if lsp_types::notification::DidChangeTextDocument as params => notifications::did_change_text_document(self, params),
@@ -286,16 +276,12 @@ impl Server {
     fn handle_task(&mut self, task: Task) {
         match task {
             Task::AnalysisRequested(file_ids) => self.analysis_requested_for_files = Some(file_ids),
-            Task::DiagnosticsReady(diagnostics) => {
-                for (file_id, diagnostics) in diagnostics {
-                    self.diagnostics_manager
-                        .set_diagnostics(file_id, diagnostics);
+            Task::DiagnosticsReady(results) => {
+                for result in results {
+                    result.publish(self);
                 }
             }
-            Task::ResponseReady(resp) => {
-                self.respond(resp);
-            }
-            Task::Retry(req) => self.handle_request(req),
+            Task::ResponseReady(work, response) => work.finish(self, response),
             Task::FetchExternalRepos(progress) => {
                 let token = "FetchExternalRepos".to_string();
                 let send_progress = self.config.has_work_done_progress_support();
@@ -391,6 +377,8 @@ impl Server {
                         self.last_targets_refresh = Some(std::time::Instant::now());
                         if let Some(targets) = targets {
                             self.analysis.set_all_workspace_targets(targets);
+                            self.force_analysis_for_files
+                                .extend(self.document_manager.read().open_file_ids());
                         }
                         if self.targets_refresh_pending {
                             self.targets_refresh_pending = false;
@@ -417,10 +405,18 @@ impl Server {
                     self.refresh_all_workspace_targets();
                 }
             }
-            Task::WorkspaceFilesIndexed(files) => {
+            Task::WorkspaceFilesIndexed {
+                run,
+                files,
+                complete,
+            } => {
+                if run != self.index_run {
+                    return;
+                }
+                self.workspace_index_pending = !complete;
                 let mut document_manager = self.document_manager.write();
                 for (path, contents) in files {
-                    document_manager.load_disk_file(path, contents);
+                    document_manager.load_indexed_file(path, contents);
                 }
             }
             Task::BcrMetadataLoaded(file_ids) => {
@@ -454,6 +450,8 @@ impl Server {
                         }
                         self.analysis.set_builtin_defs(builtins, bazel_cx.rules);
                         self.analysis.set_flag_catalog(bazel_cx.flag_catalog);
+                        self.force_analysis_for_files
+                            .extend(self.document_manager.read().open_file_ids());
                         self.last_targets_refresh = None;
                         self.refresh_all_workspace_targets();
                         self.spawn_repo_mapping_prefetch();
@@ -487,12 +485,6 @@ impl Server {
             }
         }
     }
-
-    fn respond(&mut self, resp: lsp_server::Response) {
-        if self.req_queue.incoming.complete(&resp.id).is_some() {
-            self.connection.sender.send(resp.into()).unwrap();
-        }
-    }
 }
 
 fn cast_notification<R>(not: &lsp_server::Notification) -> Option<R::Params>
@@ -501,202 +493,12 @@ where
     R::Params: serde::de::DeserializeOwned,
 {
     if not.method == R::METHOD {
-        let params = serde_json::from_value(not.params.clone()).expect("invalid JSON");
-        Some(params)
+        serde_json::from_value(not.params.clone())
+            .map_err(|err| {
+                log::warn!("ignoring malformed {}: {err}", not.method);
+            })
+            .ok()
     } else {
         None
-    }
-}
-
-fn collect_diagnostics(
-    snapshot: &ServerSnapshot,
-    file_id: FileId,
-) -> Result<Option<Vec<lsp_types::Diagnostic>>, pesto_ide::Cancelled> {
-    let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
-        return Ok(None);
-    };
-
-    // Get the diagnostics for the current path. If the operation was cancelled, unwind early to the caller.
-    let diagnostics = snapshot.analysis_snapshot.diagnostics(file_id)?;
-
-    // Convert the diagnostics. This includes translating text offsets into `(line, column)` format.
-    let mut out = diagnostics
-        .into_iter()
-        .filter_map(|diagnostic| convert::lsp_diagnostic_from_native(diagnostic, line_index))
-        .collect::<Vec<_>>();
-    out.extend(collect_buildifier_diagnostics(snapshot, file_id));
-    Ok(Some(out))
-}
-
-fn collect_buildifier_diagnostics(
-    snapshot: &ServerSnapshot,
-    file_id: FileId,
-) -> Vec<lsp_types::Diagnostic> {
-    use std::io::Write;
-    use std::process::Command;
-    use std::process::Stdio;
-
-    if !snapshot.config.args.enable_buildifier_lint {
-        return Vec::new();
-    }
-    let (path, contents, api_context) = {
-        let dm = snapshot.document_manager.read();
-        let Some(doc) = dm.get(file_id) else {
-            return Vec::new();
-        };
-        let path = dm.lookup_by_file_id(file_id);
-        let api_context = doc.info.api_context.clone();
-        (path, doc.contents.clone(), api_context)
-    };
-    let file_type = match api_context {
-        pesto_bazel::APIContext::Build => "build",
-        pesto_bazel::APIContext::Bzl
-        | pesto_bazel::APIContext::Scl
-        | pesto_bazel::APIContext::Prelude => "bzl",
-        pesto_bazel::APIContext::Module => "module",
-        pesto_bazel::APIContext::Workspace => "workspace",
-        pesto_bazel::APIContext::Bazelrc | pesto_bazel::APIContext::Bazeliskrc => {
-            return Vec::new();
-        }
-        _ => "default",
-    };
-    let buildifier_bin = snapshot
-        .config
-        .args
-        .buildifier_path
-        .as_deref()
-        .unwrap_or("buildifier");
-    let Ok(mut child) = Command::new(buildifier_bin)
-        .args([
-            "-mode=check",
-            "-lint=warn",
-            "-format=json",
-            "-type",
-            file_type,
-            "-path",
-            &path.to_string_lossy(),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return Vec::new();
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(contents.as_bytes());
-    }
-    let Ok(output) = child.wait_with_output() else {
-        return Vec::new();
-    };
-    let Ok(stdout) = String::from_utf8(output.stdout) else {
-        return Vec::new();
-    };
-    parse_buildifier_warnings(&stdout)
-}
-
-fn parse_buildifier_warnings(json: &str) -> Vec<lsp_types::Diagnostic> {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(json) else {
-        return Vec::new();
-    };
-    let mut diags = Vec::new();
-    let Some(files) = val.get("files").and_then(|v| v.as_array()) else {
-        return diags;
-    };
-    for file in files {
-        let Some(warnings) = file.get("warnings").and_then(|v| v.as_array()) else {
-            continue;
-        };
-        for w in warnings {
-            let Some(message) = w.get("message").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let start_line = w
-                .get("start")
-                .and_then(|s| s.get("line"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(1)
-                .saturating_sub(1) as u32;
-            let start_col = w
-                .get("start")
-                .and_then(|s| s.get("column"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(1)
-                .saturating_sub(1) as u32;
-            let end_line = w
-                .get("end")
-                .and_then(|s| s.get("line"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or_else(|| u64::from(start_line + 1))
-                .saturating_sub(1) as u32;
-            let end_col = w
-                .get("end")
-                .and_then(|s| s.get("column"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or_else(|| u64::from(start_col + 1))
-                .saturating_sub(1) as u32;
-            let code = w
-                .get("category")
-                .and_then(|v| v.as_str())
-                .map(|s| lsp_types::NumberOrString::String(s.to_string()));
-            diags.push(lsp_types::Diagnostic {
-                range: lsp_types::Range {
-                    start: lsp_types::Position {
-                        line: start_line,
-                        character: start_col,
-                    },
-                    end: lsp_types::Position {
-                        line: end_line,
-                        character: end_col,
-                    },
-                },
-                severity: Some(lsp_types::DiagnosticSeverity::WARNING),
-                code,
-                source: Some("buildifier".to_string()),
-                message: message.to_string(),
-                ..Default::default()
-            });
-        }
-    }
-    diags
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_buildifier_warnings;
-
-    #[test]
-    fn test_parse_buildifier_warnings() {
-        let sample = r#"{
-            "success": false,
-            "files": [
-                {
-                    "filename": "BUILD.bazel",
-                    "formatted": false,
-                    "valid": true,
-                    "warnings": [
-                        {
-                            "start": {"line": 2, "column": 5, "offset": 10},
-                            "end": {"line": 2, "column": 12, "offset": 17},
-                            "category": "unsorted-dict-items",
-                            "message": "Dictionary items are out of their lexicographical order."
-                        }
-                    ]
-                }
-            ]
-        }"#;
-        let diags = parse_buildifier_warnings(sample);
-        assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].source.as_deref(), Some("buildifier"));
-        assert_eq!(diags[0].range.start.line, 1);
-        assert_eq!(diags[0].range.start.character, 4);
-        assert_eq!(diags[0].range.end.line, 1);
-        assert_eq!(diags[0].range.end.character, 11);
-        assert_eq!(
-            diags[0].code,
-            Some(lsp_types::NumberOrString::String(
-                "unsorted-dict-items".to_string()
-            ))
-        );
     }
 }

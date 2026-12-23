@@ -19,6 +19,17 @@ macro_rules! try_or_default {
 }
 
 impl ServerConfig {
+    pub(crate) fn supports_document_changes(&self) -> bool {
+        try_or_default!(
+            self.caps
+                .workspace
+                .as_ref()?
+                .workspace_edit
+                .as_ref()?
+                .document_changes
+        )
+    }
+
     pub(crate) fn has_text_document_definition_link_support(&self) -> bool {
         try_or_default!(self.caps.text_document.as_ref()?.definition?.link_support)
     }

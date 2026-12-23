@@ -846,11 +846,8 @@ mod tests {
 
     #[test]
     fn repo_bazeliskrc_has_zero_diagnostics() {
-        let contents = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.bazeliskrc"),
-        )
-        .unwrap();
-        let (analysis, id) = make_file(&contents);
+        let contents = include_str!("../../../.bazeliskrc");
+        let (analysis, id) = make_file(contents);
         let diags = analysis.snapshot().diagnostics(id).unwrap();
         assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
     }

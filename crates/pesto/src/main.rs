@@ -5,6 +5,7 @@ use commands::dap::DapCommand;
 use commands::server::ServerCommand;
 
 mod bazel;
+mod buildifier;
 mod commands;
 mod config;
 mod convert;

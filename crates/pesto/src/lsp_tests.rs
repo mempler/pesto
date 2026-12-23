@@ -269,7 +269,13 @@ use_repo(rust, "")
         bzlmod_enabled: true,
         flag_catalog: pesto_bazel::bazel_flags::FlagCatalog::empty(),
     };
-    let mut config = ServerConfig::default();
+    let mut config = ServerConfig {
+        caps: serde_json::from_value(serde_json::json!({
+            "workspace": { "workspaceEdit": { "documentChanges": true } }
+        }))
+        .unwrap(),
+        ..ServerConfig::default()
+    };
     config.args.disable_bcr_network = true;
     config.bcr_cache_dir = Some(ws.root.join(".bcr_cache"));
     let server = Server::new_with_bazel_context(
@@ -497,7 +503,15 @@ use_repo(rust, "")
             work_done_progress_params: Default::default(),
         })
         .expect("expected rename edit");
-    assert!(edit.changes.is_some_and(|c| c.contains_key(&main_uri)));
+    let Some(lsp_types::DocumentChanges::Edits(changes)) = edit.document_changes else {
+        panic!("client supports versioned edits");
+    };
+    let change = changes
+        .iter()
+        .find(|c| c.text_document.uri == main_uri)
+        .unwrap();
+    assert_eq!(change.text_document.version, Some(1));
+    assert!(!change.edits.is_empty());
 
     // 12. Prepare call hierarchy
     let ch = client
@@ -610,7 +624,8 @@ use_repo(rust, "")
             }],
         })
         .expect("expected willRenameFiles edit");
-    assert!(will_rename.changes.is_some_and(|c| !c.is_empty()));
+    assert!(matches!(will_rename.document_changes,
+        Some(lsp_types::DocumentChanges::Edits(edits)) if !edits.is_empty()));
 
     // 17. MODULE.bazel autocomplete, hover, inlay hints, and update code action (offline lockfile)
     client.send_notification::<DidOpenTextDocument>(lsp_types::DidOpenTextDocumentParams {
@@ -1046,16 +1061,13 @@ BAZELISK_VERIFY_SHA256=bad
 
 #[test]
 fn test_lsp_external_repo_autofetch_load_and_goto_def() {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::Ordering;
-
     use lsp_types::notification::PublishDiagnostics;
     use lsp_types::request::GotoDefinition;
 
     struct FetchingMockBazelClient {
         external_dir: PathBuf,
-        fetched_load_repo: AtomicBool,
-        fetched_target_repo: AtomicBool,
+        fetched_load_repo: crossbeam_channel::Sender<()>,
+        fetched_target_repo: crossbeam_channel::Sender<()>,
     }
 
     impl BazelClient for FetchingMockBazelClient {
@@ -1103,12 +1115,11 @@ fn test_lsp_external_repo_autofetch_load_and_goto_def() {
 
         fn fetch_repo(&self, repo: &str) -> anyhow::Result<()> {
             if repo == "ext_repo+" {
-                self.fetched_load_repo.store(true, Ordering::SeqCst);
                 let pkg_dir = self.external_dir.join("ext_repo+/pkg");
                 fs::create_dir_all(&pkg_dir).unwrap();
                 fs::write(pkg_dir.join("defs.bzl"), "MY_VAL = 42\n").unwrap();
+                self.fetched_load_repo.send(()).unwrap();
             } else if repo == "ext_targets+" {
-                self.fetched_target_repo.store(true, Ordering::SeqCst);
                 let pkg_dir = self.external_dir.join("ext_targets+/pkg");
                 fs::create_dir_all(&pkg_dir).unwrap();
                 fs::write(
@@ -1116,6 +1127,7 @@ fn test_lsp_external_repo_autofetch_load_and_goto_def() {
                     "genrule(name = \"target\", outs = [\"out\"], cmd = \"\")\n",
                 )
                 .unwrap();
+                self.fetched_target_repo.send(()).unwrap();
             }
             Ok(())
         }
@@ -1148,10 +1160,12 @@ T = "@ext_targets//pkg:target"
     let main_path = ws.write("main.bzl", main_contents);
     let main_uri = url_from_path_buf(&main_path).unwrap();
 
+    let (fetched_load_repo, load_complete) = crossbeam_channel::unbounded();
+    let (fetched_target_repo, target_complete) = crossbeam_channel::unbounded();
     let mock_client = Arc::new(FetchingMockBazelClient {
         external_dir: external_dir.clone(),
-        fetched_load_repo: AtomicBool::new(false),
-        fetched_target_repo: AtomicBool::new(false),
+        fetched_load_repo,
+        fetched_target_repo,
     });
     let bazel_cx = BazelContext {
         info: BazelInfo {
@@ -1173,14 +1187,9 @@ T = "@ext_targets//pkg:target"
 
     let (client_conn, server_conn) = Connection::memory();
     let client_for_server = Arc::clone(&mock_client);
-    let server = Server::new_with_bazel_context(
-        server_conn,
-        config,
-        client_for_server,
-        bazel_cx,
-        false,
-    )
-    .unwrap();
+    let server =
+        Server::new_with_bazel_context(server_conn, config, client_for_server, bazel_cx, false)
+            .unwrap();
     let server_thread = thread::spawn(move || {
         server.run().unwrap();
     });
@@ -1200,17 +1209,21 @@ T = "@ext_targets//pkg:target"
         },
     });
 
+    load_complete
+        .recv_timeout(Duration::from_secs(5))
+        .expect("expected ext_repo+ to be auto-fetched");
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut resolved_cleanly = false;
     while Instant::now() < deadline && !resolved_cleanly {
-        if let Ok(Message::Notification(not)) =
-            client.conn.receiver.recv_timeout(Duration::from_millis(200))
+        if let Ok(Message::Notification(not)) = client
+            .conn
+            .receiver
+            .recv_timeout(Duration::from_millis(200))
             && not.method == <PublishDiagnostics as lsp_types::notification::Notification>::METHOD
         {
             let params: lsp_types::PublishDiagnosticsParams =
                 serde_json::from_value(not.params).unwrap();
             if params.uri == main_uri
-                && mock_client.fetched_load_repo.load(Ordering::SeqCst)
                 && !params
                     .diagnostics
                     .iter()
@@ -1220,10 +1233,6 @@ T = "@ext_targets//pkg:target"
             }
         }
     }
-    assert!(
-        mock_client.fetched_load_repo.load(Ordering::SeqCst),
-        "expected ext_repo+ to be auto-fetched"
-    );
     assert!(
         resolved_cleanly,
         "expected diagnostics to clear after ext_repo+ auto-fetch"
@@ -1283,15 +1292,9 @@ T = "@ext_targets//pkg:target"
     };
     let _ = client.send_request::<GotoDefinition>(target_params.clone());
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline && !mock_client.fetched_target_repo.load(Ordering::SeqCst) {
-        thread::sleep(Duration::from_millis(25));
-    }
-    assert!(
-        mock_client.fetched_target_repo.load(Ordering::SeqCst),
-        "expected ext_targets+ to be auto-fetched from goto-definition"
-    );
-
+    target_complete
+        .recv_timeout(Duration::from_secs(5))
+        .expect("expected ext_targets+ to be auto-fetched from goto-definition");
     let expected_build_path = external_dir
         .join("ext_targets+/pkg/BUILD.bazel")
         .canonicalize()
@@ -1343,8 +1346,14 @@ fn test_virtual_builtin_ctrl_click_and_fallback() {
     use crate::extensions::VirtualDocumentParams;
 
     let ws = TempWorkspace::new("virtual_builtins");
-    ws.write("MODULE.bazel", "bazel_dep(name = \"demo\", version = \"1.0\")\n");
-    let bzl_path = ws.write("defs.bzl", "rule(implementation = lambda c: None)\nlen([1])\n");
+    ws.write(
+        "MODULE.bazel",
+        "bazel_dep(name = \"demo\", version = \"1.0\")\n",
+    );
+    let bzl_path = ws.write(
+        "defs.bzl",
+        "rule(implementation = lambda c: None)\nlen([1])\n",
+    );
     let rc_path = ws.write(".bazelrc", "build --compilation_mode=opt\n");
     let bzlisk_path = ws.write(".bazeliskrc", "USE_BAZEL_VERSION=9.4.0\n");
 
@@ -1402,7 +1411,11 @@ fn test_virtual_builtin_ctrl_click_and_fallback() {
     let rc_uri = url_from_path_buf(&rc_path).unwrap();
     let bzlisk_uri = url_from_path_buf(&bzlisk_path).unwrap();
     for (uri, lang, text) in [
-        (&bzl_uri, "starlark", "rule(implementation = lambda c: None)\nlen([1])\n"),
+        (
+            &bzl_uri,
+            "starlark",
+            "rule(implementation = lambda c: None)\nlen([1])\n",
+        ),
         (&rc_uri, "bazelrc", "build --compilation_mode=opt\n"),
         (&bzlisk_uri, "bazeliskrc", "USE_BAZEL_VERSION=9.4.0\n"),
     ] {
@@ -1416,11 +1429,18 @@ fn test_virtual_builtin_ctrl_click_and_fallback() {
         });
     }
 
-    let check_virtual_def = |client: &mut TestClient, uri: &lsp_types::Uri, line: u32, ch: u32, expected_prefix: &str| {
+    let check_virtual_def = |client: &mut TestClient,
+                             uri: &lsp_types::Uri,
+                             line: u32,
+                             ch: u32,
+                             expected_prefix: &str| {
         let resp = client.send_request::<GotoDefinition>(lsp_types::GotoDefinitionParams {
             text_document_position_params: lsp_types::TextDocumentPositionParams {
                 text_document: lsp_types::TextDocumentIdentifier { uri: uri.clone() },
-                position: lsp_types::Position { line, character: ch },
+                position: lsp_types::Position {
+                    line,
+                    character: ch,
+                },
             },
             work_done_progress_params: Default::default(),
             partial_result_params: Default::default(),
@@ -1440,13 +1460,39 @@ fn test_virtual_builtin_ctrl_click_and_fallback() {
         locs[0].uri.clone()
     };
 
-    let rule_uri = check_virtual_def(&mut client, &bzl_uri, 0, 2, "pesto-builtin://bazel/globals/bzl.bzl");
-    let _ = check_virtual_def(&mut client, &bzl_uri, 1, 1, "pesto-builtin://bazel/globals/intrinsics.bzl");
-    let _ = check_virtual_def(&mut client, &rc_uri, 0, 10, "pesto-builtin://bazel/bazelrc/flags/compilation_mode.bazelrc");
-    let _ = check_virtual_def(&mut client, &bzlisk_uri, 0, 4, "pesto-builtin://bazel/bazeliskrc/options.bazeliskrc");
+    let rule_uri = check_virtual_def(
+        &mut client,
+        &bzl_uri,
+        0,
+        2,
+        "pesto-builtin://bazel/globals/bzl.bzl",
+    );
+    let _ = check_virtual_def(
+        &mut client,
+        &bzl_uri,
+        1,
+        1,
+        "pesto-builtin://bazel/globals/intrinsics.bzl",
+    );
+    let _ = check_virtual_def(
+        &mut client,
+        &rc_uri,
+        0,
+        10,
+        "pesto-builtin://bazel/bazelrc/flags/compilation_mode.bazelrc",
+    );
+    let _ = check_virtual_def(
+        &mut client,
+        &bzlisk_uri,
+        0,
+        4,
+        "pesto-builtin://bazel/bazeliskrc/options.bazeliskrc",
+    );
 
     let stub = client
-        .send_request::<VirtualDocument>(VirtualDocumentParams { uri: rule_uri.clone() })
+        .send_request::<VirtualDocument>(VirtualDocumentParams {
+            uri: rule_uri.clone(),
+        })
         .expect("expected virtual document content");
     assert!(stub.contains("def rule("));
 
@@ -1460,12 +1506,16 @@ fn test_virtual_builtin_ctrl_click_and_fallback() {
         },
     });
     let _ = client.send_request::<DocumentSymbolRequest>(lsp_types::DocumentSymbolParams {
-        text_document: lsp_types::TextDocumentIdentifier { uri: rule_uri.clone() },
+        text_document: lsp_types::TextDocumentIdentifier {
+            uri: rule_uri.clone(),
+        },
         work_done_progress_params: Default::default(),
         partial_result_params: Default::default(),
     });
     let _ = client.send_request::<InlayHintRequest>(lsp_types::InlayHintParams {
-        text_document: lsp_types::TextDocumentIdentifier { uri: rule_uri.clone() },
+        text_document: lsp_types::TextDocumentIdentifier {
+            uri: rule_uri.clone(),
+        },
         range: Default::default(),
         work_done_progress_params: Default::default(),
     });
@@ -1503,7 +1553,10 @@ fn test_virtual_builtin_ctrl_click_and_fallback() {
         panic!("expected Array typeDefinition response, got {td_resp:?}");
     };
     assert_eq!(td_locs.len(), 1);
-    assert_eq!(td_locs[0].uri.as_str(), "pesto-builtin://bazel/types/string.bzl");
+    assert_eq!(
+        td_locs[0].uri.as_str(),
+        "pesto-builtin://bazel/types/string.bzl"
+    );
 
     // Verify real builtin.pb stubs parse with zero syntax errors and support navigation & hover.
     for vpath in [
@@ -1597,9 +1650,378 @@ fn test_virtual_builtin_ctrl_click_and_fallback() {
     let fallback_uri = check_virtual_def(&mut client2, &bzl_uri, 0, 2, "file://");
     let fallback_path = crate::convert::path_buf_from_url(&fallback_uri).unwrap();
     assert!(fallback_path.is_file());
-    assert!(fs::read_to_string(&fallback_path).unwrap().contains("def rule("));
+    assert!(
+        fs::read_to_string(&fallback_path)
+            .unwrap()
+            .contains("def rule(")
+    );
 
     let _: () = client2.send_request::<Shutdown>(());
     client2.send_notification::<Exit>(());
     server_thread2.join().unwrap();
+}
+
+mod lifecycle {
+    use serde_json::json;
+
+    use super::*;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn make_server(ws: &TempWorkspace, lint: bool) -> (TestClient, Server) {
+        ws.write("WORKSPACE", "");
+        ws.write("BUILD.bazel", "");
+        let mut config = ServerConfig::default();
+        config.args.disable_bcr_network = true;
+        config.args.disable_workspace_indexing = true;
+        config.args.analysis_debounce_interval = 10;
+        config.args.enable_buildifier_lint = lint;
+        config.args.buildifier_path =
+            Some(ws.root.join("buildifier").to_string_lossy().to_string());
+        config.bcr_cache_dir = Some(ws.root.join(".bcr_cache"));
+        let (conn, server_conn) = Connection::memory();
+        let server = Server::new_with_bazel_context(
+            server_conn,
+            config,
+            Arc::new(MockBazelClient),
+            BazelContext {
+                info: BazelInfo {
+                    workspace: ws.root.clone(),
+                    output_base: ws.root.join("out"),
+                    ..Default::default()
+                },
+                rules: Builtins::default(),
+                bzlmod_enabled: false,
+                flag_catalog: pesto_bazel::bazel_flags::FlagCatalog::empty(),
+            },
+            false,
+        )
+        .unwrap();
+        (TestClient { conn, next_id: 1 }, server)
+    }
+
+    fn start(ws: &TempWorkspace, lint: bool) -> (TestClient, thread::JoinHandle<()>) {
+        let (client, server) = make_server(ws, lint);
+        (client, thread::spawn(move || server.run().unwrap()))
+    }
+
+    #[test]
+    fn idle_refresh_runs_after_a_save_during_cooldown() {
+        let ws = TempWorkspace::new("trailing_refresh");
+        let (client, mut server) = make_server(&ws, false);
+        let config = Arc::get_mut(&mut server.config).unwrap();
+        config.args.enable_label_completions = true;
+        config.caps.window = Some(lsp_types::WindowClientCapabilities {
+            work_done_progress: Some(true),
+            ..Default::default()
+        });
+        let now = Instant::now();
+        server.last_targets_refresh = Some(now);
+        server.refresh_all_workspace_targets();
+        assert!(server.targets_refresh_pending);
+        assert!(!server.is_refreshing_all_workspace_targets);
+
+        // Advance the elapsed time without making the test sleep. There is no
+        // subsequent input to wake the event loop until the refresh begins.
+        server.last_targets_refresh = now.checked_sub(Duration::from_secs(6));
+        let handle = thread::spawn(move || server.run().unwrap());
+        let Message::Request(progress) = client.conn.receiver.recv_timeout(TIMEOUT).unwrap() else {
+            panic!("expected target refresh progress");
+        };
+        assert_eq!(progress.params["token"], "RefreshAllWorkspaceTargets");
+        stop(client, handle);
+    }
+
+    #[test]
+    fn shutdown_with_queued_requests_ignores_late_results() {
+        use crate::event_loop::Task;
+
+        let ws = TempWorkspace::new("queued_shutdown");
+        let (client, server) = make_server(&ws, false);
+        let (began, started) = crossbeam_channel::bounded(4);
+        let (release, blocked) = crossbeam_channel::bounded::<()>(0);
+        // Keep all four background workers busy while a formatting request queues.
+        for _ in 0..4 {
+            let began = began.clone();
+            let blocked = blocked.clone();
+            server.bg_task_pool.spawn(move || {
+                began.send(()).unwrap();
+                let _ = blocked.recv();
+                Task::AnalysisRequested(Vec::new())
+            });
+        }
+        for _ in 0..4 {
+            started.recv_timeout(TIMEOUT).unwrap();
+        }
+        let handle = thread::spawn(move || server.run().unwrap());
+        let uri = url_from_path_buf(ws.write("defs.bzl", "")).unwrap();
+        client.open(&uri, "a = 1\n");
+        client.format(&uri);
+        stop(client, handle);
+        drop(release);
+        drop(began);
+        assert!(matches!(
+            started.recv_timeout(TIMEOUT),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    fn stop(mut client: TestClient, handle: thread::JoinHandle<()>) {
+        client.send_request::<Shutdown>(());
+        client.send_notification::<Exit>(());
+        handle.join().unwrap();
+    }
+
+    impl TestClient {
+        fn notify(&self, method: &str, params: serde_json::Value) {
+            self.conn
+                .sender
+                .send(Message::Notification(Notification::new(
+                    method.into(),
+                    params,
+                )))
+                .unwrap();
+        }
+        fn open(&self, uri: &lsp_types::Uri, text: &str) {
+            self.notify("textDocument/didOpen", json!({"textDocument": {"uri":uri,"version":1,"languageId":"starlark","text":text}}));
+        }
+        fn edit(&self, uri: &lsp_types::Uri, text: &str, version: i32) {
+            self.notify("textDocument/didChange", json!({"textDocument": {"uri":uri,"version":version},"contentChanges":[{"text":text}]}));
+        }
+        fn diagnostics(&self, uri: &lsp_types::Uri) -> lsp_types::PublishDiagnosticsParams {
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                if let Message::Notification(n) =
+                    self.conn.receiver.recv_deadline(deadline).unwrap()
+                    && n.method == "textDocument/publishDiagnostics"
+                {
+                    let p: lsp_types::PublishDiagnosticsParams =
+                        serde_json::from_value(n.params).unwrap();
+                    if &p.uri == uri {
+                        return p;
+                    }
+                }
+            }
+        }
+        fn format(&self, uri: &lsp_types::Uri) {
+            self
+            .conn
+            .sender
+            .send(Message::Request(Request::new(
+                0.into(),
+                "textDocument/formatting".into(),
+                json!({"textDocument":{"uri":uri},"options":{"tabSize":4, "insertSpaces":true}}),
+            )))
+            .unwrap();
+        }
+        fn request_error(&self, id: i32) -> i32 {
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                if let Message::Response(r) = self.conn.receiver.recv_deadline(deadline).unwrap()
+                    && r.id == RequestId::from(id)
+                {
+                    return r.response_result.unwrap_err().code;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_index_blocks_target_rename() {
+        let ws = TempWorkspace::new("rename_without_index");
+        let (client, handle) = start(&ws, false);
+        let uri = url_from_path_buf(ws.root.join("BUILD.bazel")).unwrap();
+        client.open(&uri, "filegroup(name='lib')\n");
+        client.conn.sender.send(Message::Request(Request::new(
+            0.into(),
+            "textDocument/rename".into(),
+            json!({"textDocument": {"uri": uri}, "position": {"line": 0, "character": 17}, "newName": "other"}),
+        ))).unwrap();
+        assert_eq!(
+            client.request_error(0),
+            lsp_server::ErrorCode::RequestFailed as i32
+        );
+        stop(client, handle);
+    }
+
+    #[test]
+    fn invalid_params_do_not_kill_the_server() {
+        let ws = TempWorkspace::new("bad_params");
+        let (client, handle) = start(&ws, false);
+        client
+            .conn
+            .sender
+            .send(Message::Request(Request::new(
+                0.into(),
+                "textDocument/hover".into(),
+                json!({}),
+            )))
+            .unwrap();
+        assert_eq!(client.request_error(0), -32602);
+        client.notify("textDocument/didChange", json!({}));
+        client.notify("custom/unknown", json!({}));
+        stop(client, handle);
+    }
+
+    #[test]
+    fn close_restores_disk_and_removes_deleted_documents() {
+        let ws = TempWorkspace::new("close");
+        let (mut client, handle) = start(&ws, false);
+        let path = ws.write("defs.bzl", "initial = 1\n");
+        let uri = url_from_path_buf(&path).unwrap();
+        for (text, change_type) in [(Some("def disk_only():\n    pass\n"), 2), (None, 3)] {
+            client.open(&uri, "def draft_only():\n    pass\n");
+            if let Some(text) = text {
+                ws.write("defs.bzl", text);
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            client.notify(
+                "workspace/didChangeWatchedFiles",
+                json!({"changes":[{"uri":uri,"type":change_type}]}),
+            );
+            wait_for_workspace_symbol(&mut client, "draft_only");
+            client.notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}));
+            let found =
+                client.send_request::<WorkspaceSymbolRequest>(lsp_types::WorkspaceSymbolParams {
+                    query: "only".into(),
+                    ..Default::default()
+                });
+            let symbols = serde_json::to_value(found).unwrap();
+            assert!(!symbols.to_string().contains("draft_only"));
+            assert_eq!(symbols.to_string().contains("disk_only"), text.is_some());
+        }
+        stop(client, handle);
+    }
+
+    #[test]
+    fn rechecks_open_importers_without_editing_them() {
+        let ws = TempWorkspace::new("recheck");
+        let (client, handle) = start(&ws, false);
+        let defs = url_from_path_buf(ws.write("defs.bzl", "value = 1\n")).unwrap();
+        let main = url_from_path_buf(ws.write("main.bzl", "")).unwrap();
+        client.open(&defs, "value = 1\n");
+        client.open(&main, "load(\"//:defs.bzl\", \"value\")\nresult = value\n");
+        assert!(client.diagnostics(&main).diagnostics.is_empty());
+        client.edit(&defs, "other = 1\n", 2);
+        let error = client.diagnostics(&main);
+        assert_eq!(error.version, Some(1));
+        assert!(
+            error
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("value"))
+        );
+        client.notify(
+            "textDocument/didClose",
+            json!({"textDocument":{"uri":defs}}),
+        );
+        assert!(client.diagnostics(&main).diagnostics.is_empty());
+        fs::remove_file(ws.root.join("defs.bzl")).unwrap();
+        client.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({"changes":[{"uri":defs,"type":3}]}),
+        );
+        let deleted = client.diagnostics(&main);
+        assert!(
+            deleted
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("Could not resolve module")),
+            "{deleted:?}"
+        );
+        ws.write("defs.bzl", "value = 3\n");
+        client.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({"changes":[{"uri":defs,"type":1}]}),
+        );
+        assert!(client.diagnostics(&main).diagnostics.is_empty());
+        stop(client, handle);
+    }
+
+    #[cfg(unix)]
+    fn blocked_tool(ws: &TempWorkspace) {
+        use std::os::unix::fs::PermissionsExt;
+        // Hold the first invocation until a specific client action has completed.
+        let path = ws.write("buildifier", r#"#!/bin/sh
+cd "${0%/*}" || exit 1
+text=$(cat)
+case "$text" in
+  *old_marker*)
+    touch started
+    while [ -e started ] && [ ! -e release ]; do sleep 0.01; done
+    echo '{"files":[{"warnings":[{"message":"stale","start":{"line":1,"column":1},"end":{"line":1,"column":2}}]}]}'
+    ;;
+  *) echo '{"files":[{"warnings":[]}]}' ;;
+esac
+"#);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn wait_started(ws: &TempWorkspace) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !ws.root.join("started").exists() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cancel_while_formatting_does_not_block_an_edit() {
+        let ws = TempWorkspace::new("cancel");
+        blocked_tool(&ws);
+        let (client, handle) = start(&ws, false);
+        let uri = url_from_path_buf(ws.write("defs.bzl", "")).unwrap();
+        client.open(&uri, "old_marker=1\n");
+        client.format(&uri);
+        wait_started(&ws);
+        client.notify("$/cancelRequest", json!({"id":0}));
+        assert_eq!(client.request_error(0), -32800);
+        client.edit(&uri, "fresh=2\n", 2);
+        while client.diagnostics(&uri).version == Some(1) {}
+        stop(client, handle);
+        ws.write("release", "");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn never_replay_formatting_after_reopening_the_same_version() {
+        let ws = TempWorkspace::new("reopen");
+        blocked_tool(&ws);
+        let (client, handle) = start(&ws, false);
+        let uri = url_from_path_buf(ws.write("defs.bzl", "")).unwrap();
+        client.open(&uri, "old_marker=1\n");
+        client.format(&uri);
+        wait_started(&ws);
+        client.notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}));
+        client.open(&uri, "fresh=2\n");
+        while client.diagnostics(&uri).version.is_some() {}
+        assert_eq!(client.diagnostics(&uri).version, Some(1));
+        ws.write("release", "");
+        assert_eq!(client.request_error(0), -32801);
+        stop(client, handle);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stale_lint_never_publishes_as_new_version() {
+        let ws = TempWorkspace::new("stale");
+        blocked_tool(&ws);
+        let (client, handle) = start(&ws, true);
+        let uri = url_from_path_buf(ws.write("defs.bzl", "")).unwrap();
+        client.open(&uri, "old_marker = 1\n");
+        wait_started(&ws);
+        client.edit(&uri, "fresh = 2\n", 2);
+        ws.write("release", "");
+        let mut result = client.diagnostics(&uri);
+        // Version 1 is legitimate only if the result won the race with didChange.
+        if result.version == Some(1) {
+            result = client.diagnostics(&uri);
+        }
+        assert_eq!(result.version, Some(2));
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        stop(client, handle);
+    }
 }

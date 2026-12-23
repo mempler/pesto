@@ -189,30 +189,42 @@ pub(crate) fn lsp_workspace_edit_from_native(
     snapshot: &ServerSnapshot,
     edits: Vec<(FileId, Vec<pesto_ide::TextEdit>)>,
 ) -> anyhow::Result<lsp_types::WorkspaceEdit> {
+    let versioned = snapshot.config.supports_document_changes();
+    let mut documents = Vec::new();
     #[expect(clippy::mutable_key_type)]
     let mut changes: HashMap<lsp_types::Uri, Vec<lsp_types::TextEdit>> = HashMap::new();
     for (file_id, file_edits) in edits {
-        let Some(line_index) = snapshot.analysis_snapshot.line_index(file_id)? else {
-            continue;
-        };
+        // Dropping one unconvertible edit can leave a cross-file rename half applied.
+        let line_index = snapshot
+            .analysis_snapshot
+            .line_index(file_id)?
+            .ok_or_else(|| anyhow!("Missing document for workspace edit"))?;
         let path = snapshot.document_manager.read().lookup_by_file_id(file_id);
-        let Some(uri) = url_from_path_buf(path) else {
-            continue;
-        };
-        let lsp_edits: Vec<_> = file_edits
-            .into_iter()
-            .filter_map(|edit| {
-                Some(lsp_types::TextEdit {
-                    range: lsp_range_from_text_range(edit.range, line_index)?,
-                    new_text: edit.new_text,
-                })
-            })
-            .collect();
-        changes.entry(uri).or_default().extend(lsp_edits);
+        let uri = url_from_path_buf(path).ok_or_else(|| anyhow!("Invalid document URI"))?;
+        let mut lsp_edits = Vec::with_capacity(file_edits.len());
+        for edit in file_edits {
+            let range = lsp_range_from_text_range(edit.range, line_index)
+                .ok_or_else(|| anyhow!("Invalid edit range for {uri:?}"))?;
+            lsp_edits.push(lsp_types::TextEdit {
+                range,
+                new_text: edit.new_text,
+            });
+        }
+        if versioned {
+            documents.push(lsp_types::TextDocumentEdit {
+                text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                    uri,
+                    version: snapshot.open_versions.get(&file_id).copied(),
+                },
+                edits: lsp_edits.into_iter().map(lsp_types::OneOf::Left).collect(),
+            });
+        } else {
+            changes.entry(uri).or_default().extend(lsp_edits);
+        }
     }
-
     Ok(lsp_types::WorkspaceEdit {
-        changes: Some(changes),
+        changes: (!versioned).then_some(changes),
+        document_changes: versioned.then_some(lsp_types::DocumentChanges::Edits(documents)),
         ..Default::default()
     })
 }

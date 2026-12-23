@@ -2,6 +2,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crate::bazel_flags::FlagCatalog;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Span {
     pub start: usize,
@@ -155,13 +157,14 @@ impl BazelrcFile {
                 {
                     if let (Some(val), Some(val_span)) = (value.as_deref(), *value_span) {
                         if !val.is_empty() {
-                            out.push((val, val_span));
+                            let raw = &arg.raw[val_span.start - arg.span.start..];
+                            out.push((val, config_span(raw, val_span)));
                         }
                     } else if let Some(next) = line.args.get(idx + 1)
                         && matches!(next.kind, BazelrcArgKind::Value)
                         && !next.unquoted.is_empty()
                     {
-                        out.push((next.unquoted.as_str(), next.span));
+                        out.push((next.unquoted.as_str(), config_span(&next.raw, next.span)));
                         idx += 1;
                     }
                 }
@@ -290,6 +293,23 @@ struct RawToken {
 }
 
 pub fn parse(input: &str) -> BazelrcFile {
+    parse_with_catalog(input, &FlagCatalog::default())
+}
+
+// Config names are editable. Keep the surrounding quotes outside the edit.
+fn config_span(raw: &str, span: Span) -> Span {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'"' | b'\'') && bytes.first() == bytes.last() {
+        Span::new(span.start + 1, span.end - 1)
+    } else {
+        span
+    }
+}
+
+/// Classify space-separated option values once, before diagnostics, references
+/// and other consumers interpret the tokens. A compiler argument that looks
+/// like a Bazel flag (e.g. `--copt --config=debug`) is still a value.
+pub fn parse_with_catalog(input: &str, catalog: &FlagCatalog) -> BazelrcFile {
     let mut items = Vec::new();
     let mut errors = Vec::new();
     let bytes = input.as_bytes();
@@ -398,13 +418,17 @@ pub fn parse(input: &str) -> BazelrcFile {
         let (command, command_span, colon_span, config, config_span) =
             if let Some(colon_rel) = first.raw.find(':') {
                 let cmd = first.raw[..colon_rel].to_string();
-                let cfg = first.raw[colon_rel + 1..].to_string();
+                let raw_cfg = &first.raw[colon_rel + 1..];
+                let cfg = unquote_simple(raw_cfg);
                 let cmd_span = Span::new(first.span.start, first.span.start + colon_rel);
                 let c_span = Span::new(
                     first.span.start + colon_rel,
                     first.span.start + colon_rel + 1,
                 );
-                let cfg_span = Span::new(first.span.start + colon_rel + 1, first.span.end);
+                let cfg_span = config_span(
+                    raw_cfg,
+                    Span::new(first.span.start + colon_rel + 1, first.span.end),
+                );
                 if cfg.is_empty() {
                     errors.push(BazelrcParseError {
                         message: "Empty `:config` name".to_string(),
@@ -432,22 +456,35 @@ pub fn parse(input: &str) -> BazelrcFile {
         }
 
         let mut after_double_dash = false;
+        let mut needs_value = false;
         let args: Vec<BazelrcArg> = tokens
             .iter()
             .skip(1)
             .map(|tok| {
-                if after_double_dash {
-                    return BazelrcArg {
-                        raw: tok.raw.clone(),
-                        unquoted: tok.unquoted.clone(),
-                        span: tok.span,
-                        kind: BazelrcArgKind::Value,
-                    };
-                }
-                let kind = classify_arg(tok);
-                if matches!(kind, BazelrcArgKind::DoubleDash) {
-                    after_double_dash = true;
-                }
+                let kind = if after_double_dash || (needs_value && tok.raw != "--") {
+                    BazelrcArgKind::Value
+                } else {
+                    classify_arg(tok)
+                };
+                needs_value = match &kind {
+                    BazelrcArgKind::LongFlag {
+                        name, value: None, ..
+                    } => catalog
+                        .lookup_flag(name)
+                        .map_or(name == "config", |m| !m.negated && m.flag.requires_value),
+                    BazelrcArgKind::ShortFlag {
+                        abbrev,
+                        value: None,
+                        ..
+                    } => catalog
+                        .lookup_abbrev(abbrev)
+                        .is_some_and(|f| f.requires_value),
+                    BazelrcArgKind::DoubleDash => {
+                        after_double_dash = true;
+                        false
+                    }
+                    _ => false,
+                };
                 BazelrcArg {
                     raw: tok.raw.clone(),
                     unquoted: tok.unquoted.clone(),
@@ -733,10 +770,8 @@ mod tests {
 
     #[test]
     fn parses_repo_bazelrc_cleanly() {
-        let contents =
-            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.bazelrc"))
-                .unwrap();
-        let parsed = parse(&contents);
+        let contents = include_str!("../../../.bazelrc");
+        let parsed = parse(contents);
         assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
         assert!(parsed.has_enable_platform_specific_config());
         let configs: Vec<&str> = parsed

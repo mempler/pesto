@@ -281,7 +281,17 @@ fn normalize_builtin_type_name(name: &str) -> &str {
 fn is_intrinsic_type_name(name: &str) -> bool {
     matches!(
         normalize_builtin_type_name(name),
-        "string" | "bytes" | "list" | "dict" | "struct" | "Attribute" | "bool" | "int" | "float" | "range" | "tuple"
+        "string"
+            | "bytes"
+            | "list"
+            | "dict"
+            | "struct"
+            | "Attribute"
+            | "bool"
+            | "int"
+            | "float"
+            | "range"
+            | "tuple"
     )
 }
 
@@ -505,7 +515,11 @@ fn intrinsic_func_info(
     }
 }
 
-fn intrinsic_class_methods(db: &dyn Db, class_name: &str, class: IntrinsicClass) -> Vec<BuiltinFuncInfo> {
+fn intrinsic_class_methods(
+    db: &dyn Db,
+    class_name: &str,
+    class: IntrinsicClass,
+) -> Vec<BuiltinFuncInfo> {
     let subst = Substitution::new_identity(class.num_vars(db));
     let mut methods: Vec<BuiltinFuncInfo> = intrinsic_field_types(db, class)
         .field_tys(db)
@@ -640,7 +654,9 @@ impl<'a> Semantics<'a> {
                     TyKind::BuiltinType(bt, _) => Some(bt.doc(self.db).clone()),
                     _ => None,
                 })
-                .unwrap_or_else(|| "A specialized set data structure supporting efficient merging.".to_string());
+                .unwrap_or_else(|| {
+                    "A specialized set data structure supporting efficient merging.".to_string()
+                });
             let class = intrinsic_types(self.db).depset_base_class(self.db);
             return Some(BuiltinTypeInfo {
                 name: "depset".to_string(),
@@ -1279,9 +1295,10 @@ impl Type {
         else {
             return None;
         };
-        attrs.attrs.iter().find_map(|(name, attr)| {
-            (name.as_str() == attr_name).then(|| attr.as_ref()?.source.clone())?
-        })
+        attrs
+            .attrs
+            .iter()
+            .find_map(|(name, attr)| (name.as_str() == attr_name).then(|| attr.as_ref()?.source)?)
     }
 
     pub fn ctx_rule_attr_source(
@@ -1293,9 +1310,10 @@ impl Type {
         else {
             return None;
         };
-        attrs.attrs.iter().find_map(|(name, attr)| {
-            (name.as_str() == attr_name).then(|| attr.as_ref()?.source.clone())?
-        })
+        attrs
+            .attrs
+            .iter()
+            .find_map(|(name, attr)| (name.as_str() == attr_name).then(|| attr.as_ref()?.source)?)
     }
 
     pub fn builtin_type_target(&self, db: &dyn Db) -> Option<BuiltinTarget> {
@@ -1419,10 +1437,7 @@ impl Type {
     pub fn builtin_member_target(&self, db: &dyn Db, member_name: &str) -> Option<BuiltinTarget> {
         match self.ty.kind() {
             TyKind::BuiltinType(bt, _) => {
-                let has_member = bt
-                    .fields(db)
-                    .iter()
-                    .any(|f| f.name.as_str() == member_name)
+                let has_member = bt.fields(db).iter().any(|f| f.name.as_str() == member_name)
                     || bt
                         .methods(db)
                         .iter()
@@ -1451,7 +1466,11 @@ impl Type {
                     member: Some(member_name.to_string()),
                     param: None,
                 }),
-            TyKind::Depset(_) | TyKind::String(_) | TyKind::Bytes | TyKind::List(_) | TyKind::Dict(_, _, _) => {
+            TyKind::Depset(_)
+            | TyKind::String(_)
+            | TyKind::Bytes
+            | TyKind::List(_)
+            | TyKind::Dict(_, _, _) => {
                 let type_name = match self.ty.kind() {
                     TyKind::Depset(_) => "depset",
                     TyKind::String(_) => "string",
@@ -1647,9 +1666,7 @@ impl Callable {
 
     pub fn forwarded_rule_attrs_sources(&self, db: &dyn Db) -> Vec<InFile<ast::DictExpr>> {
         match &self.0 {
-            CallableInner::HirDef(def) => {
-                with_tcx(db, |tcx| tcx.forwarded_rule_attrs_sources(def))
-            }
+            CallableInner::HirDef(def) => with_tcx(db, |tcx| tcx.forwarded_rule_attrs_sources(def)),
             _ => Vec::new(),
         }
     }
@@ -1715,6 +1732,24 @@ impl Callable {
 
     pub fn is_user_defined(&self) -> bool {
         matches!(self.0, CallableInner::HirDef(_))
+    }
+
+    /// Whether a rule or symbolic macro declares this argument as a label
+    /// or list of labels. Other callables do not expose an attribute schema.
+    pub fn is_label_attribute(&self, db: &dyn Db, name: &str) -> Option<bool> {
+        use typeck::AttributeKind;
+        let (_, attr) = match &self.0 {
+            CallableInner::Rule(rule) => rule.attrs(db).find(|(n, _)| n.as_str() == name)?,
+            CallableInner::Macro(mac) => mac.attrs().find(|(n, _)| n.as_str() == name)?,
+            _ => return None,
+        };
+        Some(matches!(
+            attr.kind,
+            AttributeKind::Label
+                | AttributeKind::LabelList
+                | AttributeKind::DormantLabel
+                | AttributeKind::DormantLabelList
+        ))
     }
 
     pub fn is_rule(&self) -> bool {

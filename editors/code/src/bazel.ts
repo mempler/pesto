@@ -205,7 +205,13 @@ function extractTopLevelNameArg(content: string, openParenIndex: number): {
           const quote = content[i];
           if (quote === '"' || quote === "'") {
             const str = readStringLiteral(content, i);
-            name = str.value;
+            const next = skipWhitespaceAndComments(content, str.nextIndex).index;
+            // Do not turn a prefix of a computed name or an escape sequence
+            // we cannot decode into a command for a different target.
+            if ((content[next] === ',' || content[next] === ')') &&
+                !content.slice(i, str.nextIndex).includes('\\')) {
+              name = str.value;
+            }
             i = str.nextIndex;
             newlines += str.newlines;
           }
@@ -217,7 +223,7 @@ function extractTopLevelNameArg(content: string, openParenIndex: number): {
     i += 1;
   }
 
-  return { name, endIndex: i, newlines };
+  return { name: depth === 0 ? name : undefined, endIndex: i, newlines };
 }
 
 export function parseBuildFileTargets(content: string): ParsedBuildTarget[] {

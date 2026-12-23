@@ -80,6 +80,10 @@ rust_library(
 
 rust_test(
     name = "pesto_bazel_test",
+    compile_data = [
+        "//:.bazeliskrc",
+        "//:.bazelrc",
+    ],
     crate = ":pesto_bazel",
     lint_config = ":lints",
     rustc_flags = [

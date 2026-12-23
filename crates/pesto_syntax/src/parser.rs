@@ -56,7 +56,7 @@ pub fn parse_module(input: &str, errors_sink: &mut dyn FnMut(SyntaxError)) -> Pa
     let output = parse(&str_with_tokens.to_input());
     let mut builder = GreenNodeBuilder::new();
 
-    add_lexer_errors(&str_with_tokens, errors_sink);
+    add_lexer_errors(&str_with_tokens, 0, errors_sink);
 
     str_with_tokens.build_with_trivia(output, &mut |str_step| match str_step {
         StrStep::Start { kind } => {
@@ -109,7 +109,8 @@ fn build_type_comment(
     let str_with_tokens =
         StrWithTokens::new_for_type_comment(&text[TYPE_COMMENT_PREFIX_STR.len()..]);
     let output = parse_type_list(&str_with_tokens.to_input());
-    add_lexer_errors(&str_with_tokens, errors_sink);
+    let base = (text_start + TYPE_COMMENT_PREFIX_STR.len()) as u32;
+    add_lexer_errors(&str_with_tokens, base, errors_sink);
 
     str_with_tokens.build_with_trivia(output, &mut |str_step| match str_step {
         StrStep::Start { kind } => builder.start_node(StarlarkLanguage::kind_to_raw(kind)),
@@ -118,9 +119,7 @@ fn build_type_comment(
             builder.token(StarlarkLanguage::kind_to_raw(kind), text);
         }
         StrStep::Error { message, pos } => {
-            let offset = ((text_start + TYPE_COMMENT_PREFIX_STR.len()) as u32
-                + str_with_tokens.token_pos(pos))
-            .into();
+            let offset = (base + str_with_tokens.token_pos(pos)).into();
             errors_sink(SyntaxError {
                 message,
                 range: TextRange::new(offset, offset),
@@ -131,13 +130,17 @@ fn build_type_comment(
     builder.finish_node();
 }
 
-fn add_lexer_errors(str_with_tokens: &StrWithTokens<'_>, errors_sink: &mut dyn FnMut(SyntaxError)) {
+fn add_lexer_errors(
+    str_with_tokens: &StrWithTokens<'_>,
+    base: u32,
+    errors_sink: &mut dyn FnMut(SyntaxError),
+) {
     for lexer_error in str_with_tokens.lexer_errors() {
         errors_sink(SyntaxError {
             message: lexer_error.message.to_string(),
             range: TextRange::new(
-                TextSize::new(lexer_error.start as u32),
-                TextSize::new(lexer_error.end as u32),
+                TextSize::new(base + lexer_error.start as u32),
+                TextSize::new(base + lexer_error.end as u32),
             ),
         });
     }
@@ -145,4 +148,56 @@ fn add_lexer_errors(str_with_tokens: &StrWithTokens<'_>, errors_sink: &mut dyn F
 
 pub fn line_index(input: &str) -> LineIndex {
     LineIndex::new(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_prefixes_preserves_input_and_recovers_after_load() {
+        for source in [
+            "x = 1; load(\":lib.bzl\", \"y\")\n",
+            "def f(): load(\":lib.bzl\", \"y\")\n",
+            "load(\":a.bzl\", b = \"x\")\nfilegroup(name = \"é\", srcs = [\":x\"])\n",
+            "def f(x):\n    for i in [x, x]:\n        print(i)\n",
+            "x = 'unterminated\n",
+        ] {
+            let input = format!("{source}after = 42\n");
+            for (end, _) in input.char_indices() {
+                let prefix = &input[..end];
+                let tree = parse_module(prefix, &mut |err| {
+                    assert!(usize::from(err.range.end()) <= end, "{prefix:?} {err:?}");
+                });
+                assert_eq!(tree.syntax().to_string(), prefix);
+            }
+            let tree = parse_module(&input, &mut |_| {});
+            assert!(
+                tree.syntax()
+                    .children()
+                    .any(|node| node.kind() == ASSIGN_STMT && node.to_string() == "after = 42"),
+                "{tree:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn type_comment_lexer_errors_have_file_offsets() {
+        let input = "# café\ndef f():\n    # type: (\"abc) -> int\n    pass\n";
+        let mut errors = Vec::new();
+        parse_module(input, &mut |err| errors.push(err));
+        let quote = input.find('"').unwrap();
+        assert!(
+            errors
+                .iter()
+                .any(|err| usize::from(err.range.start()) == quote && !err.range.is_empty()),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .all(|err| usize::from(err.range.start()) >= quote),
+            "{errors:?}"
+        );
+    }
 }

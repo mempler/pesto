@@ -1,15 +1,17 @@
+import * as path from 'node:path';
 import * as vscode from 'vscode';
+import type { Middleware } from 'vscode-languageclient/node';
 import {
   computePackagePath,
+  findNearestBazelRootSync,
   findTargetAtLine,
   formatTargetLabel,
   isBuildFileName,
   parseBuildFileTargets,
-  ParsedBuildTarget,
 } from './bazel.js';
 import { resolveServerBinary } from './binary.js';
 import { buildCheckArgs, expandPathVariables } from './config.js';
-import { getWorkspaceFolderForUri, readPestoConfig, showNotification } from './util.js';
+import { CommandOrigin, readPestoConfig, resolveCommandOrigin, showNotification } from './util.js';
 
 export const BAZEL_TASK_TYPE = 'bazel';
 
@@ -22,44 +24,55 @@ export interface BazelTaskDefinition extends vscode.TaskDefinition {
   cwd?: string;
 }
 
-export interface TargetLike {
-  label?: string;
-  workspaceFolder?: vscode.WorkspaceFolder;
-}
-
 export type TargetFilter = 'all' | 'test' | 'binary';
+
+// The server supplies a label only. Preserve its originating document when
+// VS Code invokes a lens after focus has moved elsewhere.
+export const provideCodeLenses: Middleware['provideCodeLenses'] = async (document, token, next) => {
+  const lenses = await next(document, token);
+  for (const lens of lenses ?? []) {
+    const command = lens.command;
+    if (command?.command === 'pesto.bazelBuild' || command?.command === 'pesto.bazelTest') {
+      const targetLabel = command.arguments?.[0];
+      if (typeof targetLabel === 'string') {
+        command.arguments = [{ targetLabel, buildFileUri: document.uri }];
+      }
+    }
+  }
+  return lenses;
+};
 
 function extractArgLabel(arg: unknown): string | undefined {
   if (typeof arg === 'string' && arg.trim().length > 0) {
     return arg.trim();
   }
   if (arg && typeof arg === 'object' && 'targetLabel' in arg) {
-    const value = (arg as { targetLabel?: unknown }).targetLabel;
+    const value = arg.targetLabel;
     if (typeof value === 'string' && value.trim().length > 0) {
       return value.trim();
     }
   }
   if (arg && typeof arg === 'object' && 'packageLabel' in arg) {
-    const value = (arg as { packageLabel?: unknown }).packageLabel;
+    const value = arg.packageLabel;
     if (typeof value === 'string' && value.trim().length > 0) {
-      return `${value.trim()}/...`;
+      return value.trim() === '//' ? '//...' : `${value.trim()}/...`;
     }
   }
   return undefined;
 }
 
-function extractArgFolder(arg: unknown): vscode.WorkspaceFolder | undefined {
-  if (arg && typeof arg === 'object' && 'workspaceFolder' in arg) {
-    const value = (arg as { workspaceFolder?: unknown }).workspaceFolder;
-    if (value && typeof value === 'object' && 'uri' in value) {
-      return value as vscode.WorkspaceFolder;
-    }
-  }
-  return undefined;
+function bazelSettings(folder: vscode.WorkspaceFolder) {
+  const { bazel, server } = readPestoConfig(folder);
+  const bazelPath = expandPathVariables(server.bazelPath ?? '', folder.uri.fsPath) || 'bazel';
+  return { bazel, bazelPath };
 }
 
-export function createBazelTask(
-  folder: vscode.WorkspaceFolder,
+function taskOrigin(folder: vscode.WorkspaceFolder): CommandOrigin {
+  return { folder, root: findNearestBazelRootSync(folder.uri.fsPath) ?? folder.uri.fsPath };
+}
+
+function createBazelTask(
+  { folder, root }: CommandOrigin,
   definition: BazelTaskDefinition,
   bazelPath: string,
 ): vscode.Task {
@@ -72,7 +85,7 @@ export function createBazelTask(
   ];
   const cwd = definition.cwd
     ? expandPathVariables(definition.cwd, folder.uri.fsPath)
-    : folder.uri.fsPath;
+    : root;
   const execution = new vscode.ProcessExecution(bazelPath, args, { cwd });
   const tail = [...(definition.args ?? []), ...targets].join(' ');
   const taskName = targets.length > 0
@@ -102,50 +115,51 @@ export class BazelTaskProvider implements vscode.TaskProvider {
     }
     const tasks: vscode.Task[] = [];
     for (const folder of folders) {
-      const config = readPestoConfig(folder);
-      const bazelPath = config.server.bazelPath
-        ? expandPathVariables(config.server.bazelPath, folder.uri.fsPath)
-        : 'bazel';
+      if (folder.uri.scheme !== 'file') {
+        continue;
+      }
+      const origin = taskOrigin(folder);
+      const { bazel, bazelPath } = bazelSettings(folder);
       tasks.push(
         createBazelTask(
-          folder,
+          origin,
           {
             type: BAZEL_TASK_TYPE,
             command: 'build',
             targets: ['//...'],
-            startupArgs: config.bazel.startupArgs,
-            args: config.bazel.buildArgs,
+            startupArgs: bazel.startupArgs,
+            args: bazel.buildArgs,
           },
           bazelPath,
         ),
         createBazelTask(
-          folder,
+          origin,
           {
             type: BAZEL_TASK_TYPE,
             command: 'test',
             targets: ['//...'],
-            startupArgs: config.bazel.startupArgs,
-            args: config.bazel.testArgs,
+            startupArgs: bazel.startupArgs,
+            args: bazel.testArgs,
           },
           bazelPath,
         ),
         createBazelTask(
-          folder,
+          origin,
           {
             type: BAZEL_TASK_TYPE,
             command: 'mod',
             args: ['tidy'],
-            startupArgs: config.bazel.startupArgs,
+            startupArgs: bazel.startupArgs,
           },
           bazelPath,
         ),
         createBazelTask(
-          folder,
+          origin,
           {
             type: BAZEL_TASK_TYPE,
             command: 'fetch',
             targets: ['//...'],
-            startupArgs: config.bazel.startupArgs,
+            startupArgs: bazel.startupArgs,
           },
           bazelPath,
         ),
@@ -163,18 +177,15 @@ export class BazelTaskProvider implements vscode.TaskProvider {
     ) {
       return undefined;
     }
-    const folder =
-      task.scope && typeof task.scope !== 'number'
-        ? task.scope
-        : getWorkspaceFolderForUri();
-    if (!folder) {
+    const folders = vscode.workspace.workspaceFolders ?? [];
+    const folder = task.scope && typeof task.scope !== 'number'
+      ? task.scope
+      : folders.length === 1 ? folders[0] : undefined;
+    if (!vscode.workspace.isTrusted || !folder || folder.uri.scheme !== 'file') {
       return undefined;
     }
-    const config = readPestoConfig(folder);
-    const bazelPath = config.server.bazelPath
-      ? expandPathVariables(config.server.bazelPath, folder.uri.fsPath)
-      : 'bazel';
-    return createBazelTask(folder, definition as BazelTaskDefinition, bazelPath);
+    const { bazelPath } = bazelSettings(folder);
+    return createBazelTask(taskOrigin(folder), definition as BazelTaskDefinition, bazelPath);
   }
 }
 
@@ -182,53 +193,42 @@ export async function resolveTargetForCommand(
   arg?: unknown,
   filter: TargetFilter = 'all',
   placeHolder = 'Select or enter a Bazel target (e.g. //pkg:target)',
-): Promise<{ target: string; folder?: vscode.WorkspaceFolder } | undefined> {
+): Promise<(CommandOrigin & { target: string }) | undefined> {
+  const active = vscode.window.activeTextEditor;
+  const origin = await resolveCommandOrigin(arg);
+  if (!origin) {
+    return undefined;
+  }
   const explicitLabel = extractArgLabel(arg);
-  const explicitFolder = extractArgFolder(arg);
   if (explicitLabel) {
-    return { target: explicitLabel, folder: explicitFolder ?? getWorkspaceFolderForUri() };
+    return { ...origin, target: explicitLabel };
   }
 
-  const editor = vscode.window.activeTextEditor;
-  const folder = getWorkspaceFolderForUri(editor?.document.uri);
-  if (editor && editor.document.uri.scheme === 'file' && folder) {
-    const fileName = editor.document.uri.fsPath.split(/[\\/]/).pop() ?? '';
-    if (isBuildFileName(fileName)) {
-      const targets = parseBuildFileTargets(editor.document.getText());
-      const matchesFilter = (t: ParsedBuildTarget): boolean => {
-        if (filter === 'test') {
-          return t.isTest;
-        }
-        if (filter === 'binary') {
-          return t.isBinary;
-        }
-        return true;
-      };
-      const filtered = targets.filter(matchesFilter);
-      const pkg = computePackagePath(
-        folder.uri.fsPath,
-        vscode.Uri.joinPath(editor.document.uri, '..').fsPath,
+  const { root, uri } = origin;
+  if (uri && isBuildFileName(path.basename(uri.fsPath))) {
+    const editor = active?.document.uri.toString() === uri.toString() ? active : undefined;
+    const document = editor?.document ?? await vscode.workspace.openTextDocument(uri);
+    const targets = parseBuildFileTargets(document.getText());
+    const filtered = targets.filter((target) =>
+      filter === 'test' ? target.isTest : filter === 'binary' ? target.isBinary : true,
+    );
+    const pkg = computePackagePath(root, path.dirname(uri.fsPath));
+    const atCursor = editor && findTargetAtLine(filtered, editor.selection.active.line);
+    // If the cursor is outside a recognized target (e.g. on a computed
+    // name), ask before running even if only one other target is known.
+    const selected = atCursor ?? (!editor && filtered.length === 1 ? filtered[0] : undefined);
+    if (selected) {
+      return { ...origin, target: formatTargetLabel(pkg, selected.name) };
+    }
+    if (filtered.length > 0) {
+      const picked = await vscode.window.showQuickPick(
+        filtered.map((target) => ({
+          label: formatTargetLabel(pkg, target.name),
+          description: target.ruleKind,
+        })),
+        { placeHolder },
       );
-      const atCursor = findTargetAtLine(filtered, editor.selection.active.line);
-      if (atCursor) {
-        return { target: formatTargetLabel(pkg, atCursor.name), folder };
-      }
-      if (filtered.length === 1 && filtered[0]) {
-        return { target: formatTargetLabel(pkg, filtered[0].name), folder };
-      }
-      if (filtered.length > 1) {
-        const picked = await vscode.window.showQuickPick(
-          filtered.map((t) => ({
-            label: formatTargetLabel(pkg, t.name),
-            description: t.ruleKind,
-          })),
-          { placeHolder },
-        );
-        if (picked) {
-          return { target: picked.label, folder };
-        }
-        return undefined;
-      }
+      return picked && { ...origin, target: picked.label };
     }
   }
 
@@ -240,7 +240,7 @@ export async function resolveTargetForCommand(
   if (!input) {
     return undefined;
   }
-  return { target: input.trim(), folder };
+  return { ...origin, target: input.trim() };
 }
 
 export async function executeBazelSubcommand(
@@ -266,30 +266,21 @@ export async function executeBazelSubcommand(
   if (!resolved) {
     return;
   }
-  const folder = resolved.folder ?? getWorkspaceFolderForUri();
-  if (!folder) {
-    await showNotification('warn', 'Open a Bazel workspace folder to run Bazel tasks.', log);
-    return;
-  }
-
-  const config = readPestoConfig(folder);
-  const bazelPath = config.server.bazelPath
-    ? expandPathVariables(config.server.bazelPath, folder.uri.fsPath)
-    : 'bazel';
+  const { bazel, bazelPath } = bazelSettings(resolved.folder);
   const extraArgs =
     subcommand === 'build'
-      ? config.bazel.buildArgs
+      ? bazel.buildArgs
       : subcommand === 'test'
-        ? config.bazel.testArgs
-        : config.bazel.runArgs;
+        ? bazel.testArgs
+        : bazel.runArgs;
 
   const task = createBazelTask(
-    folder,
+    resolved,
     {
       type: BAZEL_TASK_TYPE,
       command: subcommand,
       targets: [resolved.target],
-      startupArgs: config.bazel.startupArgs,
+      startupArgs: bazel.startupArgs,
       args: extraArgs,
     },
     bazelPath,
@@ -298,85 +289,49 @@ export async function executeBazelSubcommand(
   await vscode.tasks.executeTask(task);
 }
 
-export async function executeBazelModTidy(log: vscode.LogOutputChannel): Promise<void> {
+export async function executeBazelWorkspaceCommand(
+  command: 'mod' | 'fetch',
+  arg: unknown,
+  log: vscode.LogOutputChannel,
+): Promise<void> {
+  const displayName = command === 'mod' ? 'mod tidy' : 'fetch';
   if (!vscode.workspace.isTrusted) {
-    await showNotification(
-      'warn',
-      'Running "bazel mod tidy" requires trusting the workspace.',
-      log,
-    );
+    await showNotification('warn', `Running "bazel ${displayName}" requires trusting the workspace.`, log);
     return;
   }
-  const folder = getWorkspaceFolderForUri();
-  if (!folder) {
-    await showNotification('warn', 'Open a Bazel workspace folder to run bazel mod tidy.', log);
+  const origin = await resolveCommandOrigin(arg);
+  if (!origin) {
     return;
   }
-  const config = readPestoConfig(folder);
-  const bazelPath = config.server.bazelPath
-    ? expandPathVariables(config.server.bazelPath, folder.uri.fsPath)
-    : 'bazel';
+  const { bazel, bazelPath } = bazelSettings(origin.folder);
   const task = createBazelTask(
-    folder,
+    origin,
     {
       type: BAZEL_TASK_TYPE,
-      command: 'mod',
-      args: ['tidy'],
-      startupArgs: config.bazel.startupArgs,
+      command,
+      ...(command === 'mod' ? { args: ['tidy'] } : { targets: [extractArgLabel(arg) ?? '//...'] }),
+      startupArgs: bazel.startupArgs,
     },
     bazelPath,
   );
-  log.info(`Executing Bazel task: ${bazelPath} mod tidy`);
-  await vscode.tasks.executeTask(task);
-}
-
-export async function executeBazelFetch(arg: unknown, log: vscode.LogOutputChannel): Promise<void> {
-  if (!vscode.workspace.isTrusted) {
-    await showNotification(
-      'warn',
-      'Running "bazel fetch" requires trusting the workspace.',
-      log,
-    );
-    return;
-  }
-  const explicitTarget = extractArgLabel(arg);
-  const target = explicitTarget ?? '//...';
-  const folder = extractArgFolder(arg) ?? getWorkspaceFolderForUri();
-  if (!folder) {
-    await showNotification('warn', 'Open a Bazel workspace folder to run bazel fetch.', log);
-    return;
-  }
-  const config = readPestoConfig(folder);
-  const bazelPath = config.server.bazelPath
-    ? expandPathVariables(config.server.bazelPath, folder.uri.fsPath)
-    : 'bazel';
-  const task = createBazelTask(
-    folder,
-    {
-      type: BAZEL_TASK_TYPE,
-      command: 'fetch',
-      targets: [target],
-      startupArgs: config.bazel.startupArgs,
-    },
-    bazelPath,
-  );
-  log.info(`Executing Bazel task: ${bazelPath} fetch ${target}`);
+  log.info(`Executing Bazel task: ${bazelPath} ${displayName} in ${origin.root}`);
   await vscode.tasks.executeTask(task);
 }
 
 export async function executePestoCheck(
   extensionPath: string,
+  arg: unknown,
   log: vscode.LogOutputChannel,
 ): Promise<void> {
   if (!vscode.workspace.isTrusted) {
     await showNotification('warn', 'Running "pesto check" requires trusting the workspace.', log);
     return;
   }
-  const folder = getWorkspaceFolderForUri();
-  if (!folder) {
-    await showNotification('warn', 'Open a workspace folder to run pesto check.', log);
+  const origin = await resolveCommandOrigin(arg);
+  if (!origin) {
     return;
   }
+  const { folder, root } = origin;
   const config = readPestoConfig(folder);
   const binary = resolveServerBinary({
     extensionPath,
@@ -392,7 +347,7 @@ export async function executePestoCheck(
 
   const args = buildCheckArgs(config.server, ['.'], folder.uri.fsPath);
   const execution = new vscode.ProcessExecution(binary.path, args, {
-    cwd: folder.uri.fsPath,
+    cwd: root,
   });
   const task = new vscode.Task(
     { type: 'shell' },

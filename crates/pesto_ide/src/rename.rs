@@ -35,7 +35,7 @@ fn is_valid_bazel_target_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()
-            .all(|c| c.is_ascii_graphic() && !matches!(c, '/' | ':' | '"' | '\''))
+            .all(|c| c.is_ascii_graphic() && !matches!(c, '\\' | '/' | ':' | '"' | '\''))
 }
 
 pub(crate) fn prepare_rename(db: &Database, pos: FilePosition) -> Option<(TextRange, String)> {
@@ -97,18 +97,19 @@ pub(crate) fn rename(
             }
         }
 
-        return Ok(Some(by_file.into_iter().collect()));
+        return validated_edits(db, by_file).map(Some);
     }
 
     if let Some((pkg, name, _)) = build_targets::target_at_position(db, pos) {
         if !is_valid_bazel_target_name(new_name) {
             return Err(format!("\"{new_name}\" is not a valid Bazel target name"));
         }
-        let refs = build_targets::find_target_references(db, &pkg, &name);
+        let refs = build_targets::references_for_rename(db, &pkg, &name, new_name)?;
         let mut by_file: BTreeMap<FileId, Vec<TextEdit>> = BTreeMap::new();
         for r in refs {
             let new_text = match r.kind {
-                build_targets::TargetRefKind::DeclarationName => new_name.to_string(),
+                build_targets::TargetRefKind::DeclarationName
+                | build_targets::TargetRefKind::BareRelative => new_name.to_string(),
                 build_targets::TargetRefKind::ColonRelative => format!(":{new_name}"),
                 build_targets::TargetRefKind::ExplicitPackage { pkg }
                 | build_targets::TargetRefKind::ImplicitPackage { pkg } => {
@@ -123,13 +124,44 @@ pub(crate) fn rename(
                 });
             }
         }
-        return Ok(Some(by_file.into_iter().collect()));
+        return validated_edits(db, by_file).map(Some);
     }
 
     if !is_valid_starlark_ident(new_name) {
         return Err(format!("\"{new_name}\" is not a valid Starlark identifier"));
     }
     Ok(None)
+}
+
+fn validated_edits(
+    db: &Database,
+    mut by_file: BTreeMap<FileId, Vec<TextEdit>>,
+) -> Result<FileEdits, String> {
+    for (&id, edits) in &mut by_file {
+        let file = db.get_file(id).ok_or("Missing source for rename")?;
+        let source = file.contents(db);
+        let mut updated = String::with_capacity(source.len());
+        let mut previous_end = 0;
+        edits.sort_by_key(|e| e.range.start());
+        for edit in edits {
+            let start = usize::from(edit.range.start());
+            let end = usize::from(edit.range.end());
+            updated.push_str(
+                source
+                    .get(previous_end..start)
+                    .ok_or("Overlapping or invalid rename edits")?,
+            );
+            updated.push_str(&edit.new_text);
+            previous_end = end;
+        }
+        updated.push_str(source.get(previous_end..).ok_or("Invalid rename range")?);
+        let mut valid = true;
+        pesto_syntax::parse_module(&updated, &mut |_| valid = false);
+        if !valid {
+            return Err("Cannot rename safely while an affected file has syntax errors".into());
+        }
+    }
+    Ok(by_file.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -311,6 +343,151 @@ foo()
         assert_eq!(
             apply_edits(app_src, app_edits),
             "rust_binary(name = \"app\", deps = [\"//lib:core_lib\", \"//lib:core_lib\"])\n"
+        );
+    }
+
+    fn build_fixture(src: &str) -> (Analysis, FilePosition) {
+        let (mut analysis, loader) = Analysis::new_for_test();
+        let mut fixture = Fixture::new(&mut analysis.db);
+        fixture.add_file_with_options(
+            &mut analysis.db,
+            "//pkg:BUILD.bazel",
+            src,
+            pesto_common::FileInfo {
+                api_context: pesto_bazel::APIContext::Build,
+                is_external: false,
+            },
+        );
+        loader.add_files_from_fixture(&analysis.db, &fixture);
+        let (file_id, pos) = fixture.cursor_pos.unwrap();
+        (analysis, FilePosition { file_id, pos })
+    }
+
+    #[test]
+    fn rename_only_label_arguments_using_raw_string_spans() {
+        let src = r#"# café :lib
+filegroup(name = "l$0\x69b")
+filegroup(name = "user", srcs = [":\x6cib", r':lib', '''//pkg:lib''', "lib"], tags = [":lib"])
+"#;
+        let (analysis, pos) = build_fixture(src);
+        let snap = analysis.snapshot();
+        let (range, name) = snap.prepare_rename(pos).unwrap().unwrap();
+        let source = src.replace("$0", "");
+        assert_eq!(name, "lib");
+        assert_eq!(&source[std::ops::Range::<usize>::from(range)], r"l\x69b");
+        let edits = snap.rename(pos, "renamed").unwrap().unwrap().unwrap();
+        let rewritten = apply_edits(&source, &edits[0].1);
+        assert_eq!(
+            rewritten,
+            r#"# café :lib
+filegroup(name = "renamed")
+filegroup(name = "user", srcs = [":renamed", r':renamed', '''//pkg:renamed''', "renamed"], tags = [":lib"])
+"#
+        );
+        pesto_syntax::parse_module(&rewritten, &mut |err| panic!("{err:?}"));
+
+        // Construct the inverse edits using byte offsets in the rewritten source.
+        let mut inverse = Vec::new();
+        let mut delta = 0isize;
+        for edit in &edits[0].1 {
+            let old = std::ops::Range::<usize>::from(edit.range);
+            let start = old.start.checked_add_signed(delta).unwrap();
+            let end = start + edit.new_text.len();
+            delta = end as isize - old.end as isize;
+            inverse.push(crate::TextEdit {
+                range: pesto_syntax::TextRange::new((start as u32).into(), (end as u32).into()),
+                new_text: source[old].to_string(),
+            });
+        }
+        assert_eq!(apply_edits(&rewritten, &inverse), source);
+    }
+
+    #[test]
+    fn rename_rejects_non_labels_conflicts_and_unresolved_references() {
+        let (analysis, pos) = build_fixture("filegroup(name='lib', tags=[':l$0ib'])\n");
+        assert!(analysis.snapshot().prepare_rename(pos).unwrap().is_none());
+        for extra in [
+            "filegroup(name='other')",
+            "filegroup(name='lib')",
+            "custom_rule(name='x', mystery=[':lib'])",
+            "custom_rule(name='x', data=[':lib'])",
+            "filegroup(name='x', tags=select({':lib': ['tag']}))",
+            "filegroup(name='x', srcs=['@@//pkg:lib'])",
+            "filegroup(name='x', srcs=['@//pkg:lib'])",
+            "py_binary(name='x', data=[':lib'], args=['$(rootpath :lib)'])",
+            "genrule(name='x', tools=[':lib'], cmd='cp $(location //pkg:lib) $@')",
+            "filegroup(name='x', srcs=[':lib' + suffix])",
+        ] {
+            let (analysis, pos) = build_fixture(&format!("filegroup(name='l$0ib')\n{extra}\n"));
+            assert!(
+                analysis.snapshot().rename(pos, "other").unwrap().is_err(),
+                "{extra}"
+            );
+        }
+        let (analysis, pos) = build_fixture("filegroup(name='l$0ib')\n");
+        assert!(
+            analysis
+                .snapshot()
+                .rename(pos, r"bad\name")
+                .unwrap()
+                .is_err()
+        );
+    }
+    #[test]
+    fn rename_uses_custom_rule_attribute_types() {
+        let (mut analysis, loader) = Analysis::new_for_test();
+        let mut fixture = Fixture::new(&mut analysis.db);
+        analysis.set_builtin_defs(
+            pesto_test_util::make_test_builtins(
+                vec!["rule"],
+                vec![("attr", "attr")],
+                vec![pesto_test_util::FixtureType::new(
+                    "attr",
+                    vec![],
+                    vec!["string_list", "label_list"],
+                )],
+            ),
+            pesto_bazel::Builtins::default(),
+        );
+        fixture.add_file(
+            &mut analysis.db,
+            "//:defs.bzl",
+            r#"
+def _impl(ctx):
+    pass
+custom = rule(implementation = _impl, attrs = {
+    "data": attr.string_list(),
+    "inputs": attr.label_list(),
+})
+"#,
+        );
+        let source = r#"load("//:defs.bzl", "custom")
+filegroup(name = "l$0ib")
+custom(name = "use", data = [":lib"], inputs = [":lib"])
+"#;
+        fixture.add_file_with_options(
+            &mut analysis.db,
+            "//pkg:BUILD.bazel",
+            source,
+            pesto_common::FileInfo {
+                api_context: pesto_bazel::APIContext::Build,
+                is_external: false,
+            },
+        );
+        loader.add_files_from_fixture(&analysis.db, &fixture);
+        let (file_id, pos) = fixture.cursor_pos.unwrap();
+        let edits = analysis
+            .snapshot()
+            .rename(FilePosition { file_id, pos }, "core")
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            apply_edits(&source.replace("$0", ""), &edits[0].1),
+            r#"load("//:defs.bzl", "custom")
+filegroup(name = "core")
+custom(name = "use", data = [":lib"], inputs = [":core"])
+"#
         );
     }
 }

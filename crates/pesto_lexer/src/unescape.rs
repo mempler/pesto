@@ -248,25 +248,20 @@ fn scan_byte_string_hexadecimal_escape(chars: &mut Chars<'_>) -> Result<u8, Esca
 }
 
 fn scan_hexadecimal_escape(chars: &mut Chars<'_>) -> Result<u32, EscapeError> {
-    // Process up to 6 hexadecimal digits.
-    let mut num_digits = 0;
+    // A following hex digit is part of the surrounding string, e.g. \x69b.
     let mut value = 0;
-
-    while let Some(c @ ('0'..='9' | 'a'..='f' | 'A'..='F')) = chars.clone().next() {
+    for digits in 0..2 {
+        let Some(digit) = chars.clone().next().and_then(|c| c.to_digit(16)) else {
+            return Err(if digits == 0 {
+                EscapeError::EmptyHexadecimalEscape
+            } else {
+                EscapeError::TooShortHexadecimalEscape
+            });
+        };
         chars.next();
-        let digit = c.to_digit(16).expect("invalid hexadecimal digit");
-        num_digits += 1;
         value = value * 16 + digit;
-        if num_digits > 6 {
-            break;
-        }
     }
-
-    if num_digits == 0 {
-        Err(EscapeError::EmptyHexadecimalEscape)
-    } else {
-        Ok(value)
-    }
+    Ok(value)
 }
 
 fn scan_unicode_escape(chars: &mut Chars<'_>) -> Result<char, EscapeError> {

@@ -100,21 +100,62 @@ export function readPestoConfig(scope?: vscode.ConfigurationScope): PestoConfig 
   };
 }
 
-export function getWorkspaceFolderForUri(uri?: vscode.Uri): vscode.WorkspaceFolder | undefined {
-  if (uri) {
-    const folder = vscode.workspace.getWorkspaceFolder(uri);
-    if (folder) {
-      return folder;
+export interface CommandOrigin {
+  /** VS Code's settings and task scope, which can be a subdirectory of root. */
+  folder: vscode.WorkspaceFolder;
+  /** Bazel package labels and process working directories are relative to this root. */
+  root: string;
+  uri?: vscode.Uri;
+}
+
+export async function resolveCommandOrigin(arg?: unknown): Promise<CommandOrigin | undefined> {
+  let uri: vscode.Uri | undefined;
+  let scope: vscode.Uri | undefined;
+  if (arg instanceof vscode.Uri) {
+    uri = arg;
+  } else if (arg && typeof arg === 'object') {
+    if ('buildFileUri' in arg) {
+      if (!(arg.buildFileUri instanceof vscode.Uri)) {
+        return undefined;
+      }
+      uri = arg.buildFileUri;
     }
-  }
-  const activeUri = vscode.window.activeTextEditor?.document.uri;
-  if (activeUri) {
-    const folder = vscode.workspace.getWorkspaceFolder(activeUri);
-    if (folder) {
-      return folder;
+    if ('workspaceFolder' in arg) {
+      const folder = arg.workspaceFolder;
+      if (!folder || typeof folder !== 'object' || !('uri' in folder) ||
+          !(folder.uri instanceof vscode.Uri)) {
+        return undefined;
+      }
+      scope = folder.uri;
     }
+  } else if (arg === undefined) {
+    // Capture the active resource only for a palette action, before awaiting
+    // a picker or filesystem lookup. A bare label has no reliable origin.
+    uri = vscode.window.activeTextEditor?.document.uri;
   }
-  return vscode.workspace.workspaceFolders?.[0];
+
+  const source = uri ?? scope;
+  const folders = vscode.workspace.workspaceFolders ?? [];
+  let folder = source ? vscode.workspace.getWorkspaceFolder(source) : undefined;
+  if (source && (!folder || source.scheme !== 'file')) {
+    if (arg !== undefined) {
+      // Never redirect stale tree items or outside resources.
+      return undefined;
+    }
+    uri = undefined;
+    folder = undefined;
+  }
+  if (!folder && folders.length === 1 && !source) {
+    folder = folders[0];
+  } else if (!folder && folders.length > 0) {
+    folder = await vscode.window.showWorkspaceFolderPick({ placeHolder: 'Select a Bazel workspace' });
+  }
+  if (!folder || folder.uri.scheme !== 'file' ||
+      (scope && scope.toString() !== folder.uri.toString())) {
+    return undefined;
+  }
+  const root = await findNearestBazelRoot((uri ?? folder.uri).fsPath) ?? folder.uri.fsPath;
+  return { folder, root, uri };
 }
 
 export async function findBazelWorkspaceFolders(): Promise<vscode.WorkspaceFolder[]> {

@@ -1,7 +1,9 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import {
+  BAZEL_WORKSPACE_MARKERS,
   computePackagePath,
+  findNearestBazelRoot,
   formatTargetLabel,
   isBuildFileName,
   parseBuildFileTargets,
@@ -9,7 +11,8 @@ import {
 } from './bazel.js';
 import { findBazelWorkspaceFolders } from './util.js';
 
-const BUILD_FILES_GLOB = '**/{BUILD,BUILD.bazel,BUILD.*,*.BUILD,*.BUILD.bazel}';
+const TARGET_FILES_GLOB =
+  `**/{BUILD,BUILD.bazel,BUILD.*,*.BUILD,*.BUILD.bazel,${BAZEL_WORKSPACE_MARKERS.join(',')}}`;
 const EXCLUDE_GLOB = '**/{node_modules,bazel-*,target,.git}/**';
 const REFRESH_DEBOUNCE_MS = 250;
 
@@ -86,7 +89,7 @@ export class BazelTargetsProvider
   private loaded = false;
 
   constructor() {
-    const watcher = vscode.workspace.createFileSystemWatcher(BUILD_FILES_GLOB);
+    const watcher = vscode.workspace.createFileSystemWatcher(TARGET_FILES_GLOB);
     this.disposables.push(
       this.emitter,
       watcher,
@@ -157,8 +160,17 @@ export class BazelTargetsProvider
 
     const decoder = new TextDecoder('utf-8');
     for (const folder of this.bazelFolders) {
-      const pattern = new vscode.RelativePattern(folder, BUILD_FILES_GLOB);
+      const outerRoot = await findNearestBazelRoot(folder.uri.fsPath);
+      if (!outerRoot) {
+        continue;
+      }
+      const pattern = new vscode.RelativePattern(folder, TARGET_FILES_GLOB);
       const uris = await vscode.workspace.findFiles(pattern, EXCLUDE_GLOB);
+      // Include workspace markers in the same scan to avoid walking the
+      // filesystem back to the root once per BUILD file.
+      const roots = new Set(uris.filter((uri) => !isBuildFileName(path.basename(uri.fsPath)))
+        .map((uri) => path.dirname(uri.fsPath)));
+      roots.add(outerRoot);
       const packages: BazelPackageItem[] = [];
 
       for (const uri of uris) {
@@ -173,7 +185,12 @@ export class BazelTargetsProvider
           if (targets.length === 0) {
             continue;
           }
-          const pkgPath = computePackagePath(folder.uri.fsPath, path.dirname(uri.fsPath));
+          const directory = path.dirname(uri.fsPath);
+          let root = directory;
+          while (!roots.has(root) && path.dirname(root) !== root) {
+            root = path.dirname(root);
+          }
+          const pkgPath = computePackagePath(root, directory);
           packages.push(new BazelPackageItem(folder, pkgPath, uri, targets));
         } catch {
           // Ignore unreadable BUILD files.

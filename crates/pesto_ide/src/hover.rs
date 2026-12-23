@@ -243,7 +243,10 @@ pub(crate) fn hover(db: &Database, FilePosition { file_id, pos }: FilePosition) 
                         .map(|(_, v)| v)
                 })?;
             return Some(make_hover(
-                format!("```python\n(parameter) {name_text}: {}\n```\n", key_ty.display(db)),
+                format!(
+                    "```python\n(parameter) {name_text}: {}\n```\n",
+                    key_ty.display(db)
+                ),
                 tok_range,
             ));
         }

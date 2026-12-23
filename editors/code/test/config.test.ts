@@ -117,6 +117,14 @@ describe('buildDapArgs', () => {
 });
 
 describe('buildCheckArgs', () => {
+  it('forwards the configured Bazel executable', () => {
+    const cfg = defaultServerConfig();
+    cfg.bazelPath = '${workspaceFolder}/bazelw';
+    assert.deepEqual(buildCheckArgs(cfg, ['.'], '/ws'), [
+      'check', '--bazel_path', '/ws/bazelw', '.',
+    ]);
+  });
+
   it('builds check command with inference flags, stubs, and paths', () => {
     const cfg = defaultServerConfig();
     cfg.inferCtxAttributesEnable = false;

@@ -50,6 +50,13 @@ pub(crate) fn did_close_text_document(
     }
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
     server.document_manager.write().close(&path);
+    server.send_notification::<lsp_types::notification::PublishDiagnostics>(
+        lsp_types::PublishDiagnosticsParams {
+            uri: params.text_document.uri,
+            diagnostics: Vec::new(),
+            version: None,
+        },
+    );
     Ok(())
 }
 
@@ -62,13 +69,14 @@ pub(crate) fn did_change_text_document(
     }
     let mut document_manager = server.document_manager.write();
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
-    if let Some(file_id) = document_manager.lookup_by_path_buf(&path) {
-        let contents = document_manager
-            .get(file_id)
-            .map(|document| document.contents.clone())
-            .expect("lookup contents of non-existent file");
-        let contents = apply_document_content_changes(contents, params.content_changes);
-        document_manager.modify(file_id, contents, Some(params.text_document.version));
+    if let Some(file_id) = document_manager.lookup_by_path_buf(&path)
+        && let Some(stamp) = document_manager.stamp(file_id)
+        && stamp.version < params.text_document.version
+        && let Some(document) = document_manager.get(file_id)
+    {
+        let contents =
+            apply_document_content_changes(document.contents.clone(), params.content_changes)?;
+        document_manager.modify(file_id, contents, params.text_document.version);
     }
     Ok(())
 }

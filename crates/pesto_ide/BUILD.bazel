@@ -26,7 +26,23 @@ rust_library(
 
 rust_test(
     name = "pesto_ide_test",
+    compile_data = [
+        "//:.bazeliskrc",
+        "//:.bazelrc",
+    ],
     crate = ":pesto_ide",
     lint_config = ":lints",
     deps = all_crate_deps(normal_dev = True),
+)
+
+rust_test(
+    name = "kwargs_test",
+    srcs = ["tests/kwargs.rs"],
+    lint_config = ":lints",
+    deps = all_crate_deps() + [
+        ":pesto_ide",
+        "//crates/pesto_bazel",
+        "//crates/pesto_common",
+        "//crates/pesto_syntax",
+    ],
 )

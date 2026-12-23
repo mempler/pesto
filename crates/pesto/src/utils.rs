@@ -41,7 +41,7 @@ pub(crate) fn text_range(
 pub(crate) fn apply_document_content_changes(
     mut current_document_contents: String,
     content_changes: Vec<lsp_types::TextDocumentContentChangeEvent>,
-) -> String {
+) -> anyhow::Result<String> {
     let mut line_index = LineIndex::new(&current_document_contents);
     for change in content_changes {
         let Some(pos_range) = change.range else {
@@ -49,13 +49,15 @@ pub(crate) fn apply_document_content_changes(
             line_index = LineIndex::new(&current_document_contents);
             continue;
         };
-        if let Ok(range) = text_range(&line_index, pos_range) {
-            current_document_contents.replace_range(range, &change.text);
-            line_index = LineIndex::new(&current_document_contents);
+        let range = text_range(&line_index, pos_range)?;
+        if current_document_contents.get(range.clone()).is_none() {
+            return Err(format_err!("invalid document change range"));
         }
+        current_document_contents.replace_range(range, &change.text);
+        line_index = LineIndex::new(&current_document_contents);
     }
 
-    current_document_contents
+    Ok(current_document_contents)
 }
 
 pub(crate) fn response_from_locations<T, U>(

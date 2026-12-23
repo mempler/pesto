@@ -1856,39 +1856,37 @@ fn parse_type_ref(text: &str) -> TypeRef {
                     parse_type_ref(singular)
                 };
                 return match head_trimmed {
-                    "Iterable" | "iterable" | "iterables" | "set" | "sets" => {
-                        TypeRef::Name(Name::new_inline("Iterable"), Some(vec![elem_ref].into_boxed_slice()))
-                    }
-                    "Sequence" | "sequence" | "sequences" => {
-                        TypeRef::Name(Name::new_inline("Sequence"), Some(vec![elem_ref].into_boxed_slice()))
-                    }
-                    "List" | "list" | "lists" => {
-                        TypeRef::Name(Name::new_inline("list"), Some(vec![elem_ref].into_boxed_slice()))
-                    }
-                    "tuple" | "Tuple" | "tuples" => {
-                        TypeRef::Name(
-                            Name::new_inline("tuple"),
-                            Some(vec![elem_ref, TypeRef::Ellipsis].into_boxed_slice()),
-                        )
-                    }
-                    "Depset" | "depset" | "depsets" => {
-                        TypeRef::Name(Name::new_inline("depset"), Some(vec![elem_ref].into_boxed_slice()))
-                    }
-                    "Dict" | "dict" | "dicts" | "Dictionary" | "dictionaries" => {
-                        TypeRef::Name(
-                            Name::new_inline("dict"),
-                            Some(vec![TypeRef::from_str_opt("string"), elem_ref].into_boxed_slice()),
-                        )
-                    }
+                    "Iterable" | "iterable" | "iterables" | "set" | "sets" => TypeRef::Name(
+                        Name::new_inline("Iterable"),
+                        Some(vec![elem_ref].into_boxed_slice()),
+                    ),
+                    "Sequence" | "sequence" | "sequences" => TypeRef::Name(
+                        Name::new_inline("Sequence"),
+                        Some(vec![elem_ref].into_boxed_slice()),
+                    ),
+                    "List" | "list" | "lists" => TypeRef::Name(
+                        Name::new_inline("list"),
+                        Some(vec![elem_ref].into_boxed_slice()),
+                    ),
+                    "tuple" | "Tuple" | "tuples" => TypeRef::Name(
+                        Name::new_inline("tuple"),
+                        Some(vec![elem_ref, TypeRef::Ellipsis].into_boxed_slice()),
+                    ),
+                    "Depset" | "depset" | "depsets" => TypeRef::Name(
+                        Name::new_inline("depset"),
+                        Some(vec![elem_ref].into_boxed_slice()),
+                    ),
+                    "Dict" | "dict" | "dicts" | "Dictionary" | "dictionaries" => TypeRef::Name(
+                        Name::new_inline("dict"),
+                        Some(vec![TypeRef::from_str_opt("string"), elem_ref].into_boxed_slice()),
+                    ),
                     other => TypeRef::from_str_opt(normalize_singular_type_name(other)),
                 };
             }
 
             let normalized = normalize_singular_type_name(part);
             match normalized {
-                "Iterable" | "iterable" | "set" => {
-                    type_ref_with_single_arg("Iterable", None)
-                }
+                "Iterable" | "iterable" | "set" => type_ref_with_single_arg("Iterable", None),
                 "Sequence" | "sequence" => type_ref_with_single_arg("Sequence", None),
                 "list" => type_ref_with_single_arg("list", None),
                 "depset" => TypeRef::from_str_opt("depset"),
@@ -2067,13 +2065,16 @@ fn attrs_from_dict_literal(db: &dyn Db, lit: &DictLiteral, allow_none: bool) -> 
 
 pub fn audit_builtin_type_refs(db: &dyn Db) -> Vec<String> {
     let mut unresolved = std::collections::BTreeSet::new();
-    let check_ref = |source: &str, type_ref: &TypeRef, unresolved: &mut std::collections::BTreeSet<String>| {
-        let (_, errs) = crate::typeck::resolve_builtin_type_ref(db, type_ref);
-        for err in errs {
-            unresolved.insert(format!("{err} (from {source}: {type_ref})"));
-        }
-    };
-    let check_fn = |label: &str, func: &BuiltinFunction, unresolved: &mut std::collections::BTreeSet<String>| {
+    let check_ref =
+        |source: &str, type_ref: &TypeRef, unresolved: &mut std::collections::BTreeSet<String>| {
+            let (_, errs) = crate::typeck::resolve_builtin_type_ref(db, type_ref);
+            for err in errs {
+                unresolved.insert(format!("{err} (from {source}: {type_ref})"));
+            }
+        };
+    let check_fn = |label: &str,
+                    func: &BuiltinFunction,
+                    unresolved: &mut std::collections::BTreeSet<String>| {
         for param in func.params(db) {
             let param_ref = match param {
                 BuiltinFunctionParam::Simple { type_ref, .. }
@@ -2200,7 +2201,8 @@ mod tests {
     #[test]
     fn test_parse_type_ref_nested_and_aliases() {
         assert_eq!(
-            parse_type_ref("sequence of providers; or sequence of sequences of providers").to_string(),
+            parse_type_ref("sequence of providers; or sequence of sequences of providers")
+                .to_string(),
             "Sequence[Provider] | Sequence[Sequence[Provider]]"
         );
         assert_eq!(
@@ -2215,9 +2217,6 @@ mod tests {
             parse_type_ref("bool, or integer, or unbound").to_string(),
             "bool | int | Any"
         );
-        assert_eq!(
-            parse_type_ref("set of Files").to_string(),
-            "Iterable[File]"
-        );
+        assert_eq!(parse_type_ref("set of Files").to_string(), "Iterable[File]");
     }
 }

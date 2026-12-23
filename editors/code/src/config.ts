@@ -91,14 +91,7 @@ export function buildServerArgs(
   workspaceFolder?: string,
   homeDir: string = os.homedir(),
 ): string[] {
-  const args: string[] = ['server'];
-
-  const bazelPath = config.bazelPath
-    ? expandPathVariables(config.bazelPath, workspaceFolder, homeDir)
-    : '';
-  if (bazelPath) {
-    args.push('--bazel_path', bazelPath);
-  }
+  const args = ['server', ...bazelPathArgs(config.bazelPath, workspaceFolder, homeDir)];
 
   const buildifierPath = config.buildifierPath
     ? expandPathVariables(config.buildifierPath, workspaceFolder, homeDir)
@@ -153,19 +146,21 @@ export function buildServerArgs(
   return args;
 }
 
+function bazelPathArgs(
+  bazelPath: string | undefined,
+  workspaceFolder: string | undefined,
+  homeDir: string,
+): string[] {
+  const executable = expandPathVariables(bazelPath ?? '', workspaceFolder, homeDir);
+  return executable ? ['--bazel_path', executable] : [];
+}
+
 export function buildDapArgs(
   bazelPath?: string,
   workspaceFolder?: string,
   homeDir: string = os.homedir(),
 ): string[] {
-  const args: string[] = ['dap'];
-  const expandedBazelPath = bazelPath
-    ? expandPathVariables(bazelPath, workspaceFolder, homeDir)
-    : '';
-  if (expandedBazelPath) {
-    args.push('--bazel_path', expandedBazelPath);
-  }
-  return args;
+  return ['dap', ...bazelPathArgs(bazelPath, workspaceFolder, homeDir)];
 }
 
 export function buildCheckArgs(
@@ -174,7 +169,7 @@ export function buildCheckArgs(
   workspaceFolder?: string,
   homeDir: string = os.homedir(),
 ): string[] {
-  const args: string[] = ['check'];
+  const args = ['check', ...bazelPathArgs(config.bazelPath, workspaceFolder, homeDir)];
 
   if (!config.inferCtxAttributesEnable) {
     args.push('--disable_infer_ctx_attributes');

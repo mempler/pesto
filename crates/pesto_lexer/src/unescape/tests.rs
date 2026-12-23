@@ -24,6 +24,15 @@ fn test_unescape_string() {
         expect.assert_eq(&actual);
     }
     check(
+        r"\x69b\xF",
+        false,
+        expect![[r#"
+            0..4 'i'
+            4..5 'b'
+            5..8 TooShortHexadecimalEscape
+        "#]],
+    );
+    check(
         "\\0",
         false,
         expect![[r#"

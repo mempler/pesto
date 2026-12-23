@@ -22,7 +22,6 @@ pub(crate) fn statement(p: &mut Parser<'_>) {
         T![def] => def_stmt(p),
         T![if] => if_stmt(p, T![if]),
         T![for] => for_stmt(p),
-        T![load] => load_stmt(p),
         kind if SMALL_STMT_START.contains(kind) => simple_stmt(p),
 
         // Blank lines are valid.
@@ -184,7 +183,7 @@ pub(crate) fn for_stmt(p: &mut Parser<'_>) {
     // for x in y
     if !p.eat(T![:]) {
         p.error_recover_until("Expected \":\"", STMT_RECOVERY);
-        m.complete(p, IF_STMT);
+        m.complete(p, FOR_STMT);
         return;
     }
 
@@ -227,6 +226,7 @@ pub(crate) fn small_stmt(p: &mut Parser<'_>) {
         T![break] => break_stmt(p),
         T![continue] => continue_stmt(p),
         T![pass] => pass_stmt(p),
+        T![load] => load_stmt(p),
         kind if EXPR_START.contains(kind) => assign_or_expr_stmt(p),
 
         // Guaranteed by `simple_stmt` and `small_stmt` that we will match one of the above cases.

@@ -294,6 +294,10 @@ impl<'a> CodeFlowLoweringContext<'a> {
                 self.lower_expr(*rhs);
                 self.curr_node = pre_rhs;
             }
+            // Creating a lambda does not execute calls in its body.
+            Expr::Lambda { body, .. } => {
+                self.with_new_start_node(|this| this.lower_expr(*body));
+            }
             node @ Expr::Call { .. } => {
                 node.walk_child_exprs(|expr| {
                     self.lower_expr(expr);
