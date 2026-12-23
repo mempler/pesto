@@ -6,6 +6,7 @@ use pesto_common::File;
 use pesto_syntax::TextRange;
 use pesto_syntax::TextSize;
 use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 
 use crate::Db;
 use crate::Name;
@@ -43,6 +44,17 @@ pub(crate) enum Export {
     LoadItem(LoadItemDef),
 }
 
+impl Export {
+    fn from_def(def: &ScopeDef) -> Option<Self> {
+        match def {
+            ScopeDef::Variable(def) => Some(Self::Variable(def.clone())),
+            ScopeDef::Function(def) => Some(Self::Function(def.clone())),
+            ScopeDef::LoadItem(def) => Some(Self::LoadItem(def.clone())),
+            _ => None,
+        }
+    }
+}
+
 impl From<Export> for ScopeDef {
     fn from(value: Export) -> Self {
         match value {
@@ -66,21 +78,23 @@ impl<'a> Resolver<'a> {
         if name.as_str().starts_with('_') {
             return None;
         }
+        self.scopes()
+            .find_map(|scope| Export::from_def(scope.defs.get(name)?.last()?))
+    }
 
-        self.scopes().find_map(|scope| {
-            scope
-                .defs
-                .get(name)
-                .and_then(|defs| defs.last())
-                .and_then(|def| {
-                    Some(match def {
-                        ScopeDef::Variable(def) => Export::Variable(def.clone()),
-                        ScopeDef::Function(def) => Export::Function(def.clone()),
-                        ScopeDef::LoadItem(def) => Export::LoadItem(def.clone()),
-                        _ => return None,
-                    })
-                })
-        })
+    /// Follow the same shadowing order as a single export lookup, visiting
+    /// each scope once even in modules with many public assignments.
+    pub(crate) fn exports(&self) -> impl Iterator<Item = (Name, Export)> {
+        let mut seen = FxHashSet::default();
+        self.scopes()
+            .flat_map(|scope| &scope.defs)
+            .filter_map(move |(name, defs)| {
+                if name.is_missing() || name.as_str().starts_with('_') {
+                    return None;
+                }
+                let export = Export::from_def(defs.last()?)?;
+                seen.insert(name).then(|| (name.clone(), export))
+            })
     }
 
     fn resolve_name_from_prelude(&self, name: &Name) -> Option<ScopeDef> {

@@ -25,7 +25,6 @@ use pesto_syntax::ast::AstPtr;
 use pesto_syntax::ast::SyntaxNodePtr;
 use smallvec::SmallVec;
 use typeck::Field;
-use typeck::FieldInner;
 use typeck::Macro;
 use typeck::Provider;
 use typeck::Rule;
@@ -70,6 +69,8 @@ use crate::typeck::TyKind;
 use crate::typeck::TypeRef;
 pub use crate::typeck::builtins::BuiltinDefs;
 pub use crate::typeck::builtins::audit_builtin_type_refs;
+pub use crate::typeck::evidence::ConstraintSource;
+pub(crate) use crate::typeck::evidence::ParamEvidence;
 
 mod def;
 mod display;
@@ -1063,28 +1064,7 @@ impl Type {
             return Vec::new();
         };
 
-        let mut fields = fields
-            .map(|(name, ty)| (name, ty.into()))
-            .collect::<Vec<_>>();
-
-        // TODO(withered-magic): This ideally should be handled in `Ty::fields()` instead.
-        if let TyKind::Struct(Some(typeck::Struct::RuleAttributes { rule_kind, attrs })) =
-            self.ty.kind()
-        {
-            fields.extend(attrs.attrs.iter().filter_map(|(name, attr)| {
-                attr.as_ref().map(|attr| {
-                    (
-                        Field(FieldInner::StructField {
-                            name: name.clone(),
-                            doc: attr.doc.as_ref().map(|doc| doc.value(db).to_string()),
-                        }),
-                        attr.resolved_ty(db, rule_kind).into(),
-                    )
-                })
-            }));
-        }
-
-        fields
+        fields.map(|(name, ty)| (name, ty.into())).collect()
     }
 
     pub fn provider_fields_source(&self, db: &dyn Db) -> Option<InFile<ast::DictExpr>> {
@@ -1275,7 +1255,10 @@ impl Type {
 
     pub fn rule_attrs_source(&self, db: &dyn Db) -> Option<InFile<ast::DictExpr>> {
         let attrs_expr = match self.ty.kind() {
-            TyKind::Struct(Some(typeck::Struct::RuleAttributes { attrs, .. })) => attrs.expr?,
+            TyKind::Struct(Some(
+                typeck::Struct::RuleAttributes { attrs, .. }
+                | typeck::Struct::TransitionAttributes(attrs),
+            )) => attrs.expr?,
             _ => return None,
         };
         source_map(db, attrs_expr.file)
@@ -1291,7 +1274,10 @@ impl Type {
     }
 
     pub fn rule_attr_source(&self, _db: &dyn Db, attr_name: &str) -> Option<InFile<SyntaxNodePtr>> {
-        let TyKind::Struct(Some(typeck::Struct::RuleAttributes { attrs, .. })) = self.ty.kind()
+        let TyKind::Struct(Some(
+            typeck::Struct::RuleAttributes { attrs, .. }
+            | typeck::Struct::TransitionAttributes(attrs),
+        )) = self.ty.kind()
         else {
             return None;
         };

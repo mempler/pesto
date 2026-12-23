@@ -37,12 +37,6 @@ pub(super) enum Key {
     Definition(InFile<StmtId>),
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum State {
-    InProgress,
-    Complete(bool),
-}
-
 const MAX_STEPS: usize = 256;
 const MAX_DEPTH: usize = 32;
 
@@ -85,19 +79,17 @@ impl Proof<'_, '_> {
     }
 
     fn check(&mut self, key: Key, depth: usize) -> Option<bool> {
-        if let Some(state) = self.tcx.cx.termination.get(&key) {
-            return match state {
-                State::Complete(value) => Some(*value),
-                State::InProgress => None,
-            };
+        if let Some(value) = self.tcx.cx.memo.termination.get(&key) {
+            return Some(*value);
         }
         self.step(depth)?;
-        self.tcx.cx.termination.insert(key, State::InProgress);
+        if !self.tcx.cx.active_termination.insert(key) {
+            return None;
+        }
         let result = self.compute(key, depth);
+        self.tcx.cx.active_termination.remove(&key);
         if let Some(value) = result {
-            self.tcx.cx.termination.insert(key, State::Complete(value));
-        } else {
-            self.tcx.cx.termination.remove(&key);
+            self.tcx.cx.memo.termination.insert(key, value);
         }
         result
     }
@@ -168,7 +160,7 @@ impl Proof<'_, '_> {
                 if !self.tcx.cx.specialized_params.contains(&key) {
                     return None;
                 }
-                let bound = match self.tcx.cx.type_of_param.get(&key)?.kind() {
+                let bound = match self.tcx.cx.memo.type_of_param.get(&key)?.kind() {
                     TyKind::Function(def) => ScopeDef::Function(def.clone()),
                     TyKind::BuiltinFunction(func) => ScopeDef::BuiltinFunction(*func),
                     TyKind::IntrinsicFunction(func, _) => ScopeDef::IntrinsicFunction(*func),
@@ -182,7 +174,7 @@ impl Proof<'_, '_> {
                     name, load_stmt, ..
                 }) = &module(db, item.file)[item.load_item];
                 let key = FileLoadStmt::new(item.file, *load_stmt);
-                let loaded = match self.tcx.cx.resolved_load_stmts.get(&key) {
+                let loaded = match self.tcx.cx.memo.resolved_load_stmts.get(&key) {
                     Some(file) => (*file)?,
                     // External macros (for example generated package linkers)
                     // can call into hundreds of other repositories. A speculative

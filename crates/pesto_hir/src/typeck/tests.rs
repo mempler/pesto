@@ -1683,6 +1683,7 @@ my_rule = repository_rule(
             infer_ctx_attributes: true,
             use_code_flow_analysis: true,
             allow_unused_definitions: true,
+            ..Default::default()
         },
     );
 }
@@ -1827,6 +1828,7 @@ my_rule = rule(
             infer_ctx_attributes: true,
             use_code_flow_analysis: true,
             allow_unused_definitions: true,
+            ..Default::default()
         },
     );
 }
@@ -1890,6 +1892,7 @@ my_rule = repository_rule(
             infer_ctx_attributes: true,
             use_code_flow_analysis: true,
             allow_unused_definitions: true,
+            ..Default::default()
         },
     );
 }
@@ -5182,3 +5185,7 @@ def caller(flag: bool, value: int):
     assert!(visits > 0, "flow analysis was skipped");
     assert!(diagnostics.is_empty(), "{diagnostics:#?}");
 }
+
+mod strict;
+
+mod bazel_rules;

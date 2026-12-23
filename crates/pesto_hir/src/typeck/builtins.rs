@@ -29,7 +29,9 @@ use crate::TyContext;
 use crate::TyKind;
 use crate::TypeRef;
 use crate::def::Argument;
+use crate::def::Expr;
 use crate::def::InternedString;
+use crate::def::Literal;
 use crate::def::resolver::Export;
 use crate::def::resolver::Resolver;
 use crate::source_map;
@@ -53,6 +55,7 @@ use crate::typeck::Subrule;
 use crate::typeck::TagClass;
 use crate::typeck::TagClassData;
 use crate::typeck::Tuple;
+use crate::typeck::rules::FileAccess;
 
 const DEFAULT_DOC: &str = "See the [Bazel Build Encyclopedia](https://bazel.build/reference/be/overview) for more details.";
 
@@ -155,6 +158,86 @@ pub(crate) struct BuiltinFunction {
     pub(crate) doc: String,
 }
 
+fn select_type(db: &dyn Db, choices: &Ty) -> TyKind {
+    let TyKind::Dict(_, value, literal) = choices.kind() else {
+        return TyKind::Unknown;
+    };
+    if !value.is_unknown() {
+        return value.kind().clone();
+    }
+
+    // A mixed dictionary may have no single common value type. A select
+    // returns one branch, so preserve the union only if we can see all arms.
+    let Some(lit) = literal else {
+        return TyKind::Unknown;
+    };
+    let Some(expr) = lit.expr else {
+        return TyKind::Unknown;
+    };
+    let Expr::Dict { entries } = &crate::module(db, expr.file)[expr.value] else {
+        return TyKind::Unknown;
+    };
+    if entries.is_empty()
+        || entries.len() != lit.known_keys.len()
+        || lit
+            .known_keys
+            .iter()
+            .any(|(_, ty)| ty.is_unknown() || ty.is_any())
+    {
+        return TyKind::Unknown;
+    }
+    Ty::union(lit.known_keys.iter().map(|(_, ty)| ty.widen()))
+        .kind()
+        .clone()
+}
+
+fn provider_fields(db: &dyn Db, file: File, expr: ExprId, ty: &Ty) -> Option<CustomProviderFields> {
+    if let TyKind::Dict(_, _, Some(lit)) = ty.kind() {
+        return Some(CustomProviderFields {
+            expr: lit.expr,
+            fields: lit
+                .known_keys
+                .iter()
+                .filter_map(|(key, value)| {
+                    let name = key.value(db);
+                    (!name.is_empty()).then(|| ProviderField {
+                        ty: None,
+                        name: Name::from_str(name),
+                        doc: match value.kind() {
+                            TyKind::String(Some(s)) => {
+                                Some(s.value(db).to_string().into_boxed_str())
+                            }
+                            _ => None,
+                        },
+                    })
+                })
+                .collect(),
+        });
+    }
+    let module = crate::module(db, file);
+    let Expr::List { exprs } = &module[expr] else {
+        return None;
+    };
+    // Do not mistake a partially dynamic list for a closed field declaration.
+    let fields = exprs
+        .iter()
+        .map(|expr| {
+            let Expr::Literal {
+                literal: Literal::String(name),
+            } = module[*expr]
+            else {
+                return None;
+            };
+            Some(ProviderField {
+                name: Name::from_str(name.value(db)),
+                doc: None,
+                ty: None,
+            })
+        })
+        .collect::<Option<_>>()?;
+    Some(CustomProviderFields { expr: None, fields })
+}
+
 impl BuiltinFunction {
     pub(crate) fn maybe_unique_ret_type<'a, I>(
         &'a self,
@@ -249,20 +332,12 @@ impl BuiltinFunction {
                     Ty::union(elem_tys.into_iter())
                 })
             }
-            (None, "select") => {
-                let mut branch_ty = None;
-                for (arg, ty) in args {
-                    let is_dict_arg = matches!(arg, Argument::Simple { .. })
-                        || matches!(arg, Argument::Keyword { name, .. } if name.as_str() == "x");
-                    if is_dict_arg {
-                        if let TyKind::Dict(_, value_ty, _) = ty.kind() {
-                            branch_ty = Some(value_ty.kind().clone());
-                        }
-                        break;
-                    }
-                }
-                branch_ty.unwrap_or(TyKind::Unknown)
-            }
+            (None, "select") => args
+                .find(|(arg, _)| {
+                    matches!(arg, Argument::Simple { .. })
+                        || matches!(arg, Argument::Keyword { name, .. } if name.as_str() == "x")
+                })
+                .map_or(TyKind::Unknown, |(_, ty)| select_type(db, ty)),
             (None, "struct") => {
                 let mut fields: Vec<(Name, Ty)> = Vec::new();
                 let mut insert_or_replace = |name: Name, ty: Ty| {
@@ -300,42 +375,14 @@ impl BuiltinFunction {
                 let mut doc = None;
                 let mut has_init = false;
                 for (arg, ty) in args {
-                    if let Argument::Keyword { name, .. } = arg {
+                    if let Argument::Keyword { name, expr } = arg {
                         match name.as_str() {
                             "doc" => {
                                 if let TyKind::String(Some(s)) = ty.kind() {
                                     doc = Some(*s);
                                 }
                             }
-                            "fields" => {
-                                if let TyKind::Dict(_, _, Some(lit)) = ty.kind() {
-                                    fields = Some(CustomProviderFields {
-                                        expr: lit.expr,
-                                        fields: lit
-                                            .known_keys
-                                            .iter()
-                                            .filter_map(|(key, value)| {
-                                                let name = &key.value(db);
-                                                if name.is_empty() {
-                                                    None
-                                                } else {
-                                                    Some(ProviderField {
-                                                        name: Name::from_str(key.value(db)),
-                                                        doc: match value.kind() {
-                                                            TyKind::String(Some(s)) => Some(
-                                                                s.value(db)
-                                                                    .to_string()
-                                                                    .into_boxed_str(),
-                                                            ),
-                                                            _ => None,
-                                                        },
-                                                    })
-                                                }
-                                            })
-                                            .collect(),
-                                    });
-                                }
-                            }
+                            "fields" => fields = provider_fields(db, file, *expr, ty),
                             "init" => {
                                 has_init = true;
                             }
@@ -383,6 +430,11 @@ impl BuiltinFunction {
                         .unwrap_or_default();
 
                     let provider = Provider::Custom(Arc::new(CustomProvider {
+                        origin: InFile {
+                            file,
+                            value: call_expr,
+                        },
+                        has_init,
                         name: provider_name,
                         doc,
                         fields,
@@ -406,6 +458,11 @@ impl BuiltinFunction {
                         .as_ref()
                         .map(|name| Name::from_str(name.text()));
                     TyKind::Provider(Provider::Custom(Arc::new(CustomProvider {
+                        origin: InFile {
+                            file,
+                            value: call_expr,
+                        },
+                        has_init,
                         name,
                         doc,
                         fields,
@@ -521,6 +578,7 @@ impl BuiltinFunction {
             (Some("attr"), attr) => {
                 let mut doc: Option<InternedString> = None;
                 let mut mandatory = false;
+                let mut files = FileAccess::default();
                 let mut default_ptr = None;
                 for (arg, ty) in args {
                     if let Argument::Keyword { name, expr } = arg {
@@ -530,12 +588,20 @@ impl BuiltinFunction {
                                     doc = Some(*s);
                                 }
                             }
+                            "executable" => {
+                                files.executable = matches!(ty.kind(), TyKind::Bool(Some(true)));
+                            }
+                            "allow_single_file" => {
+                                files.single_file =
+                                    matches!(ty.kind(), TyKind::Bool(Some(true)) | TyKind::List(_));
+                            }
                             "mandatory" => {
                                 if let TyKind::Bool(Some(b)) = ty.kind() {
                                     mandatory = *b;
                                 }
                             }
                             "default" => {
+                                files.has_default = !matches!(ty.kind(), TyKind::None);
                                 if let Some(ptr) = source_map(db, file).expr_map_back.get(expr) {
                                     default_ptr = Some(ptr.syntax_node_ptr());
                                 }
@@ -553,7 +619,7 @@ impl BuiltinFunction {
                         value: ptr.syntax_node_ptr(),
                     });
 
-                TyKind::Attribute(Some(Attribute::new(
+                let mut attribute = Attribute::new(
                     match attr {
                         "bool" => AttributeKind::Bool,
                         "int" => AttributeKind::Int,
@@ -582,7 +648,9 @@ impl BuiltinFunction {
                         })
                     }),
                     source,
-                )))
+                );
+                attribute.files = files;
+                TyKind::Attribute(Some(attribute))
             }
 
             (None, "tag_class") => {
@@ -1161,10 +1229,10 @@ fn builtin_function(
     doc: &str,
     parent_name: Option<&str>,
 ) -> BuiltinFunction {
-    // Apply overrides for function return types known to be incorrect. For now, this
-    // consists only of the `Label()` constructor.
+    // The exported signatures omit or misreport these constructor results.
     let ret_type_ref = match name {
         "Label" => "Label",
+        "transition" if parent_name.is_none() => "transition",
         _ => callable.return_type.as_str(),
     };
 
@@ -1314,6 +1382,7 @@ pub(crate) fn common_attributes_query(db: &dyn Db) -> CommonAttributes {
                             normalize_doc_text(&attr.doc).into_boxed_str(),
                         )),
                         mandatory: attr.is_mandatory,
+                        files: FileAccess::default(),
                         default_value: Some(Either::Right(InternedString::new(
                             db,
                             attr.default_value.into_boxed_str(),

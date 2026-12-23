@@ -50,7 +50,10 @@ use crate::typeck::intrinsics::intrinsic_field_types;
 use crate::typeck::intrinsics::intrinsic_types;
 
 mod call;
+pub(crate) mod evidence;
 mod infer;
+mod metrics;
+mod rules;
 mod termination;
 
 #[cfg(test)]
@@ -164,6 +167,7 @@ pub struct InferenceOptions {
     pub infer_ctx_attributes: bool,
     pub use_code_flow_analysis: bool,
     pub allow_unused_definitions: bool,
+    pub preview_diagnostics: bool,
 }
 
 impl Default for InferenceOptions {
@@ -172,6 +176,7 @@ impl Default for InferenceOptions {
             infer_ctx_attributes: true,
             use_code_flow_analysis: true,
             allow_unused_definitions: false,
+            preview_diagnostics: false,
         }
     }
 }
@@ -297,6 +302,14 @@ impl Ty {
                                 }))
                                 .intern()
                             }
+                            (
+                                TyKind::Struct(Some(Struct::FieldSignature { ty, .. })),
+                                Some(TyData::Attributes(RuleKind::Build, attrs)),
+                            ) => TyKind::Struct(Some(Struct::FieldSignature {
+                                ty: ty.clone(),
+                                projection: Some((field.name.clone(), Arc::clone(attrs))),
+                            }))
+                            .intern(),
                             _ => resolved,
                         };
                         let field = Field(FieldInner::BuiltinField { parent: *ty, index });
@@ -337,6 +350,13 @@ impl Ty {
                             )
                         })
                         .collect(),
+                    Some(Struct::TransitionAttributes(attrs)) => {
+                        attrs.project(db, |attr| Some(attr.expected_ty(db)))
+                    }
+                    Some(Struct::FieldSignature {
+                        ty,
+                        projection: Some((kind, attrs)),
+                    }) => attrs.project(db, |attr| attr.projected_file_type(kind.as_str(), ty)),
                     Some(Struct::RuleAttributes { rule_kind, attrs }) => {
                         let mut out = Vec::new();
                         let mut seen = FxHashSet::default();
@@ -396,13 +416,13 @@ impl Ty {
                             .fields
                             .iter()
                             .enumerate()
-                            .map(|(index, _)| {
+                            .map(|(index, field)| {
                                 (
                                     Field(FieldInner::ProviderField {
                                         provider: provider.clone(),
                                         index,
                                     }),
-                                    Self::unknown(),
+                                    field.ty.clone().unwrap_or_else(Self::unknown),
                                 )
                             }),
                     ),
@@ -977,6 +997,9 @@ impl Ty {
         }
 
         match (ty1.kind(), ty2.kind()) {
+            (TyKind::ProviderInstance(left), TyKind::ProviderInstance(right)) => {
+                left.merge_instances(right)
+            }
             (TyKind::List(e1), TyKind::List(e2)) => {
                 if e1.is_unknown() {
                     Some(Self::list(e2.clone()))
@@ -1608,6 +1631,7 @@ pub(crate) struct Attribute {
     pub kind: AttributeKind,
     pub doc: Option<InternedString>,
     pub mandatory: bool,
+    pub files: rules::FileAccess,
     pub default_value: Option<Either<InFile<SyntaxNodePtr>, InternedString>>,
     pub source: Option<InFile<SyntaxNodePtr>>,
 }
@@ -1624,6 +1648,7 @@ impl Attribute {
             kind,
             doc,
             mandatory,
+            files: rules::FileAccess::default(),
             default_value,
             source,
         }
@@ -1756,6 +1781,8 @@ pub(crate) struct CustomProviderFields {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CustomProvider {
+    pub(crate) origin: InFile<ExprId>,
+    pub(crate) has_init: bool,
     pub(crate) name: Option<Name>,
     pub(crate) doc: Option<InternedString>,
     pub(crate) fields: Option<CustomProviderFields>,
@@ -1785,12 +1812,14 @@ impl Provider {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Struct {
+    TransitionAttributes(Arc<RuleAttributes>),
     Inline {
         call_expr: InFile<ExprId>,
         fields: Box<[(Name, Ty)]>,
     },
     FieldSignature {
         ty: Ty,
+        projection: Option<(Name, Arc<RuleAttributes>)>,
     },
     RuleAttributes {
         rule_kind: RuleKind,
@@ -1915,6 +1944,7 @@ impl Subrule {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ProviderField {
+    pub(crate) ty: Option<Ty>,
     pub(crate) name: Name,
     pub(crate) doc: Option<Box<str>>,
 }
@@ -1980,7 +2010,8 @@ pub(crate) enum Protocol {
 #[derive(Default)]
 pub struct GlobalContext {
     shared_state: Arc<SharedState>,
-    cx: Arc<Mutex<InferenceContext>>,
+    cx: Mutex<InferenceMemo>,
+    metrics: Arc<metrics::Counters>,
 }
 
 impl GlobalContext {
@@ -1992,6 +2023,20 @@ impl GlobalContext {
             }),
             ..Default::default()
         }
+    }
+
+    /// Old snapshots may still run after cancellation. Their results must
+    /// never be visible to a reader of the new inputs.
+    #[must_use]
+    pub fn next_revision(&self) -> Self {
+        Self {
+            metrics: Arc::clone(&self.metrics),
+            ..Self::new(self.shared_state.options.clone())
+        }
+    }
+
+    pub fn inference_stats(&self) -> String {
+        self.metrics.summary()
     }
 
     pub fn cancel(&self) -> CancelGuard<'_> {
@@ -2009,7 +2054,15 @@ impl GlobalContext {
             }
         }
 
-        let mut cx = self.cx.lock();
+        let started = std::time::Instant::now();
+        let mut committed = self.cx.lock();
+        let wait = started.elapsed();
+        // Retain a single writer per revision. Taking ownership avoids cloning
+        // the tables. On unwind, leave an empty memo for a safe cold retry.
+        let mut cx = InferenceContext {
+            memo: std::mem::take(&mut *committed),
+            ..Default::default()
+        };
         let prev = IN_TCX.with(|flag| flag.replace(true));
         let _guard = InTcxGuard(prev);
         let mut tcx = TyContext {
@@ -2018,7 +2071,13 @@ impl GlobalContext {
             intrinsics: intrinsic_types(db),
             shared_state: Arc::clone(&self.shared_state),
         };
-        f(&mut tcx)
+        tcx.unwind_if_cancelled();
+        let result = f(&mut tcx);
+        tcx.unwind_if_cancelled();
+        cx.flush_diagnostics();
+        self.metrics.record_query(wait, cx.stats);
+        *committed = cx.memo;
+        result
     }
 
     pub fn try_with_tcx<F, T>(&self, db: &dyn Db, f: F) -> Option<T>
@@ -2081,34 +2140,69 @@ pub(crate) struct CodeFlowCacheKey {
 
 pub(crate) type SpecializedFuncKey = (InFile<StmtId>, SmallVec<[(usize, Ty); 4]>);
 
+/// A file can accumulate diagnostics through hover before its first full check.
+/// Only a completed check publishes an export summary, including for empty files.
+#[derive(Default)]
+struct FileInference {
+    diagnostics: Arc<[Diagnostic]>,
+    exports: Option<Arc<FxHashMap<Name, Ty>>>,
+}
+
+/// Completed results, valid only for this revision and its fixed options.
+#[derive(Default)]
+struct InferenceMemo {
+    files: FxHashMap<File, FileInference>,
+    termination: FxHashMap<termination::Key, bool>,
+    specialization_counts: FxHashMap<InFile<StmtId>, usize>,
+    resolved_load_stmts: FxHashMap<FileLoadStmt, Option<File>>,
+    type_of_expr: FxHashMap<FileExprId, Ty>,
+    type_of_load_item: FxHashMap<FileLoadItemId, Ty>,
+    type_of_param: FxHashMap<FileParamId, Ty>,
+    param_evidence: FxHashMap<FileParamId, crate::ParamEvidence>,
+    func_ret_ty: FxHashMap<InFile<StmtId>, Ty>,
+    specialized_func_ret_ty: FxHashMap<SpecializedFuncKey, Ty>,
+    source_assign_done: FxHashSet<FileExprId>,
+    flow_node_type_cache: FxHashMap<CodeFlowCacheKey, Option<Ty>>,
+    definition_is_used: FxHashMap<InFile<Either<ExprId, StmtId>>, bool>,
+}
+
+/// The query owns the revision memo until it returns successfully. Cycle
+/// sentinels, flow approximations and speculative bindings never outlive it.
 #[derive(Default)]
 pub(crate) struct InferenceContext {
-    checked_files: FxHashSet<File>,
-    termination: FxHashMap<termination::Key, termination::State>,
+    memo: InferenceMemo,
+    pending: FxHashMap<File, Vec<Diagnostic>>,
+    active_termination: FxHashSet<termination::Key>,
+    stats: metrics::QueryStats,
     specialized_params: SmallVec<[FileParamId; 4]>,
-    pub(crate) diagnostics: Vec<Diagnostic>,
-    pub(crate) resolved_load_stmts: FxHashMap<FileLoadStmt, Option<File>>,
-    pub(crate) load_resolution_stack: Vec<(File, LoadStmt)>,
-    pub(crate) type_of_expr: FxHashMap<FileExprId, Ty>,
-    pub(crate) type_of_load_item: FxHashMap<FileLoadItemId, Ty>,
-    pub(crate) type_of_param: FxHashMap<FileParamId, Ty>,
-    pub(crate) active_params: FxHashSet<FileParamId>,
-    pub(crate) func_ret_ty: FxHashMap<InFile<StmtId>, Ty>,
-    pub(crate) active_func_ret_ty: FxHashSet<InFile<StmtId>>,
-    pub(crate) active_lambda_ret_ty: FxHashSet<InFile<ExprId>>,
-    pub(crate) specialized_func_ret_ty: FxHashMap<SpecializedFuncKey, Ty>,
-    pub(crate) specialization_depth: usize,
-    pub(crate) source_assign_done: FxHashSet<FileExprId>,
-    pub(crate) source_assign_in_progress: FxHashSet<FileExprId>,
-    pub(crate) active_container_refinements: FxHashSet<FileExprId>,
-    pub(crate) flow_node_type_cache: FxHashMap<CodeFlowCacheKey, Option<Ty>>,
-    pub(crate) flow_node_in_progress: FxHashMap<CodeFlowCacheKey, Ty>,
-    pub(crate) definition_is_used: FxHashMap<InFile<Either<ExprId, StmtId>>, bool>,
+    load_resolution_stack: Vec<(File, LoadStmt)>,
+    active_params: FxHashSet<FileParamId>,
+    active_func_ret_ty: FxHashSet<InFile<StmtId>>,
+    active_lambda_ret_ty: FxHashSet<InFile<ExprId>>,
+    specialization_depth: usize,
+    source_assign_in_progress: FxHashSet<FileExprId>,
+    active_container_refinements: FxHashSet<FileExprId>,
+    flow_node_in_progress: FxHashMap<CodeFlowCacheKey, Ty>,
+}
+
+impl InferenceContext {
+    fn flush_diagnostics(&mut self) {
+        for (file, pending) in self.pending.drain() {
+            let result = self.memo.files.entry(file).or_default();
+            if result.diagnostics.is_empty() {
+                result.diagnostics = pending.into();
+            } else {
+                let mut all = result.diagnostics.to_vec();
+                all.extend(pending);
+                result.diagnostics = all.into();
+            }
+        }
+    }
 }
 
 pub struct CancelGuard<'a> {
     gcx: &'a GlobalContext,
-    cx: &'a Mutex<InferenceContext>,
+    cx: &'a Mutex<InferenceMemo>,
 }
 
 impl<'a> CancelGuard<'a> {
@@ -2243,7 +2337,6 @@ impl TypeRefResolver<'_, '_> {
             | "exec_group"
             | "bazel_module_tag"
             | "module_extension_proxy"
-            | "transition"
             | "tag_class"
             | "module_extension"
             | "repository_rule"
@@ -2301,7 +2394,10 @@ impl TypeRefResolver<'_, '_> {
             .intern(),
             "callable" | "Callable" | "function" => TyKind::Protocol(Protocol::Callable).intern(),
             "struct" | "structure" => self.resolve_single_arg_type_constructor(args, |ty| {
-                TyKind::Struct(Some(Struct::FieldSignature { ty }))
+                TyKind::Struct(Some(Struct::FieldSignature {
+                    ty,
+                    projection: None,
+                }))
             }),
             "Target" => TyKind::Target.intern(),
             "tuple" => match args.as_ref() {
@@ -2325,6 +2421,9 @@ impl TypeRefResolver<'_, '_> {
             name => {
                 if let Some(ty) = builtin_types.types(self.db).get(name).cloned() {
                     ty
+                } else if name == "transition" {
+                    // Older builtin sets may omit this type. Keep their permissive fallback.
+                    types.any.clone()
                 } else {
                     self.errors.push(format!("Unknown type \"{name}\""));
                     types.unknown.clone()
@@ -2408,10 +2507,12 @@ pub(crate) fn resolve_builtin_type_ref_opt(db: &dyn Db, type_ref: Option<TypeRef
 pub(crate) fn assign_tys(db: &dyn Db, source: &Ty, target: &Ty) -> bool {
     use Protocol::*;
 
-    // Assignments involving "Any", "Unknown", or "Unbound" at the top-level
-    // are always valid to avoid confusion.
     match (source.kind(), target.kind()) {
-        (TyKind::Any | TyKind::Unknown, _) | (_, TyKind::Any | TyKind::Unknown) => true,
+        // A non-returning expression produces no incompatible value. Missing
+        // evidence on its own cannot prove an assignment invalid either.
+        (TyKind::Never | TyKind::Any | TyKind::Unknown, _) | (_, TyKind::Any | TyKind::Unknown) => {
+            true
+        }
         (TyKind::Depset(source), TyKind::Depset(target)) => assign_tys(db, source, target),
         (
             TyKind::List(source),
@@ -2453,17 +2554,20 @@ pub(crate) fn assign_tys(db: &dyn Db, source: &Ty, target: &Ty) -> bool {
         // Bazel accepts integers in boolean positions (e.g. `testonly = 1`).
         // Treat literal 0/1 as assignable to `bool` to match Starlark behavior.
         (TyKind::Int(Some(value)), TyKind::Bool(_)) if *value == 0 || *value == 1 => true,
-        (TyKind::Union(source_tys), TyKind::Union(target_tys)) => {
-            source_tys.iter().all(|source_ty| {
-                target_tys
-                    .iter()
-                    .any(|target_ty| assign_tys(db, source_ty, target_ty))
-            })
+        // A source union can produce any of its arms. Each needs to fit the
+        // destination, but different arms can match different alternatives.
+        (TyKind::Union(tys), target_kind) => {
+            let compatible = |source: &Ty| assign_tys(db, source, target);
+            if matches!(target_kind, TyKind::Union(_))
+                || db.gcx().shared_state.options.preview_diagnostics
+            {
+                tys.iter().all(compatible)
+            } else {
+                // Retain legacy scalar checks outside the diagnostics preview.
+                tys.iter().any(compatible)
+            }
         }
-        // TODO(withered-magic): The logic below also temporarily allows assignments like `int | None` to `int`. Fix
-        // this once we support type guards.
         (_, TyKind::Union(tys)) => tys.iter().any(|target| assign_tys(db, source, target)),
-        (TyKind::Union(tys), _) => tys.iter().any(|source| assign_tys(db, source, target)),
         (TyKind::Rule(_) | TyKind::BuiltinFunction(_), TyKind::Rule(_))
         | (TyKind::Macro(_), TyKind::Macro(_))
         | (
@@ -2478,6 +2582,10 @@ pub(crate) fn assign_tys(db: &dyn Db, source: &Ty, target: &Ty) -> bool {
             | TyKind::Subrule(_),
             TyKind::Protocol(Callable),
         ) => true,
+        (
+            TyKind::ProviderInstance(Provider::Custom(source)),
+            TyKind::ProviderInstance(Provider::Custom(target)),
+        ) => source.origin == target.origin,
         (TyKind::BuiltinType(source, _), TyKind::BuiltinType(target, _)) => source == target,
         (TyKind::String(_), TyKind::String(_))
         | (TyKind::Attribute(_), TyKind::Attribute(_))
@@ -2487,3 +2595,6 @@ pub(crate) fn assign_tys(db: &dyn Db, source: &Ty, target: &Ty) -> bool {
         (source, target) => source == target,
     }
 }
+
+#[cfg(test)]
+mod session_tests;
