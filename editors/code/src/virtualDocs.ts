@@ -10,11 +10,10 @@ const HIR_URI = vscode.Uri.parse(`${HIR_SCHEME}://hir/hir.txt`);
 const SYNTAX_TREE_URI = vscode.Uri.parse(`${SYNTAX_TREE_SCHEME}://syntaxtree/tree.rast`);
 const REFRESH_DEBOUNCE_MS = 100;
 
-export class PestoInspectionProvider implements vscode.TextDocumentContentProvider, vscode.Disposable {
-  private readonly emitter = new vscode.EventEmitter<vscode.Uri>();
-  readonly onDidChange = this.emitter.event;
-
+export class PestoInspectionProvider implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[] = [];
+  private readonly refreshHir: () => void;
+  private readonly refreshSyntaxTree: () => void;
   private lastStarlarkUri: vscode.Uri | undefined;
   private debounceTimer: NodeJS.Timeout | undefined;
 
@@ -24,15 +23,14 @@ export class PestoInspectionProvider implements vscode.TextDocumentContentProvid
       this.lastStarlarkUri = activeEditor.document.uri;
     }
 
+    this.refreshHir = this.registerInspection(HIR_URI);
+    this.refreshSyntaxTree = this.registerInspection(SYNTAX_TREE_URI);
     this.disposables.push(
-      this.emitter,
-      vscode.workspace.registerTextDocumentContentProvider(HIR_SCHEME, this),
-      vscode.workspace.registerTextDocumentContentProvider(SYNTAX_TREE_SCHEME, this),
       vscode.window.onDidChangeActiveTextEditor((editor) => {
         if (editor && isPestoTextEditor(editor)) {
           this.lastStarlarkUri = editor.document.uri;
-          this.emitter.fire(HIR_URI);
-          this.emitter.fire(SYNTAX_TREE_URI);
+          this.refreshHir();
+          this.refreshSyntaxTree();
         }
       }),
       vscode.workspace.onDidChangeTextDocument((event) => {
@@ -51,18 +49,28 @@ export class PestoInspectionProvider implements vscode.TextDocumentContentProvid
     );
   }
 
+  private registerInspection(uri: vscode.Uri): () => void {
+    // VS Code only accepts change events for the registered scheme.
+    const emitter = new vscode.EventEmitter<vscode.Uri>();
+    this.disposables.push(emitter, vscode.workspace.registerTextDocumentContentProvider(uri.scheme, {
+      onDidChange: emitter.event,
+      provideTextDocumentContent: this.provideTextDocumentContent.bind(this),
+    }));
+    return () => emitter.fire(uri);
+  }
+
   private scheduleRefresh(): void {
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
     }
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = undefined;
-      this.emitter.fire(HIR_URI);
-      this.emitter.fire(SYNTAX_TREE_URI);
+      this.refreshHir();
+      this.refreshSyntaxTree();
     }, REFRESH_DEBOUNCE_MS);
   }
 
-  async provideTextDocumentContent(
+  private async provideTextDocumentContent(
     uri: vscode.Uri,
     token: vscode.CancellationToken,
   ): Promise<string> {
@@ -88,11 +96,13 @@ export class PestoInspectionProvider implements vscode.TextDocumentContentProvid
   async openHir(): Promise<void> {
     this.captureActiveStarlarkUri();
     await this.openDocument(HIR_URI);
+    this.refreshHir();
   }
 
   async openSyntaxTree(): Promise<void> {
     this.captureActiveStarlarkUri();
     await this.openDocument(SYNTAX_TREE_URI);
+    this.refreshSyntaxTree();
   }
 
   private captureActiveStarlarkUri(): void {
@@ -118,7 +128,6 @@ export class PestoInspectionProvider implements vscode.TextDocumentContentProvid
       preview: true,
       viewColumn: vscode.ViewColumn.Beside,
     });
-    this.emitter.fire(uri);
   }
 
   dispose(): void {

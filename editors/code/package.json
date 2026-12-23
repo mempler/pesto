@@ -58,7 +58,9 @@
     "workspaceContains:MODULE.bazel",
     "workspaceContains:WORKSPACE.bazel",
     "workspaceContains:WORKSPACE",
-    "workspaceContains:REPO.bazel"
+    "workspaceContains:REPO.bazel",
+    "workspaceContains:BUILD.bazel",
+    "workspaceContains:BUILD"
   ],
   "main": "./dist/main.js",
   "scripts": {
@@ -83,208 +85,277 @@
         "editor.insertSpaces": true
       }
     },
-    "configuration": {
-      "title": "Pesto",
-      "properties": {
-        "pesto.serverPath": {
-          "type": "string",
-          "scope": "machine-overridable",
-          "order": 1,
-          "markdownDescription": "Custom path to the `pesto` executable. Relative paths start at the selected workspace folder. Supports `${workspaceFolder}` and `~`. Leave empty to use the bundled binary or look up `pesto` on `PATH`."
-        },
-        "pesto.bazelPath": {
-          "type": "string",
-          "scope": "machine-overridable",
-          "order": 2,
-          "markdownDescription": "Custom path to the Bazel executable (e.g., `bazelisk` or `/opt/homebrew/bin/bazel`). Supports `${workspaceFolder}` and `~`."
-        },
-        "pesto.buildifierPath": {
-          "type": "string",
-          "scope": "machine-overridable",
-          "order": 3,
-          "markdownDescription": "Custom path to the `buildifier` executable used for document formatting and linting. Supports `${workspaceFolder}` and `~`."
-        },
-        "pesto.buildifierLint.enable": {
-          "type": "boolean",
-          "default": false,
-          "scope": "resource",
-          "order": 10,
-          "markdownDescription": "Enable `buildifier` lint diagnostics (requires `buildifier`)."
-        },
-        "pesto.inlayHints.enable": {
-          "type": "boolean",
-          "default": true,
-          "scope": "resource",
-          "order": 11,
-          "markdownDescription": "Enable inlay hints for parameter names, inferred types, and BCR module metadata."
-        },
-        "pesto.semanticTokens.enable": {
-          "type": "boolean",
-          "default": true,
-          "scope": "resource",
-          "order": 12,
-          "markdownDescription": "Enable semantic token highlighting from the Pesto language server."
-        },
-        "pesto.codeLens.enable": {
-          "type": "boolean",
-          "default": true,
-          "scope": "resource",
-          "order": 13,
-          "markdownDescription": "Enable Build/Test/Reference Code Lenses for targets in `BUILD` files."
-        },
-        "pesto.workspaceIndexing.enable": {
-          "type": "boolean",
-          "default": true,
-          "scope": "resource",
-          "order": 14,
-          "markdownDescription": "Enable background indexing of workspace Starlark files for cross-file features."
-        },
-        "pesto.bcrNetwork.enable": {
-          "type": "boolean",
-          "default": true,
-          "scope": "resource",
-          "order": 15,
-          "markdownDescription": "Allow network requests to the Bazel Central Registry (BCR) for `MODULE.bazel` completions, diagnostics, and hover documentation."
-        },
-        "pesto.localOnly": {
-          "type": "boolean",
-          "default": false,
-          "scope": "resource",
-          "order": 16,
-          "markdownDescription": "Run the language server and Pesto checks without Bazel or registry network requests. Local Buildifier and explicitly invoked Bazel tasks and debugging are unaffected."
-        },
-        "pesto.repositoryFetch.enable": {
-          "type": "boolean",
-          "default": true,
-          "scope": "resource",
-          "order": 17,
-          "markdownDescription": "Ask Bazel to fetch missing repositories for analysis. Bazel metadata commands can still access the network. Use `pesto.localOnly` to skip Bazel entirely."
-        },
-        "pesto.previewDiagnostics.enable": {
-          "type": "boolean",
-          "default": false,
-          "scope": "resource",
-          "order": 18,
-          "markdownDescription": "Preview stricter type diagnostics for unions, optional values and missing returns in the editor and **Run Pesto Check**. Requires a server with `--preview_diagnostics` support."
-        },
-        "pesto.inferCtxAttributes.enable": {
-          "type": "boolean",
-          "default": true,
-          "scope": "resource",
-          "order": 20,
-          "markdownDescription": "Infer attributes on rule implementation functions' `ctx` parameter."
-        },
-        "pesto.useCodeFlowAnalysis.enable": {
-          "type": "boolean",
-          "default": true,
-          "scope": "resource",
-          "order": 21,
-          "markdownDescription": "Enable code-flow analysis and type-guard narrowing during type checking."
-        },
-        "pesto.enableLabelCompletions": {
-          "type": "boolean",
-          "default": false,
-          "scope": "resource",
-          "order": 22,
-          "markdownDescription": "Enable experimental completions for Bazel target labels in the current workspace."
-        },
-        "pesto.gotoDefinitionSkipReExports": {
-          "type": "boolean",
-          "default": false,
-          "scope": "resource",
-          "order": 23,
-          "markdownDescription": "Skip re-exported `load()` statements during Go to Definition."
-        },
-        "pesto.analysisDebounceInterval": {
-          "type": "number",
-          "default": 250,
-          "minimum": 0,
-          "scope": "resource",
-          "order": 24,
-          "markdownDescription": "Delay in milliseconds after an edit before the server re-runs diagnostic analysis."
-        },
-        "pesto.stubPaths": {
-          "type": "array",
-          "items": {
-            "type": "string"
+    "configuration": [
+      {
+        "title": "Editor",
+        "order": 1,
+        "properties": {
+          "pesto.inlayHints.enable": {
+            "type": "boolean",
+            "default": true,
+            "scope": "resource",
+            "order": 1,
+            "markdownDescription": "Enable inlay hints for parameter names, inferred types, and BCR module metadata."
           },
-          "default": [],
-          "scope": "resource",
-          "order": 25,
-          "markdownDescription": "Additional Starlark/Python stub files or directories providing builtin definitions. Supports `${workspaceFolder}` and `~`."
-        },
-        "pesto.bazel.startupArgs": {
-          "type": "array",
-          "items": {
-            "type": "string"
+          "pesto.semanticTokens.enable": {
+            "type": "boolean",
+            "default": true,
+            "scope": "resource",
+            "order": 2,
+            "markdownDescription": "Enable semantic token highlighting from the Pesto language server."
           },
-          "default": [],
-          "scope": "resource",
-          "order": 30,
-          "markdownDescription": "Startup flags passed before the Bazel subcommand for language server analysis, checks, tasks and debug launches. Each entry is one argument."
-        },
-        "pesto.bazel.buildArgs": {
-          "type": "array",
-          "items": {
-            "type": "string"
+          "pesto.codeLens.enable": {
+            "type": "boolean",
+            "default": true,
+            "scope": "resource",
+            "order": 3,
+            "markdownDescription": "Show Build, Test and reference links above targets in BUILD files."
           },
-          "default": [],
-          "scope": "resource",
-          "order": 31,
-          "markdownDescription": "Additional flags passed to `bazel build` tasks."
-        },
-        "pesto.bazel.testArgs": {
-          "type": "array",
-          "items": {
-            "type": "string"
+          "pesto.gotoDefinitionSkipReExports": {
+            "type": "boolean",
+            "default": false,
+            "scope": "resource",
+            "order": 4,
+            "markdownDescription": "Skip re-exported `load()` statements during Go to Definition."
           },
-          "default": [],
-          "scope": "resource",
-          "order": 32,
-          "markdownDescription": "Additional flags passed to `bazel test` tasks."
-        },
-        "pesto.bazel.runArgs": {
-          "type": "array",
-          "items": {
-            "type": "string"
+          "pesto.enableLabelCompletions": {
+            "type": "boolean",
+            "default": false,
+            "scope": "resource",
+            "order": 5,
+            "markdownDescription": "Enable experimental completions for Bazel target labels in the current workspace."
+          }
+        }
+      },
+      {
+        "title": "Workspace",
+        "order": 2,
+        "properties": {
+          "pesto.workspaceIndexing.enable": {
+            "type": "boolean",
+            "default": true,
+            "scope": "resource",
+            "order": 1,
+            "markdownDescription": "Index workspace files in the background for **Bazel Targets**, target search and cross-file navigation."
           },
-          "default": [],
-          "scope": "resource",
-          "order": 33,
-          "markdownDescription": "Additional flags passed to `bazel run` tasks."
-        },
-        "pesto.restartOnConfigChange": {
-          "type": "string",
-          "enum": [
-            "prompt",
-            "auto",
-            "never"
-          ],
-          "enumDescriptions": [
-            "Prompt before restarting the language server when server settings change.",
-            "Automatically restart the language server when server settings change.",
-            "Never restart automatically; restart manually with the Restart Language Server command."
-          ],
-          "default": "prompt",
-          "scope": "window",
-          "order": 40,
-          "markdownDescription": "Controls whether changing server startup settings restarts the Pesto language server."
-        },
-        "pesto.trace.server": {
-          "type": "string",
-          "enum": [
-            "off",
-            "messages",
-            "verbose"
-          ],
-          "default": "off",
-          "scope": "window",
-          "order": 41,
-          "markdownDescription": "Traces communication between VS Code and the Pesto language server."
+          "pesto.localOnly": {
+            "type": "boolean",
+            "default": false,
+            "scope": "resource",
+            "order": 2,
+            "markdownDescription": "Analyze local files without starting Bazel or contacting registries. Explicit Bazel tasks, debugging and local Buildifier still work."
+          },
+          "pesto.repositoryFetch.enable": {
+            "type": "boolean",
+            "default": true,
+            "scope": "resource",
+            "order": 3,
+            "markdownDescription": "Ask Bazel to fetch missing repositories for analysis. Metadata lookups can still use the network. Enable `#pesto.localOnly#` to skip Bazel entirely."
+          },
+          "pesto.bcrNetwork.enable": {
+            "type": "boolean",
+            "default": true,
+            "scope": "resource",
+            "order": 4,
+            "markdownDescription": "Allow network requests to the Bazel Central Registry (BCR) for `MODULE.bazel` completions, diagnostics, and hover documentation."
+          }
+        }
+      },
+      {
+        "title": "Analysis",
+        "order": 3,
+        "properties": {
+          "pesto.analysisDebounceInterval": {
+            "type": "number",
+            "default": 250,
+            "minimum": 0,
+            "scope": "resource",
+            "order": 1,
+            "markdownDescription": "Wait this many milliseconds after the last edit before checking for errors."
+          },
+          "pesto.inferCtxAttributes.enable": {
+            "type": "boolean",
+            "default": true,
+            "scope": "resource",
+            "order": 2,
+            "markdownDescription": "Infer attributes on rule implementation functions' `ctx` parameter."
+          },
+          "pesto.useCodeFlowAnalysis.enable": {
+            "type": "boolean",
+            "default": true,
+            "scope": "resource",
+            "order": 3,
+            "markdownDescription": "Enable code-flow analysis and type-guard narrowing during type checking."
+          },
+          "pesto.previewDiagnostics.enable": {
+            "type": "boolean",
+            "default": false,
+            "scope": "resource",
+            "order": 4,
+            "markdownDescription": "Preview stricter type diagnostics for unions, optional values and missing returns in the editor and **Run Pesto Check**. Requires a server with `--preview_diagnostics` support."
+          },
+          "pesto.stubPaths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "scope": "resource",
+            "order": 5,
+            "markdownDescription": "Additional Starlark/Python stub files or directories providing builtin definitions. Supports `${workspaceFolder}` and `~`."
+          },
+          "pesto.buildifierLint.enable": {
+            "type": "boolean",
+            "default": false,
+            "scope": "resource",
+            "order": 6,
+            "markdownDescription": "Show lint warnings from Buildifier. Set `#pesto.buildifierPath#` if it is outside your PATH."
+          }
+        }
+      },
+      {
+        "title": "Bazel",
+        "order": 4,
+        "properties": {
+          "pesto.bazelPath": {
+            "type": "string",
+            "scope": "machine-overridable",
+            "order": 1,
+            "markdownDescription": "Custom path to the Bazel executable (e.g., `bazelisk` or `/opt/homebrew/bin/bazel`). Supports `${workspaceFolder}` and `~`."
+          },
+          "pesto.bazel.startupArgs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "scope": "resource",
+            "order": 2,
+            "markdownDescription": "Startup flags passed before the Bazel subcommand for language server analysis, checks, tasks and debug launches. Each entry is one argument."
+          },
+          "pesto.bazel.buildArgs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "scope": "resource",
+            "order": 3,
+            "markdownDescription": "Additional flags passed to `bazel build` tasks."
+          },
+          "pesto.bazel.testArgs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "scope": "resource",
+            "order": 4,
+            "markdownDescription": "Additional flags passed to `bazel test` tasks."
+          },
+          "pesto.bazel.runArgs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "scope": "resource",
+            "order": 5,
+            "markdownDescription": "Additional flags passed to `bazel run` tasks."
+          }
+        }
+      },
+      {
+        "title": "Tools and logging",
+        "order": 5,
+        "properties": {
+          "pesto.serverPath": {
+            "type": "string",
+            "scope": "machine-overridable",
+            "order": 1,
+            "markdownDescription": "Custom path to the `pesto` executable. Relative paths start at the selected workspace folder. Supports `${workspaceFolder}` and `~`. Leave empty to use the bundled binary or look up `pesto` on `PATH`."
+          },
+          "pesto.buildifierPath": {
+            "type": "string",
+            "scope": "machine-overridable",
+            "order": 2,
+            "markdownDescription": "Custom path to the `buildifier` executable used for document formatting and linting. Supports `${workspaceFolder}` and `~`."
+          },
+          "pesto.restartOnConfigChange": {
+            "type": "string",
+            "enum": [
+              "prompt",
+              "auto",
+              "never"
+            ],
+            "enumDescriptions": [
+              "Prompt before restarting the language server when server settings change.",
+              "Automatically restart the language server when server settings change.",
+              "Never restart automatically; restart manually with the Restart Language Server command."
+            ],
+            "default": "prompt",
+            "scope": "window",
+            "order": 3,
+            "markdownDescription": "Controls whether changing server startup settings restarts the Pesto language server."
+          },
+          "pesto.trace.server": {
+            "type": "string",
+            "enum": [
+              "off",
+              "messages",
+              "verbose"
+            ],
+            "default": "off",
+            "scope": "window",
+            "order": 4,
+            "markdownDescription": "Traces communication between VS Code and the Pesto language server."
+          }
         }
       }
-    },
+    ],
     "commands": [
+      {
+        "command": "pesto.workspaceActions",
+        "title": "Workspace Actions…",
+        "category": "Pesto",
+        "icon": "$(list-selection)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "pesto.goToTarget",
+        "title": "Go to Bazel Target…",
+        "category": "Pesto",
+        "icon": "$(search)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "pesto.clearTargetFilter",
+        "title": "Clear Target Filter",
+        "category": "Pesto",
+        "icon": "$(clear-all)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "pesto.openSettings",
+        "title": "Open Settings",
+        "category": "Pesto",
+        "icon": "$(settings-gear)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "pesto.openIndexSettings",
+        "title": "Configure Workspace Indexing",
+        "category": "Pesto",
+        "icon": "$(settings-gear)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "pesto.getStarted",
+        "title": "Get Started",
+        "category": "Pesto",
+        "icon": "$(book)",
+        "enablement": "isWorkspaceTrusted"
+      },
       {
         "command": "pesto.restartServer",
         "title": "Restart Language Server",
@@ -420,9 +491,9 @@
       },
       {
         "command": "pesto.searchTargets",
-        "title": "Search Bazel Targets",
+        "title": "Filter Bazel Targets…",
         "category": "Pesto",
-        "icon": "$(search)",
+        "icon": "$(filter)",
         "enablement": "isWorkspaceTrusted"
       },
       {
@@ -489,58 +560,25 @@
         {
           "command": "pesto.retryWorkspace",
           "when": "false"
+        },
+        {
+          "command": "pesto.goToTarget",
+          "when": "pesto.hasBazelWorkspace"
+        },
+        {
+          "command": "pesto.clearTargetFilter",
+          "when": "pesto.hasBazelWorkspace && pesto.targetsFiltered"
+        },
+        {
+          "command": "pesto.openIndexSettings",
+          "when": "false"
         }
       ],
       "editor/context": [
         {
-          "command": "pesto.openBazelRules",
+          "submenu": "pesto.editor",
           "group": "navigation@10",
-          "when": "pesto.hasBazelWorkspace && resourceScheme == file"
-        },
-        {
-          "command": "pesto.copyLabel",
-          "group": "navigation@11",
-          "when": "pesto.hasBazelWorkspace && resourceScheme == file"
-        },
-        {
-          "command": "pesto.bazelBuild",
-          "group": "pesto@1",
-          "when": "editorLangId == starlark"
-        },
-        {
-          "command": "pesto.bazelTest",
-          "group": "pesto@2",
-          "when": "editorLangId == starlark"
-        },
-        {
-          "command": "pesto.bazelDebug",
-          "group": "pesto@3",
-          "when": "editorLangId == starlark"
-        },
-        {
-          "command": "pesto.bazelModTidy",
-          "group": "pesto@4",
-          "when": "resourceFilename == MODULE.bazel || resourceFilename =~ /\\.MODULE\\.bazel$/"
-        },
-        {
-          "command": "pesto.explainLabel",
-          "group": "pesto@5",
-          "when": "isWorkspaceTrusted && editorLangId == starlark && resourceScheme == file"
-        },
-        {
-          "command": "pesto.openResolvedRepository",
-          "group": "pesto@6",
-          "when": "isWorkspaceTrusted && editorLangId == starlark && resourceScheme == file"
-        },
-        {
-          "command": "pesto.showInferredType",
-          "group": "pesto@7",
-          "when": "isWorkspaceTrusted && editorLangId == starlark && resourceScheme == file"
-        },
-        {
-          "command": "pesto.debugTargetAtCursor",
-          "group": "pesto@8",
-          "when": "isWorkspaceTrusted && editorLangId == starlark && resourceScheme == file"
+          "when": "isWorkspaceTrusted && resourceScheme == file && (pesto.hasBazelWorkspace || editorLangId == starlark)"
         }
       ],
       "explorer/context": [
@@ -562,14 +600,44 @@
       ],
       "view/title": [
         {
-          "command": "pesto.searchTargets",
+          "command": "pesto.goToTarget",
           "when": "view == pesto.bazelTargets",
           "group": "navigation@1"
         },
         {
+          "command": "pesto.searchTargets",
+          "when": "view == pesto.bazelTargets && !pesto.targetsFiltered",
+          "group": "navigation@2"
+        },
+        {
+          "command": "pesto.clearTargetFilter",
+          "when": "view == pesto.bazelTargets && pesto.targetsFiltered",
+          "group": "navigation@2"
+        },
+        {
+          "command": "pesto.searchTargets",
+          "when": "view == pesto.bazelTargets && pesto.targetsFiltered",
+          "group": "1_filter@1"
+        },
+        {
           "command": "pesto.refreshTargets",
           "when": "view == pesto.bazelTargets",
-          "group": "navigation"
+          "group": "navigation@3"
+        },
+        {
+          "command": "pesto.workspaceActions",
+          "when": "view == pesto.bazelTargets",
+          "group": "2_workspace@1"
+        },
+        {
+          "command": "pesto.openSettings",
+          "when": "view == pesto.bazelTargets",
+          "group": "2_workspace@2"
+        },
+        {
+          "command": "pesto.getStarted",
+          "when": "view == pesto.bazelTargets",
+          "group": "2_workspace@3"
         }
       ],
       "view/item/context": [
@@ -597,6 +665,68 @@
           "command": "pesto.copyLabel",
           "when": "view == pesto.bazelTargets && viewItem =~ /^(bazelTarget|bazelTestTarget|bazelBinaryTarget|bazelPackage)$/",
           "group": "1_actions@2"
+        }
+      ],
+      "pesto.editor": [
+        {
+          "command": "pesto.goToTarget",
+          "when": "pesto.hasBazelWorkspace",
+          "group": "1_navigation@1"
+        },
+        {
+          "command": "pesto.openBazelRules",
+          "when": "pesto.hasBazelWorkspace",
+          "group": "1_navigation@2"
+        },
+        {
+          "command": "pesto.copyLabel",
+          "when": "pesto.hasBazelWorkspace",
+          "group": "1_navigation@3"
+        },
+        {
+          "command": "pesto.showInferredType",
+          "when": "editorLangId == starlark",
+          "group": "2_inspect@1"
+        },
+        {
+          "command": "pesto.explainLabel",
+          "when": "editorLangId == starlark",
+          "group": "2_inspect@2"
+        },
+        {
+          "command": "pesto.openResolvedRepository",
+          "when": "editorLangId == starlark",
+          "group": "2_inspect@3"
+        },
+        {
+          "command": "pesto.bazelBuild",
+          "when": "editorLangId == starlark && resourceFilename =~ /^(BUILD(\\..+)?|.+\\.BUILD(\\.bazel)?)$/",
+          "group": "3_target@1"
+        },
+        {
+          "command": "pesto.bazelTest",
+          "when": "editorLangId == starlark && resourceFilename =~ /^(BUILD(\\..+)?|.+\\.BUILD(\\.bazel)?)$/",
+          "group": "3_target@2"
+        },
+        {
+          "command": "pesto.bazelRun",
+          "when": "editorLangId == starlark && resourceFilename =~ /^(BUILD(\\..+)?|.+\\.BUILD(\\.bazel)?)$/",
+          "group": "3_target@3"
+        },
+        {
+          "command": "pesto.debugTargetAtCursor",
+          "when": "editorLangId == starlark && resourceFilename =~ /^(BUILD(\\..+)?|.+\\.BUILD(\\.bazel)?)$/",
+          "group": "3_target@4"
+        },
+        {
+          "command": "pesto.bazelModTidy",
+          "when": "resourceFilename == MODULE.bazel || resourceFilename =~ /\\.MODULE\\.bazel$/",
+          "group": "3_target@5"
+        },
+        {
+          "command": "pesto.workspaceActions",
+          "when": "isWorkspaceTrusted",
+          "group": "4_setup@1"
         }
       ]
     },
@@ -742,7 +872,11 @@
               "host": {
                 "type": "string",
                 "default": "127.0.0.1",
-                "description": "Bind address for Bazel's Starlark debug server."
+                "enum": [
+                  "127.0.0.1",
+                  "localhost"
+                ],
+                "description": "Local address Pesto uses to connect to the launched Bazel process. Use attach for a remote debug server."
               },
               "port": {
                 "type": "number",
@@ -768,7 +902,10 @@
                 "description": "Map editor source directories to the corresponding directories in the Bazel debug server.",
                 "items": {
                   "type": "object",
-                  "required": ["localRoot", "remoteRoot"],
+                  "required": [
+                    "localRoot",
+                    "remoteRoot"
+                  ],
                   "properties": {
                     "localRoot": {
                       "type": "string",
@@ -807,7 +944,10 @@
                 "description": "Map editor source directories to the corresponding directories in the Bazel debug server.",
                 "items": {
                   "type": "object",
-                  "required": ["localRoot", "remoteRoot"],
+                  "required": [
+                    "localRoot",
+                    "remoteRoot"
+                  ],
                   "properties": {
                     "localRoot": {
                       "type": "string",
@@ -963,6 +1103,75 @@
           "*.bazeliskrc"
         ],
         "configuration": "./syntaxes/bazeliskrc.configuration.json"
+      }
+    ],
+    "submenus": [
+      {
+        "id": "pesto.editor",
+        "label": "Pesto",
+        "icon": "$(symbol-namespace)"
+      }
+    ],
+    "walkthroughs": [
+      {
+        "id": "pesto.start",
+        "title": "Get started with Pesto",
+        "description": "Find Bazel targets, read BUILD files and choose how Pesto analyzes your workspace.",
+        "steps": [
+          {
+            "id": "open",
+            "title": "Open a Bazel project",
+            "description": "Open the folder containing **MODULE.bazel** or **WORKSPACE**. If you already have a project open, start with a BUILD file.\n[Open Folder](command:workbench.action.files.openFolder)",
+            "media": {
+              "markdown": "walkthrough/workspace.md"
+            },
+            "completionEvents": [
+              "onContext:pesto.hasBazelWorkspace"
+            ]
+          },
+          {
+            "id": "find",
+            "title": "Jump to a target",
+            "description": "Search by label or rule kind. Press **Enter** to open its definition.\n[Go to Bazel Target](command:pesto.goToTarget)",
+            "when": "isWorkspaceTrusted && pesto.hasBazelWorkspace",
+            "media": {
+              "markdown": "walkthrough/targets.md"
+            },
+            "completionEvents": [
+              "onCommand:pesto.goToTarget"
+            ]
+          },
+          {
+            "id": "browse",
+            "title": "Browse packages in Explorer",
+            "description": "Expand a package in **Bazel Targets**. Use the filter to narrow the tree and **Clear Target Filter** to restore it.\n[Browse Targets](command:pesto.bazelTargets.focus)",
+            "when": "isWorkspaceTrusted && pesto.hasBazelWorkspace",
+            "media": {
+              "markdown": "walkthrough/explorer.md"
+            },
+            "completionEvents": [
+              "onView:pesto.bazelTargets"
+            ]
+          },
+          {
+            "id": "configure",
+            "title": "Choose how Pesto analyzes files",
+            "description": "Check the language status menu for the current root and index state. Choose **Local Only** in settings to work without Bazel.\n[Open Pesto Settings](command:pesto.openSettings)",
+            "when": "isWorkspaceTrusted",
+            "media": {
+              "markdown": "walkthrough/settings.md"
+            }
+          },
+          {
+            "id": "trust",
+            "title": "Working in Restricted Mode",
+            "description": "Syntax highlighting is available. Review workspace trust before enabling analysis, tasks and debugging.\n[Manage Workspace Trust](command:workbench.trust.manage)",
+            "when": "!isWorkspaceTrusted",
+            "media": {
+              "markdown": "walkthrough/settings.md"
+            }
+          }
+        ]
       }
     ]
   },

@@ -105,6 +105,6 @@ js_test(
         "package.json",
         ":node_modules/esbuild",
         ":test_build",
-    ] + glob(["src/**/*.ts"]),
+    ] + glob(["src/**/*.ts", "walkthrough/*.md"]),
     entry_point = "run_tests.mjs",
 )

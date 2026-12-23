@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Jump to Bazel targets across folders, filter the Explorer tree and clear the active filter in one step.
+- Find analysis, setup and recovery actions in the language status menu, workspace picker and getting started guide.
+- Group settings by task and move editor actions into one Pesto submenu.
+- Fix duplicate rule lookup commands in multi-root projects and match folder names containing glob characters literally.
+
 ## 0.1.22
 
 - Targeted VS Code `^1.151.1` with Workspace Trust (`untrustedWorkspaces: "limited"`), `restrictedConfigurations`, `LogOutputChannel`, `LanguageStatusItem`, and `workspace.isAgentManaged` support.

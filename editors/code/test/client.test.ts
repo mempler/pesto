@@ -25,10 +25,21 @@ const bundle = buildSync({
 const load = compileFunction(bundle.outputFiles[0]?.text ?? '', ['module', 'require']);
 
 class Uri {
-  readonly scheme = 'file';
-  constructor(readonly fsPath: string) {}
-  toString() { return pathToFileURL(this.fsPath).href; }
-  static parse(value: string) { return new Uri(value.startsWith('file:') ? fileURLToPath(value) : value); }
+  constructor(readonly fsPath: string, readonly scheme = 'file') {}
+  toString() { return this.scheme === 'file' ? pathToFileURL(this.fsPath).href : this.fsPath; }
+  static parse(value: string) {
+    return value.startsWith('file:') ? new Uri(fileURLToPath(value)) : new Uri(value, value.split(':')[0]);
+  }
+}
+
+class EventEmitter<T> {
+  private readonly listeners = new Set<(event: T) => void>();
+  event = (listener: (event: T) => void) => {
+    this.listeners.add(listener);
+    return { dispose: () => this.listeners.delete(listener) };
+  };
+  fire(event: T) { this.listeners.forEach(listener => listener(event)); }
+  dispose() { this.listeners.clear(); }
 }
 
 interface Watcher {
@@ -37,7 +48,7 @@ interface Watcher {
   dispose(): void;
 }
 
-function host(t: TestContext) {
+function host(t: TestContext, failFirst?: 'missing' | 'launch') {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'pesto-client-'));
   t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
   const folder = { uri: new Uri(path.join(temp, 'first')), name: 'first' };
@@ -48,19 +59,28 @@ function host(t: TestContext) {
   }
   const item = { dispose() {}, text: '', detail: '', command: { command: '' } };
   const activeTextEditor = { document: { uri: folder.uri } };
+  const activeEditors = new EventEmitter<{ document: { uri: Uri; languageId: string } }>();
+  const refreshes: [string, string][] = [];
+  const configReads = new Map<string, unknown>();
   const stubPaths: string[] = [];
   const watchers: Watcher[] = [];
   const ready = Promise.withResolvers<void>();
   const registration = () => ({ dispose() {} });
   const commands = new Set<string>();
+  const handlers = new Map<string, (uri: string) => unknown>();
   const adapters: string[] = [];
   let grant: (() => void) | undefined;
   const api = {
     TreeItem: class {},
-    EventEmitter: class { fire() {} dispose() {} },
+    EventEmitter,
     commands: {
       executeCommand() {},
-      registerCommand(id: string) { commands.add(id); return registration(); },
+      registerCommand(id: string, handler: (uri: string) => unknown) {
+        assert.ok(!commands.has(id), 'Duplicate command ' + id);
+        commands.add(id);
+        handlers.set(id, handler);
+        return registration();
+      },
     },
     debug: {
       registerDebugConfigurationProvider: registration,
@@ -71,9 +91,9 @@ function host(t: TestContext) {
       constructor(readonly root: string, readonly glob: string) {}
     },
     window: {
-      activeTextEditor, showErrorMessage: assert.fail,
-      registerTreeDataProvider: registration,
-      onDidChangeActiveTextEditor: registration,
+      activeTextEditor, showErrorMessage: failFirst ? () => new Promise(() => {}) : assert.fail,
+      createTreeView: registration,
+      onDidChangeActiveTextEditor: activeEditors.event,
       createOutputChannel: () => ({ info() {}, warn() {}, error() {}, dispose() {} }),
     },
     Uri,
@@ -84,14 +104,19 @@ function host(t: TestContext) {
       onDidChangeWorkspaceFolders: registration,
       onDidChangeConfiguration: registration,
       onDidChangeTextDocument: registration,
-      registerTextDocumentContentProvider: registration,
+      registerTextDocumentContentProvider: (scheme: string, provider: { onDidChange: EventEmitter<Uri>['event'] }) =>
+        provider.onDidChange(uri => refreshes.push([scheme, uri.scheme])),
       textDocuments: [],
       isTrusted: true, workspaceFolders: [folder, other],
-      getWorkspaceFolder: (uri: Uri) => uri === folder.uri ? folder : other,
+      getWorkspaceFolder: (uri: Uri) => [folder, other].find(entry => uri.fsPath === entry.uri.fsPath),
       getConfiguration: (_section: string, scope: unknown) => ({
         get: (name: string, value: unknown) => {
+          configReads.set(name, scope);
           if (name === 'stubPaths' && scope === folder) {
             return stubPaths;
+          }
+          if (failFirst === 'missing' && scope === folder && name === 'serverPath') {
+            return path.join(temp, 'missing');
           }
           return name === 'serverPath' ? process.execPath : value;
         },
@@ -104,6 +129,7 @@ function host(t: TestContext) {
     },
   };
   const clients: MockClient[] = [];
+  type Capabilities = { executeCommandProvider?: { commands: string[] } };
   class MockClient {
     get initializeResult() { return {
       capabilities: { experimental: { pestoWorkspaceIndex: true } },
@@ -112,11 +138,21 @@ function host(t: TestContext) {
     notify?: (data: unknown) => void;
     onState?: (state: { newState: number }) => void;
     readonly requests: string[] = [];
+    readonly capabilities: Capabilities;
+    registerFeature(feature: { preInitialize?: (caps: Capabilities) => void }) {
+      feature.preInitialize?.(this.capabilities);
+    }
     constructor(_id: string, _name: string, _server: unknown, readonly options: {
       workspaceFolder: typeof folder;
+      documentSelector: { scheme: string; pattern?: unknown }[];
       initializationOptions: { workspaceIndex?: boolean };
       synchronize: { fileEvents: Watcher | Watcher[] };
-    }) { clients.push(this); }
+    }) {
+      this.capabilities = {
+        executeCommandProvider: { commands: ['pesto.gotoBazelRules', options.workspaceFolder.name + '.other'] },
+      };
+      clients.push(this);
+    }
     setTrace() {}
     stop() {}
     state = 2;
@@ -126,7 +162,12 @@ function host(t: TestContext) {
       this.notify = callback;
       return { dispose() {} };
     }
-    start() { this.onState?.({ newState: this.state }); }
+    start() {
+      if (failFirst === 'launch' && this.options.workspaceFolder === folder) {
+        throw new Error('test launch failure');
+      }
+      this.onState?.({ newState: this.state });
+    }
     async sendRequest(method: string) {
       this.requests.push(method);
       if (this.options.workspaceFolder === other && method === 'pesto/workspaceStatus') {
@@ -146,7 +187,8 @@ function host(t: TestContext) {
     PestoClientManager: new (...args: unknown[]) => {
       start(): Promise<void>;
       stop(): Promise<void>;
-      retryWorkspace(): Promise<void>;
+      retryWorkspace(selected?: typeof folder): Promise<void>;
+      setOnWorkspaceChanged(handler: () => void): void;
       refreshStatus(): void;
     };
   }
@@ -159,9 +201,91 @@ function host(t: TestContext) {
   );
   return {
     manager, api, clients, watchers, stubPaths, folder, other, activeTextEditor, item, temp,
-    extension: entry.exports, commands, adapters, ready: ready.promise,
+    activeEditors, refreshes, configReads,
+    extension: entry.exports, commands, handlers, adapters, ready: ready.promise,
     grantTrust() { api.workspace.isTrusted = true; assert.ok(grant); grant(); },
   };
+}
+
+it('reads trace and restart settings at window scope while preserving folder overrides', async (t) => {
+  const { manager, configReads, api, other } = host(t);
+  api.workspace.workspaceFolders = [other];
+  await manager.start();
+  for (const key of ['trace.server', 'restartOnConfigChange']) {
+    assert.ok(configReads.has(key));
+    assert.equal(configReads.get(key), undefined);
+  }
+  assert.equal(configReads.get('serverPath'), other);
+  assert.equal(configReads.get('stubPaths'), other);
+  await manager.stop();
+});
+
+it('refreshes each inspection document only through the provider for its own URI scheme', async (t) => {
+  const h = host(t);
+  const subscriptions: { dispose?(): void }[] = [];
+  await h.extension.activate({ extensionPath: __dirname, subscriptions });
+  t.after(async () => {
+    await h.extension.deactivate();
+    subscriptions.forEach(disposable => disposable.dispose?.());
+  });
+  h.activeEditors.fire({ document: { uri: h.folder.uri, languageId: 'starlark' } });
+  assert.deepEqual(h.refreshes, [
+    ['pesto-hir', 'pesto-hir'],
+    ['pesto-syntax-tree', 'pesto-syntax-tree'],
+  ]);
+});
+
+it('registers rule lookup once and routes by URI, even when a different editor is active', async (t) => {
+  const h = host(t);
+  await h.extension.activate({ extensionPath: __dirname, subscriptions: [] });
+  t.after(() => h.extension.deactivate());
+  for (const client of h.clients) {
+    assert.deepEqual(client.capabilities.executeCommandProvider?.commands,
+      [client.options.workspaceFolder.name + '.other']);
+  }
+  const lookup = h.handlers.get('pesto.gotoBazelRules');
+  assert.ok(lookup);
+  await lookup(h.other.uri.toString());
+  assert.ok(!h.clients[0]?.requests.includes('workspace/executeCommand'));
+  assert.ok(h.clients[1]?.requests.includes('workspace/executeCommand'));
+  assert.deepEqual(await lookup(new Uri(h.temp).toString()), []);
+});
+
+it('uses a literal base URI for each multi-root document selector', async (t) => {
+  const { manager, clients } = host(t);
+  await manager.start();
+  for (const client of clients) {
+    const { workspaceFolder, documentSelector } = client.options;
+    for (const filter of documentSelector.filter(({ scheme }) => scheme === 'file')) {
+      assert.deepEqual(filter.pattern, { baseUri: workspaceFolder.uri.toString(), pattern: '**/*' });
+    }
+  }
+});
+
+it('retries the root chosen in the tree even with another editor active', async (t) => {
+  const { manager, clients, other } = host(t);
+  await manager.start();
+  await manager.retryWorkspace(other);
+  assert.ok(!clients[0]?.requests.includes('pesto/retryWorkspace'));
+  assert.ok(clients[1]?.requests.includes('pesto/retryWorkspace'));
+  await manager.stop();
+});
+
+for (const failure of ['launch', 'missing'] as const) {
+  it('starts other roots without waiting for the ' + failure + ' error to be dismissed', { timeout: 5000 }, async (t) => {
+    const h = host(t, failure);
+    let updatedBeforeNextStart = false;
+    h.manager.setOnWorkspaceChanged(() => {
+      if (!h.clients.some(client => client.options.workspaceFolder === h.other)) {
+        updatedBeforeNextStart = true;
+      }
+    });
+    await h.manager.start();
+    assert.ok(updatedBeforeNextStart, 'The tree should refresh immediately on startup failure');
+    const other = h.clients.find(client => client.options.workspaceFolder === h.other);
+    assert.ok(other?.requests.includes('pesto/workspaceStatus'));
+    await h.manager.stop();
+  });
 }
 
 it('negotiates the index per client and binds status and retries to the selected root', async (t) => {

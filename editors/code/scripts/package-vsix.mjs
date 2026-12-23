@@ -69,11 +69,13 @@ async function packageVSIX() {
 
     // Only copy runtime files. Build directly into this empty directory so
     // stale binaries, source maps and local configuration cannot be bundled.
-    for (const dir of ['assets', 'syntaxes']) {
+    for (const dir of ['assets', 'syntaxes', 'walkthrough']) {
       mkdirSync(join(stage, dir));
     }
+    const guides = manifest.contributes.walkthroughs.flatMap(guide =>
+      guide.steps.map(step => step.media.markdown));
     const syntaxes = readdirSync(join(root, 'syntaxes')).filter(file => /\.(json|license)$/.test(file));
-    for (const file of ['.vscodeignore', 'README.md', 'CHANGELOG.md', 'LICENSE', manifest.icon, ...syntaxes.map(f => 'syntaxes/' + f)]) {
+    for (const file of ['.vscodeignore', 'README.md', 'CHANGELOG.md', 'LICENSE', manifest.icon, ...new Set(guides), ...syntaxes.map(f => 'syntaxes/' + f)]) {
       copyFileSync(join(root, file), join(stage, file));
     }
     delete manifest.scripts;

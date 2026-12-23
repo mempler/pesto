@@ -44,7 +44,13 @@ async function activateTrusted(
   manager.setOnClientRunning(() => {
     builtinProvider.refreshOpenDocuments();
   });
-  const targetsProvider = new BazelTargetsProvider(manager);
+  const targetsProvider = new BazelTargetsProvider(manager, (filter) => {
+    targetsView.description = filter ? '“' + filter + '”' : undefined;
+  });
+  const targetsView = vscode.window.createTreeView('pesto.bazelTargets', {
+    treeDataProvider: targetsProvider,
+    showCollapseAll: true,
+  });
   manager.setOnWorkspaceChanged(() => targetsProvider.scheduleRefresh());
   const taskProvider = new BazelTaskProvider();
   const debugConfigProvider = new StarlarkDebugConfigurationProvider(manager);
@@ -59,7 +65,7 @@ async function activateTrusted(
     inspectionProvider,
     builtinProvider,
     targetsProvider,
-    vscode.window.registerTreeDataProvider('pesto.bazelTargets', targetsProvider),
+    targetsView,
     vscode.tasks.registerTaskProvider(BAZEL_TASK_TYPE, taskProvider),
     vscode.debug.registerDebugConfigurationProvider(STARLARK_DEBUG_TYPE, debugConfigProvider),
     vscode.debug.registerDebugAdapterDescriptorFactory(STARLARK_DEBUG_TYPE, debugAdapterFactory),

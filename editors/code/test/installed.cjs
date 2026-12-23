@@ -80,6 +80,10 @@ async function checkTasks(root, mode) {
       await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(
         path.join(other.uri.fsPath, 'pkg/BUILD.bazel')));
     }
+    const input = vscode.Uri.file(path.join(cwd, 'pkg/input.txt'));
+    const rules = await vscode.commands.executeCommand('pesto.gotoBazelRules', input.toString());
+    assert.equal(rules.length, 1);
+    assert.equal(path.relative(vscode.Uri.parse(rules[0].uri).fsPath, doc.fileName), '');
     await vscode.commands.executeCommand(command, ...args);
     await until(() => fs.existsSync(receipt), 'mock Bazel task');
     const task = JSON.parse(fs.readFileSync(receipt, 'utf8'));

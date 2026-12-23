@@ -60,11 +60,12 @@ export function isAgentManaged(): boolean {
 
 export function readPestoConfig(scope?: vscode.ConfigurationScope): PestoConfig {
   const cfg = vscode.workspace.getConfiguration('pesto', scope);
-  const restartRaw = cfg.get<string>('restartOnConfigChange', 'prompt');
+  const windowConfig = scope ? vscode.workspace.getConfiguration('pesto') : cfg;
+  const restartRaw = windowConfig.get<string>('restartOnConfigChange', 'prompt');
   const restartOnConfigChange: RestartOnConfigChange =
     restartRaw === 'auto' || restartRaw === 'never' ? restartRaw : 'prompt';
 
-  const traceRaw = cfg.get<string>('trace.server', 'off');
+  const traceRaw = windowConfig.get<string>('trace.server', 'off');
   const traceServer: ServerTraceLevel =
     traceRaw === 'messages' || traceRaw === 'verbose' ? traceRaw : 'off';
 

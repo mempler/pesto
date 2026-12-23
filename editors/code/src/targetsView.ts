@@ -1,21 +1,42 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { PestoClientManager } from './client.js';
-import { errorMessage } from './util.js';
+import { errorMessage, readPestoConfig } from './util.js';
 import {
   indexClient, IndexedTarget, isBinaryRule, isTestRule, requestPage,
-  targetInRoot, TargetsRequest, validPackage,
+  targetInRoot, TargetsRequest, validPackage, WorkspaceStatus,
 } from './workspaceIndex.js';
 
 class WorkspaceItem extends vscode.TreeItem {
-  constructor(readonly workspaceFolder: vscode.WorkspaceFolder, readonly repository?: string) {
-    super(repository ? vscode.Uri.parse(repository).fsPath : workspaceFolder.name,
-      vscode.TreeItemCollapsibleState.Collapsed);
+  constructor(
+    readonly workspaceFolder: vscode.WorkspaceFolder,
+    status?: WorkspaceStatus,
+    readonly repository?: string,
+  ) {
+    const base = status ? vscode.Uri.parse(status.rootUri).fsPath : workspaceFolder.uri.fsPath;
+    const root = repository ? vscode.Uri.parse(repository).fsPath : base;
+    const label = repository ? path.relative(base, root).split(path.sep).join('/') : workspaceFolder.name;
+    super(label, vscode.TreeItemCollapsibleState.Collapsed);
     this.id = JSON.stringify([workspaceFolder.uri.toString(), 'workspace', repository]);
     this.contextValue = 'bazelWorkspace';
-    this.iconPath = new vscode.ThemeIcon('root-folder');
-    this.tooltip = repository ? vscode.Uri.parse(repository).fsPath : workspaceFolder.uri.fsPath;
+    this.iconPath = new vscode.ThemeIcon(repository ? 'repo' : 'root-folder');
+    this.description = repository === '' ? 'Main repository' : repository ? 'Nested repository' :
+      !status ? undefined : {
+        disabled: 'Indexing off', loading: 'Indexing…', partial: 'Partial index', ready: undefined,
+      }[status.index];
+    this.tooltip = root;
   }
+}
+
+// Keep guidance in the affected branch. Errors in a second workspace
+// should never replace usable targets in the first one.
+function hint(label: string, icon: string, command?: vscode.Command, tooltip?: string): vscode.TreeItem {
+  const item = new vscode.TreeItem(label);
+  item.iconPath = new vscode.ThemeIcon(icon);
+  item.command = command;
+  item.description = command?.title;
+  item.tooltip = tooltip ?? command?.title ?? label;
+  return item;
 }
 
 export class BazelPackageItem extends vscode.TreeItem {
@@ -33,6 +54,9 @@ export class BazelPackageItem extends vscode.TreeItem {
     this.packageLabel = label;
     this.contextValue = 'bazelPackage';
     this.iconPath = new vscode.ThemeIcon('package');
+    if (!packagePath) {
+      this.description = 'Root package';
+    }
     this.tooltip = path.join(bazelRoot.fsPath, packagePath);
   }
 }
@@ -49,8 +73,12 @@ export class BazelTargetItem extends vscode.TreeItem {
     super(search ? target.label : target.name, vscode.TreeItemCollapsibleState.None);
     this.id = JSON.stringify([workspaceFolder.uri.toString(), 'target', bazelRoot.toString(), target.label]);
     this.targetLabel = target.label;
-    this.description = target.ruleKind;
-    this.tooltip = target.label + (target.confirmed ? ' (Bazel)' : ' (source only)');
+    this.description = [target.ruleKind, !target.location && 'No definition'].filter(Boolean).join(' · ');
+    this.tooltip = [
+      target.label,
+      target.confirmed ? 'Confirmed by Bazel' : 'Found in source',
+      target.location ? 'Open definition' : 'No source location available',
+    ].join('\n');
     const test = isTestRule(target.ruleKind);
     const binary = isBinaryRule(target.ruleKind);
     this.contextValue = test ? 'bazelTestTarget' : binary ? 'bazelBinaryTarget' : 'bazelTarget';
@@ -71,6 +99,7 @@ class MoreItem extends vscode.TreeItem {
     remaining: number,
   ) {
     super('More… (' + remaining + ' remaining)', vscode.TreeItemCollapsibleState.Collapsed);
+    this.iconPath = new vscode.ThemeIcon('ellipsis');
     this.id = JSON.stringify([workspaceFolder.uri.toString(), 'more', request]);
   }
 }
@@ -82,7 +111,10 @@ export class BazelTargetsProvider implements vscode.TreeDataProvider<vscode.Tree
   private timer?: NodeJS.Timeout;
   private search = '';
 
-  constructor(private readonly manager: PestoClientManager) {}
+  constructor(
+    private readonly manager: PestoClientManager,
+    private readonly onFilterChanged?: (value: string) => void,
+  ) {}
 
   // Invalidate pending pages now, but let a burst of editor or watcher
   // updates settle before VS Code re-requests the expanded nodes.
@@ -100,14 +132,26 @@ export class BazelTargetsProvider implements vscode.TreeDataProvider<vscode.Tree
 
   async searchTargets(): Promise<void> {
     const value = await vscode.window.showInputBox({
-      prompt: 'Search Bazel targets. Leave empty to show all packages.',
+      title: 'Filter Bazel Targets',
+      placeHolder: 'Label or rule kind, such as //app or rust_test',
+      prompt: 'Filter the Explorer tree. Leave empty to show all packages.',
       value: this.search,
     });
     if (value !== undefined) {
-      this.search = value.trim();
-      this.refresh();
+      await this.setFilter(value.trim());
       await vscode.commands.executeCommand('pesto.bazelTargets.focus');
     }
+  }
+
+  clearFilter(): Promise<void> {
+    return this.setFilter('');
+  }
+
+  private async setFilter(value: string): Promise<void> {
+    this.search = value;
+    this.onFilterChanged?.(value);
+    this.refresh();
+    await vscode.commands.executeCommand('setContext', 'pesto.targetsFiltered', Boolean(value));
   }
 
   getTreeItem(element: vscode.TreeItem): vscode.TreeItem {
@@ -120,7 +164,7 @@ export class BazelTargetsProvider implements vscode.TreeDataProvider<vscode.Tree
     }
     const folders = (vscode.workspace.workspaceFolders ?? []).filter((folder) => folder.uri.scheme === 'file');
     if (!element && folders.length > 1) {
-      return folders.map((folder) => new WorkspaceItem(folder));
+      return folders.map((folder) => new WorkspaceItem(folder, this.manager.statusFor(folder)));
     }
     if (element && !(element instanceof WorkspaceItem || element instanceof BazelPackageItem ||
         element instanceof MoreItem)) {
@@ -132,11 +176,17 @@ export class BazelTargetsProvider implements vscode.TreeDataProvider<vscode.Tree
     }
     const client = indexClient(this.manager, folder.uri);
     if (!client) {
-      return [new vscode.TreeItem('Targets require a running Pesto server with workspace index support')];
+      return [hint('Target index unavailable', 'warning',
+        { title: 'Show Output', command: 'pesto.showOutputChannel' },
+        'Check the Pesto server connection and workspace index support.')];
     }
     const status = this.manager.statusFor(folder);
-    if (!status || status.index === 'disabled') {
-      return [new vscode.TreeItem(status ? 'Workspace indexing is disabled' : 'Loading workspace…')];
+    if (!status) {
+      return [hint('Loading workspace…', 'loading~spin')];
+    }
+    if (status.index === 'disabled') {
+      return [hint('Indexing is off', 'settings-gear',
+        { title: 'Open Settings', command: 'pesto.openIndexSettings' })];
     }
     let request: TargetsRequest;
     if (element instanceof MoreItem) {
@@ -145,7 +195,7 @@ export class BazelTargetsProvider implements vscode.TreeDataProvider<vscode.Tree
       request = { repository: element.repository, package: element.packagePath };
     } else {
       if (element?.repository === undefined && status.repositories.length > 1) {
-        return status.repositories.map((repo) => new WorkspaceItem(folder, repo));
+        return status.repositories.map((repo) => new WorkspaceItem(folder, status, repo));
       }
       const repository = element?.repository ?? '';
       request = this.search ? { repository, package: '*', search: this.search } : { repository };
@@ -171,12 +221,26 @@ export class BazelTargetsProvider implements vscode.TreeDataProvider<vscode.Tree
         items.push(new MoreItem(folder, { ...request, offset }, page.revision, page.total - offset));
       }
       if (!items.length) {
-        const message = this.search ? 'No matches for “' + this.search + '”' : 'No targets found';
-        items.push(new vscode.TreeItem(message + (page.partial ? ' (partial index)' : '')));
+        if (status.index === 'loading') {
+          return [hint('Indexing targets…', 'loading~spin')];
+        }
+        if (this.search) {
+          const prefix = page.partial ? 'No matches in partial index for ' : 'No matches for ';
+          return [hint(prefix + '“' + this.search + '”', 'clear-all',
+            { title: 'Clear Filter', command: 'pesto.clearTargetFilter' })];
+        }
+        if ((status.bazel === 'failed' || status.bazel === 'partial') &&
+            !readPestoConfig(folder).server.localOnly) {
+          return [hint('Bazel unavailable', 'warning',
+            { title: 'Retry Bazel', command: 'pesto.retryWorkspace', arguments: [folder] }, status.message)];
+        }
+        return [hint(page.partial ? 'No targets in the partial index' : 'No targets found', 'info',
+          { title: 'Get Started', command: 'pesto.getStarted' })];
       }
       return items;
     } catch (error) {
-      return generation === this.generation ? [new vscode.TreeItem(errorMessage(error))] : [];
+      return generation === this.generation ? [hint('Could not load targets', 'warning',
+        { title: 'Try Again', command: 'pesto.refreshTargets' }, errorMessage(error))] : [];
     }
   }
 

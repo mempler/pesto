@@ -7,6 +7,7 @@ import {
 } from './bazel.js';
 import { queryBinaryVersion } from './binary.js';
 import { PestoClientManager } from './client.js';
+import { pickTarget } from './targetPicker.js';
 import { BazelPackageItem, BazelTargetItem, BazelTargetsProvider } from './targetsView.js';
 import {
   executeBazelSubcommand,
@@ -16,6 +17,7 @@ import {
 } from './tasks.js';
 import { errorMessage, resolveCommandOrigin, showNotification } from './util.js';
 import { PestoInspectionProvider } from './virtualDocs.js';
+import { showWorkspaceActions } from './workspaceActions.js';
 import {
   cursorParams, indexClient, IndexedTarget, LabelResolution, Location, targetInRoot, TypeExplanation,
 } from './workspaceIndex.js';
@@ -61,6 +63,28 @@ async function showExplanation(result: TypeExplanation, log: vscode.LogOutputCha
 
 export function registerCommands(deps: CommandDependencies): vscode.Disposable[] {
   const { extensionContext, log, clientManager, inspectionProvider, targetsProvider } = deps;
+
+  // One extension command serves all language clients. The originating URI
+  // is mandatory here because editor focus can change during a request.
+  async function rulesForFile(value: unknown): Promise<Location[]> {
+    if (!vscode.workspace.isTrusted || typeof value !== 'string') {
+      return [];
+    }
+    let uri: vscode.Uri;
+    try {
+      uri = vscode.Uri.parse(value, true);
+    } catch {
+      return [];
+    }
+    const client = uri.scheme === 'file' && clientManager.getClientForUri(uri);
+    if (!client) {
+      return [];
+    }
+    const result = await client.sendRequest<Location[] | null>('workspace/executeCommand', {
+      command: 'pesto.gotoBazelRules', arguments: [uri.toString()],
+    });
+    return Array.isArray(result) ? result : [];
+  }
 
   async function inspectCursor(action: 'explain' | 'open' | 'type'): Promise<void> {
     const editor = vscode.window.activeTextEditor;
@@ -133,7 +157,23 @@ export function registerCommands(deps: CommandDependencies): vscode.Disposable[]
   }
 
   return [
-    vscode.commands.registerCommand('pesto.retryWorkspace', () => clientManager.retryWorkspace()),
+    vscode.commands.registerCommand('pesto.gotoBazelRules', rulesForFile),
+    vscode.commands.registerCommand('pesto.retryWorkspace', (folder?: vscode.WorkspaceFolder) =>
+      clientManager.retryWorkspace(folder)),
+    vscode.commands.registerCommand('pesto.workspaceActions', () => showWorkspaceActions(clientManager)),
+    vscode.commands.registerCommand('pesto.openSettings', () =>
+      vscode.commands.executeCommand('workbench.action.openSettings', '@ext:mempler.pesto')),
+    vscode.commands.registerCommand('pesto.openIndexSettings', () =>
+      vscode.commands.executeCommand('workbench.action.openSettings', '@id:pesto.workspaceIndexing.enable')),
+    vscode.commands.registerCommand('pesto.getStarted', () =>
+      vscode.commands.executeCommand('workbench.action.openWalkthrough', 'mempler.pesto#pesto.start', false)),
+    vscode.commands.registerCommand('pesto.goToTarget', async () => {
+      const target = await pickTarget(clientManager);
+      if (target?.location && vscode.workspace.isTrusted) {
+        await openLocation(target.location);
+      }
+    }),
+    vscode.commands.registerCommand('pesto.clearTargetFilter', () => targetsProvider.clearFilter()),
     vscode.commands.registerCommand('pesto.searchTargets', () => targetsProvider.searchTargets()),
     vscode.commands.registerCommand('pesto.explainLabel', () => inspectCursor('explain')),
     vscode.commands.registerCommand('pesto.openResolvedRepository', () => inspectCursor('open')),
@@ -191,11 +231,7 @@ export function registerCommands(deps: CommandDependencies): vscode.Disposable[]
       }
 
       try {
-        const result = await client.sendRequest<Location[] | null>('workspace/executeCommand', {
-          command: 'pesto.gotoBazelRules',
-          arguments: [uri.toString()],
-        });
-        const locations = Array.isArray(result) ? result : [];
+        const locations = await rulesForFile(uri.toString());
         if (locations.length === 0) {
           await showNotification(
             'info',

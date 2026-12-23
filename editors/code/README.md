@@ -2,6 +2,16 @@
 
 VS Code extension for Bazel Starlark backed by the `pesto` language server (`pesto server`) and Starlark debugger (`pesto dap`).
 
+## Get started
+
+Open a folder containing `MODULE.bazel` or `WORKSPACE`. You can also open a package folder inside that workspace.
+
+1. Choose **Pesto: Go to Bazel Target…** in the Command Palette. Type a label like `//app:server` or a rule kind like `cc_test`. Press Enter to open the definition.
+2. In Explorer, expand **Bazel Targets**. The funnel filters the tree and **Clear Target Filter** restores the package list. The magnifying glass opens the target picker without changing your filter.
+3. In a BUILD file, right-click and choose **Pesto** for label, type and task actions. Use **Pesto: Workspace Actions…** to run a check, review output or change settings.
+
+Choose **Pesto: Get Started** to reopen the walkthrough. In Restricted Mode, highlighting stays available while server and task commands are disabled.
+
 ## Requirements
 
 - Visual Studio Code `1.151.1` or newer.
@@ -35,6 +45,8 @@ Default editor indentation for `[starlark]` is set to 4 spaces.
 
 ## Settings
 
+Choose **Pesto: Open Settings**. Settings are grouped under **Editor**, **Workspace**, **Analysis**, **Bazel** and **Tools and logging**. To work without Bazel, turn on **Local Only** under **Workspace**.
+
 | Setting | Type | Default | Scope | Description |
 | --- | --- | --- | --- | --- |
 | `pesto.serverPath` | `string` | — | `machine-overridable` | Custom path to `pesto` (supports `${workspaceFolder}`, `~`). Restricted in untrusted workspaces. |
@@ -66,6 +78,11 @@ Default editor indentation for `[starlark]` is set to 4 spaces.
 
 | Command | Title |
 | --- | --- |
+| `pesto.workspaceActions` | Pesto: Workspace Actions… |
+| `pesto.goToTarget` | Pesto: Go to Bazel Target… |
+| `pesto.clearTargetFilter` | Pesto: Clear Target Filter |
+| `pesto.openSettings` | Pesto: Open Settings |
+| `pesto.getStarted` | Pesto: Get Started |
 | `pesto.restartServer` | Pesto: Restart Language Server |
 | `pesto.showOutputChannel` | Pesto: Show Language Server Output |
 | `pesto.showVersion` | Pesto: Show Language Server Version |
@@ -79,7 +96,7 @@ Default editor indentation for `[starlark]` is set to 4 spaces.
 | `pesto.bazelModTidy` | Pesto: Tidy Bazel Module (`bazel mod tidy`) |
 | `pesto.bazelFetch` | Pesto: Fetch External Repositories (`bazel fetch`) |
 | `pesto.copyLabel` | Pesto: Copy Bazel Label |
-| `pesto.searchTargets` | Pesto: Search Bazel Targets |
+| `pesto.searchTargets` | Pesto: Filter Bazel Targets… |
 | `pesto.explainLabel` | Pesto: Why Is This Label Unresolved? |
 | `pesto.openResolvedRepository` | Pesto: Open Resolved Repository |
 | `pesto.showInferredType` | Pesto: Show Inferred Type |
@@ -91,11 +108,16 @@ Default editor indentation for `[starlark]` is set to 4 spaces.
 
 Expand **Bazel Targets** in Explorer. In a multi-root workspace, select a
 folder and, where applicable, a nested Bazel repository. Expand a package to
-request its targets or **More…** for the next page. Use the search icon to
-filter by target label across packages. Submit an empty search to clear it.
-Hover a target to see whether Bazel confirmed it or it comes from source
-alone. Only targets with a source location open a definition. A partial
-index means a missing result is inconclusive.
+request its targets or **More…** for the next page. Build and Test on
+a package include subpackages. Hover a target to check whether Bazel
+confirmed it. The tree keeps targets without definitions available for
+actions such as copying labels.
+
+**Go to Bazel Target…** searches all indexed folders and nested repositories
+for definitions. Each search requests the first 100 matches per repository
+and shows up to 200 navigable results in total. Narrow your search if
+results are limited. A partial index can omit matches. Opening a result
+leaves the Explorer filter unchanged.
 
 Place the cursor on a label and use **Why Is This Label Unresolved?** for the
 server's explanation or **Open Resolved Repository** to reveal its directory

@@ -73,6 +73,8 @@ function host(active?: Uri, folders: Folder[] = [a.folder, b.folder]) {
   const revealed: Uri[] = [];
   const scans: string[] = [];
   const refreshes: number[] = [];
+  const retries: (Folder | undefined)[] = [];
+  const executed: { id: string; args: unknown[] }[] = [];
   const settings = { serverPath: process.execPath, startupArgs: [] as string[], input: undefined as string | undefined };
   const capabilities = { pestoWorkspaceIndex: true };
   const status = {
@@ -88,6 +90,7 @@ function host(active?: Uri, folders: Folder[] = [a.folder, b.folder]) {
     'pesto/targets': { packages: [], targets: [target], revision: 1, total: 1, partial: false },
   };
   const clientManager = {
+    retryWorkspace: (folder?: Folder) => retries.push(folder),
     statusFor: (folder: Folder) => folder === sub.folder && folders[0] !== sub.folder
       ? { ...status, rootUri: new Uri(sub.root).toString() } : status,
     getClientForUri: (uri: Uri) => ({
@@ -103,12 +106,18 @@ function host(active?: Uri, folders: Folder[] = [a.folder, b.folder]) {
       constructor(readonly command: string, readonly args: string[]) {}
     },
     ThemeIcon: class {},
+    QuickPickItemKind: { Separator: -1 },
     RelativePattern: class {},
     EventEmitter: class { fire() { refreshes.push(1); } dispose() {} },
     TreeItemCollapsibleState: { Collapsed: 1, None: 0 },
     commands: {
       registerCommand: commands.set.bind(commands),
-      executeCommand: (_id: string, uri: Uri) => revealed.push(uri),
+      executeCommand: (id: string, ...args: unknown[]) => {
+        executed.push({ id, args });
+        if (args[0] instanceof Uri) {
+          revealed.push(args[0]);
+        }
+      },
     },
     Uri, Position, Range,
     TreeItem: class { constructor(readonly label: string) {} },
@@ -163,7 +172,7 @@ function host(active?: Uri, folders: Folder[] = [a.folder, b.folder]) {
     tasks: { executeTask: (task: { execution: Invocation }) => calls.push({ ...task.execution }) },
   };
   type Lens = { command: { command: string; arguments: unknown[] } };
-  type Item = { id?: string; label: string; packageLabel?: string; targetLabel?: string };
+  type Item = { description?: string; command?: { command: string; arguments?: unknown[] }; id?: string; label: string; packageLabel?: string; targetLabel?: string };
   interface Commands {
     registerCommands(deps: unknown): void;
     provideCodeLenses(doc: { uri: Uri }, token: unknown, next: () => Lens[]): Promise<Lens[]>;
@@ -193,11 +202,11 @@ function host(active?: Uri, folders: Folder[] = [a.folder, b.folder]) {
   });
   return {
     api, calls, labels, launches, tree, requests, messages, revealed, scans, refreshes,
-    capabilities, status, responses, target, settings, ...entry.exports,
+    capabilities, status, responses, target, settings, retries, executed, ...entry.exports,
     async run(name: string, arg?: unknown) {
       const command = commands.get('pesto.' + name);
       assert.ok(command);
-      await command(arg);
+      return command(arg);
     },
   };
 }
@@ -620,6 +629,27 @@ it('resolves a relative debugger path against the selected folder and rechecks t
   assert.equal(adapter.args[0], 'dap');
 });
 
+it('rejects unsupported launch hosts while allowing local launch and remote attach', async () => {
+  const h = host(sub.build, [sub.folder]);
+  const factory = h.createDebugAdapterDescriptorFactory(temp, { info() {}, warn() {}, error() {} },
+    { setMissingBinary() {} });
+  const create = (request: string, host?: string) =>
+    factory.createDebugAdapterDescriptor({ workspaceFolder: sub.folder, configuration: { request, host } });
+  await assert.rejects(create('launch', 'debug.example'), /127\.0\.0\.1.*attach/);
+  for (const local of [undefined, '127.0.0.1', 'localhost']) {
+    assert.equal((await create('launch', local)).args[0], 'dap');
+  }
+  assert.equal((await create('attach', 'debug.example')).args[0], 'dap');
+});
+
+it('limits the launch host in the debugger schema and keeps attach configurable', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../package.json'), 'utf8'));
+  const attributes = pkg.contributes.debuggers[0].configurationAttributes;
+  assert.deepEqual(attributes.launch.properties.host.enum, ['127.0.0.1', 'localhost']);
+  assert.match(attributes.launch.properties.host.description, /attach/);
+  assert.equal(attributes.attach.properties.host.enum, undefined);
+});
+
 it('offers explicit source path mappings for both launch and attach', () => {
   const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../package.json'), 'utf8'));
   const attributes = pkg.contributes.debuggers[0].configurationAttributes;
@@ -630,4 +660,149 @@ it('offers explicit source path mappings for both launch and attach', () => {
     assert.equal(mappings.items.properties.localRoot.type, 'string');
     assert.equal(mappings.items.properties.remoteRoot.type, 'string');
   }
+});
+
+it('routes the shared rule lookup by explicit file URI despite editor focus', async () => {
+  const h = host(a.build);
+  const locations = [{ uri: b.build.toString() }];
+  h.responses['workspace/executeCommand'] = locations;
+  assert.deepEqual(await h.run('gotoBazelRules', b.build.toString()), locations);
+  assert.deepEqual(h.requests, [{
+    uri: b.build.toString(), method: 'workspace/executeCommand',
+    params: { command: 'pesto.gotoBazelRules', arguments: [b.build.toString()] },
+  }]);
+  assert.deepEqual(await h.run('gotoBazelRules', 'malformed'), []);
+  h.api.workspace.isTrusted = false;
+  assert.deepEqual(await h.run('gotoBazelRules', a.build.toString()), []);
+  assert.equal(h.requests.length, 1);
+});
+
+it('makes the active target filter visible, cancellable and clearable without another prompt', async () => {
+  const h = host(sub.build, [sub.folder]);
+  h.settings.input = '  missing  ';
+  await h.run('searchTargets');
+  assert.ok(h.executed.some(({ id, args }) =>
+    id === 'setContext' && args[0] === 'pesto.targetsFiltered' && args[1] === true));
+  h.settings.input = undefined;
+  await h.run('searchTargets');
+  h.responses['pesto/targets'] = { packages: [], targets: [], total: 0, revision: 1, partial: false };
+  const [empty] = await h.tree.getChildren();
+  assert.match(empty?.label ?? '', /missing/);
+  assert.equal(empty?.command?.command, 'pesto.clearTargetFilter');
+  await h.run('clearTargetFilter');
+  h.responses['pesto/targets'] = { packages: [''], targets: [], total: 1, revision: 1, partial: false };
+  const [pkg] = await h.tree.getChildren();
+  assert.equal(pkg?.packageLabel, '//');
+  assert.equal(h.requests.at(-1)?.params.search, undefined);
+  assert.ok(h.executed.some(({ id, args }) =>
+    id === 'setContext' && args[0] === 'pesto.targetsFiltered' && args[1] === false));
+});
+
+it('offers useful actions when indexing is disabled, pending or has failed', async () => {
+  const h = host(sub.build, [sub.folder]);
+  h.status.index = 'disabled';
+  const [off] = await h.tree.getChildren();
+  assert.equal(off?.command?.command, 'pesto.openIndexSettings');
+  assert.equal(h.requests.length, 0);
+  h.status.index = 'loading';
+  h.responses['pesto/targets'] = { targets: [], packages: [], total: 0, revision: 1, partial: true };
+  const [waiting] = await h.tree.getChildren();
+  assert.match(waiting?.label ?? '', /indexing/i);
+  h.status.index = 'partial';
+  h.status.bazel = 'failed';
+  const [retry] = await h.tree.getChildren();
+  assert.equal(retry?.command?.command, 'pesto.retryWorkspace');
+  await h.run('retryWorkspace', retry?.command?.arguments?.[0]);
+  assert.deepEqual(h.retries, [sub.folder]);
+});
+
+it('identifies nested roots by relative path and keeps the full Bazel root for actions', async () => {
+  const h = host(sub.build, [sub.folder]);
+  const nested = new Uri(path.join(sub.root, 'editors', 'code', 'vendor', 'lib'));
+  h.status.repositories = ['', nested.toString()];
+  const items = await h.tree.getChildren();
+  assert.equal(items[1]?.label, 'editors/code/vendor/lib');
+  assert.doesNotMatch(items[0]?.label ?? '', /file:|tmp|Users/);
+  assert.ok(items[0]?.description);
+});
+
+it('offers workspace actions without starting a task on dismiss or crossing roots', async () => {
+  const h = host(a.build);
+  type Action = { label: string; command?: string };
+  let actions: Action[] = [];
+  let title = '';
+  Object.assign(h.api.window, {
+    showQuickPick(items: Action[], options: { title: string }) {
+      actions = items;
+      title = options.title;
+    },
+  });
+  await h.run('workspaceActions');
+  assert.match(title, /\ba\b/);
+  assert.ok(actions.some(item => item.command === 'pesto.goToTarget'));
+  assert.ok(actions.some(item => item.command === 'pesto.openSettings'));
+  assert.ok(actions.some(item => item.command === 'pesto.runCheck'));
+  assert.deepEqual(h.calls, []);
+  Object.assign(h.api.window, {
+    showQuickPick() {
+      const active = h.api.window.activeTextEditor;
+      assert.ok(active);
+      active.document.uri = b.build;
+      return actions.find(item => item.command === 'pesto.runCheck');
+    },
+  });
+  await h.run('workspaceActions');
+  const action = h.executed.find(item => item.id === 'pesto.runCheck');
+  assert.equal(action?.args[0], a.build);
+});
+
+it('hides workspace tasks when no local Bazel folder is open', async () => {
+  const h = host(undefined, []);
+  const labels: string[] = [];
+  Object.assign(h.api.window, {
+    showQuickPick(items: { command?: string }[]) {
+      for (const item of items) {
+        if (item.command) {
+          labels.push(item.command);
+        }
+      }
+    },
+  });
+  await h.run('workspaceActions');
+  assert.ok(labels.includes('workbench.action.files.openFolder'));
+  assert.ok(!labels.includes('pesto.goToTarget'));
+  assert.ok(!labels.includes('pesto.runCheck'));
+  assert.deepEqual(h.calls, []);
+});
+
+it('asks for a check folder when the menu opened without an active root', async () => {
+  const h = host();
+  type Action = { command?: string };
+  let choices = 0;
+  Object.assign(h.api.window, {
+    showQuickPick(items: Action[]) {
+      choices++;
+      if (choices === 1) {
+        h.api.window.activeTextEditor = {
+          document: { uri: a.build, version: 1, getText: () => '' },
+          selection: { active: { line: 0, character: 0 } },
+        };
+        return items.find(item => item.command === 'pesto.runCheck');
+      }
+      return undefined;
+    },
+  });
+  await h.run('workspaceActions');
+  assert.equal(choices, 2);
+  assert.ok(!h.executed.some(item => item.id === 'pesto.runCheck'));
+});
+
+it('keeps a partial index visible even when the current filter has no matches', async () => {
+  const h = host(sub.build, [sub.folder]);
+  h.settings.input = 'missing';
+  await h.run('searchTargets');
+  h.responses['pesto/targets'] = { targets: [], packages: [], total: 0, revision: 1, partial: true };
+  const [empty] = await h.tree.getChildren();
+  assert.match(empty?.label ?? '', /partial/i);
+  assert.equal(empty?.command?.command, 'pesto.clearTargetFilter');
 });

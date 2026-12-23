@@ -235,8 +235,8 @@ export class PestoClientManager implements vscode.Disposable {
     }
   }
 
-  async retryWorkspace(): Promise<void> {
-    const managed = this.clients.get(this.selectedKey);
+  async retryWorkspace(folder?: vscode.WorkspaceFolder): Promise<void> {
+    const managed = this.clients.get(folder ? folder.uri.toString() : this.selectedKey);
     if (!vscode.workspace.isTrusted || !managed || managed.localOnly ||
         managed.client.state !== State.Running ||
         !supportsWorkspaceIndex(managed.client)) {
@@ -352,20 +352,29 @@ export class PestoClientManager implements vscode.Disposable {
     });
   }
 
+  private reportStartupError(key: string, message: string): void {
+    this.errors.set(key, message);
+    this.refreshStatus();
+    this.onWorkspaceChanged?.();
+    // VS Code keeps the promise pending until the user dismisses the
+    // notification. Other workspace folders must still start immediately.
+    void showNotification('error', message, this.log, 'Open Output').then((choice) => {
+      if (choice === 'Open Output') {
+        this.log.show(true);
+      }
+    });
+  }
+
   private async startClient(
     key: string,
     folder: vscode.WorkspaceFolder | undefined,
     scopedSelector: boolean,
     includeVirtualBuiltins: boolean,
   ): Promise<void> {
+    const label = folder ? `Pesto (${folder.name})` : 'Pesto';
     const resolution = this.resolveBinary(folder);
     if (!resolution.found) {
-      this.errors.set(key, resolution.reason);
-      this.refreshStatus();
-      const choice = await showNotification('error', resolution.reason, this.log, 'Open Output');
-      if (choice === 'Open Output') {
-        this.log.show(true);
-      }
+      this.reportStartupError(key, `${label}: ${resolution.reason}`);
       return;
     }
 
@@ -389,7 +398,8 @@ export class PestoClientManager implements vscode.Disposable {
         ? PESTO_LANGUAGE_IDS.map((language) => ({
             scheme: 'file',
             language,
-            pattern: `${folder.uri.fsPath.split(path.sep).join('/')}/**/*`,
+            // Folder names can contain literal glob characters.
+            pattern: { baseUri: folder.uri.toString(), pattern: '**/*' },
           }))
         : PESTO_LANGUAGE_IDS.map((language) => ({ scheme: 'file', language }));
 
@@ -399,7 +409,6 @@ export class PestoClientManager implements vscode.Disposable {
       }
     }
 
-    const label = folder ? `Pesto (${folder.name})` : 'Pesto';
     const clientOptions: LanguageClientOptions = {
       documentSelector,
       workspaceFolder: folder,
@@ -429,6 +438,25 @@ export class PestoClientManager implements vscode.Disposable {
       serverOptions,
       clientOptions,
     );
+
+    // Commands are global in the extension host. commands.ts registers rule
+    // lookup once and routes each request to the server owning the given URI.
+    // Filter the automatic registration on every initialization and restart.
+    client.registerFeature({
+      preInitialize(capabilities) {
+        const provider = capabilities.executeCommandProvider;
+        if (provider) {
+          capabilities.executeCommandProvider = {
+            ...provider,
+            commands: provider.commands.filter(command => command !== 'pesto.gotoBazelRules'),
+          };
+        }
+      },
+      fillClientCapabilities() {},
+      initialize() {},
+      clear() {},
+      getState: () => ({ kind: 'static' }),
+    });
 
     const workspaceMode = root ? await detectWorkspaceMode(root) : undefined;
 
@@ -481,10 +509,8 @@ export class PestoClientManager implements vscode.Disposable {
       managed.version ??= await queryBinaryVersion(resolution.path);
       this.refreshStatus();
     } catch (err) {
-      const msg = `Failed to start Pesto language server: ${errorMessage(err)}`;
-      this.errors.set(key, msg);
-      this.refreshStatus();
-      await showNotification('error', msg, this.log);
+      const msg = `${label} failed to start: ${errorMessage(err)}`;
+      this.reportStartupError(key, msg);
     }
   }
 

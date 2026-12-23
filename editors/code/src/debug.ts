@@ -128,6 +128,14 @@ export function createDebugAdapterDescriptorFactory(
         throw new Error(msg);
       }
 
+      // Check the final host after VS Code has substituted launch variables.
+      const { request, host } = session.configuration;
+      if (request === 'launch' && host !== undefined && host !== '127.0.0.1' && host !== 'localhost') {
+        throw new Error(
+          'Launch requires host 127.0.0.1 or localhost. Use attach to connect to a remote Bazel debug server.',
+        );
+      }
+
       const folder = session.workspaceFolder ?? vscode.workspace.workspaceFolders?.find(
         (candidate) => candidate.uri.toString() === session.configuration.__pestoFolder,
       );

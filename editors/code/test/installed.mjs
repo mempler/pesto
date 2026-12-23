@@ -67,14 +67,18 @@ try {
   for (const dir of roots) {
     fs.mkdirSync(path.join(dir, 'pkg'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'MODULE.bazel'), '');
-    fs.writeFileSync(path.join(dir, 'pkg/BUILD.bazel'), 'filegroup(name = "shared")\n');
+    fs.writeFileSync(path.join(dir, 'pkg/input.txt'), '');
+    fs.writeFileSync(path.join(dir, 'pkg/BUILD.bazel'), 'filegroup(name = "shared", srcs = ["input.txt"])\n');
   }
   const multi = path.join(root, 'multi.code-workspace');
   write(multi, { folders: roots.map((path) => ({ path })) });
   const mock = path.join(root, 'record task.cjs');
   fs.writeFileSync(mock, `
-    require('node:fs').writeFileSync(require('node:path').join(__dirname, 'task.json'),
+    const fs = require('node:fs');
+    const receipt = require('node:path').join(__dirname, 'task.json');
+    fs.writeFileSync(receipt + '.tmp',
       JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2) }));
+    fs.renameSync(receipt + '.tmp', receipt);
   `);
 
   for (const mode of ['restricted', 'bundled', 'multi', 'subfolder', 'custom']) {

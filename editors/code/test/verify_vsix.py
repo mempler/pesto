@@ -42,6 +42,10 @@ class PackagedExtension(unittest.TestCase):
             for entry in self.package["contributes"][section]:
                 if key in entry:
                     self.vsix.getinfo("extension/" + entry[key].removeprefix("./"))
+        for guide in self.package["contributes"]["walkthroughs"]:
+            for step in guide["steps"]:
+                media = step["media"]["markdown"].removeprefix("./")
+                self.assertTrue(self.vsix.read("extension/" + media).strip())
         for path in self.vsix.namelist():
             self.assertFalse(path.startswith(("extension/node_modules/", "extension/test/", "extension/scripts/")))
             self.assertFalse(path.endswith((".map", ".vsix")))
