@@ -43,6 +43,30 @@ fn configuration_requires_an_active_target() {
 }
 
 #[test]
+fn launch_rejects_unsupported_hosts_before_starting_bazel() {
+    let mut editor = Editor::new(json!({}));
+    // A fixed port skips address binding. An empty executable path would
+    // give a different error if we tried to spawn it before validation.
+    editor.send(
+        "launch",
+        json!({
+            "target":"//:test","host":"192.0.2.1","port":7300,
+            "bazelPath":""
+        }),
+    );
+    let response = editor.next();
+    assert_eq!(response["success"], false);
+    let message = response["message"].as_str().unwrap();
+    assert!(
+        message.contains("127.0.0.1") && message.contains("attach"),
+        "{message}"
+    );
+
+    let _peer = editor.attach(json!({"host":"127.0.0.1"}));
+    editor.disconnect();
+}
+
+#[test]
 fn disconnect_interrupts_a_connection_attempt() {
     let mut editor = Editor::new(json!({}));
     let (port, _sockets) = unavailable_port();

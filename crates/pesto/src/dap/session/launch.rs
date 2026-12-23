@@ -40,6 +40,12 @@ impl Launched {
             bail!("launch configuration requires at least one target in `targets` or `target`");
         }
 
+        // Bazel 8 and 9 expose a debug port, but no bind-address option.
+        if !matches!(args.host.as_str(), "127.0.0.1" | "localhost") {
+            bail!(
+                "Launch requires host 127.0.0.1 or localhost. Use attach to connect to a remote Bazel debug server."
+            );
+        }
         let port = match args.port {
             Some(p) if p != 0 => p,
             _ => {
@@ -58,12 +64,6 @@ impl Launched {
         cmd.args(&args.startup_args);
         cmd.arg(&args.bazel_command);
         cmd.arg("--experimental_skylark_debug");
-        if args.host != "127.0.0.1" && args.host != "localhost" {
-            cmd.arg(format!(
-                "--experimental_skylark_debug_server_address={}",
-                args.host
-            ));
-        }
         cmd.arg(format!("--experimental_skylark_debug_server_port={port}"));
         if args.reset_analysis {
             cmd.arg("--experimental_skylark_debug_reset_analysis");
