@@ -2,12 +2,8 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import {
   computeLabelForFile,
-  computePackagePath,
   findNearestBuildDir,
-  findTargetAtLine,
-  formatTargetLabel,
   isBuildFileName,
-  parseBuildFileTargets,
 } from './bazel.js';
 import { queryBinaryVersion } from './binary.js';
 import { PestoClientManager } from './client.js';
@@ -20,14 +16,9 @@ import {
 } from './tasks.js';
 import { errorMessage, resolveCommandOrigin, showNotification } from './util.js';
 import { PestoInspectionProvider } from './virtualDocs.js';
-
-interface LspLocation {
-  uri: string;
-  range: {
-    start: { line: number; character: number };
-    end: { line: number; character: number };
-  };
-}
+import {
+  cursorParams, indexClient, IndexedTarget, LabelResolution, Location, targetInRoot,
+} from './workspaceIndex.js';
 
 export interface CommandDependencies {
   extensionContext: vscode.ExtensionContext;
@@ -37,7 +28,7 @@ export interface CommandDependencies {
   targetsProvider: BazelTargetsProvider;
 }
 
-async function openLocation(location: LspLocation): Promise<void> {
+async function openLocation(location: Location): Promise<void> {
   const uri = vscode.Uri.parse(location.uri);
   const document = await vscode.workspace.openTextDocument(uri);
   const position = new vscode.Position(location.range.start.line, location.range.start.character);
@@ -51,7 +42,71 @@ async function openLocation(location: LspLocation): Promise<void> {
 export function registerCommands(deps: CommandDependencies): vscode.Disposable[] {
   const { extensionContext, log, clientManager, inspectionProvider, targetsProvider } = deps;
 
+  async function inspectCursor(action: 'explain' | 'open' | 'type'): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
+    const client = editor && indexClient(clientManager, editor.document.uri);
+    if (!editor || !client) {
+      await showNotification('info', 'Open a file in a trusted workspace with a current Pesto server.', log);
+      return;
+    }
+    const params = cursorParams(editor);
+    try {
+      if (action === 'type') {
+        const type = await client.sendRequest<string | null>('pesto/inferredType', params);
+        await showNotification('info', type ?? 'No type inferred at the cursor.', log);
+        return;
+      }
+      const result = await client.sendRequest<LabelResolution>('pesto/resolveLabel', params);
+      if (action === 'open' && result.repositoryUri) {
+        const uri = vscode.Uri.parse(result.repositoryUri);
+        if (uri.scheme === 'file') {
+          await vscode.commands.executeCommand('revealFileInOS', uri);
+          return;
+        }
+      }
+      await showNotification('info', result.message, log);
+    } catch (error) {
+      await showNotification('error', errorMessage(error), log);
+    }
+  }
+
+  async function debugTarget(arg?: unknown, cursorOnly = false): Promise<void> {
+    if (!vscode.workspace.isTrusted) {
+      await showNotification('warn', 'Debugging Starlark requires trusting the workspace.', log);
+      return;
+    }
+    if (cursorOnly && !vscode.window.activeTextEditor) {
+      await showNotification('info', 'Place the cursor on a Bazel target in a BUILD file.', log);
+      return;
+    }
+    const resolved = await resolveTargetForCommand(
+      clientManager, arg, 'all', 'Enter the Bazel target to debug (e.g. //pkg:target)', cursorOnly,
+    );
+    if (!resolved) {
+      if (cursorOnly) {
+        await showNotification('info', 'No indexed Bazel target found at the cursor.', log);
+      }
+      return;
+    }
+    await vscode.debug.startDebugging(resolved.folder, {
+      type: 'starlark',
+      name: 'Debug Starlark: ' + resolved.target,
+      request: 'launch',
+      targets: [resolved.target],
+      cwd: resolved.root,
+      nobuild: true,
+      resetAnalysis: true,
+    });
+  }
+
   return [
+    vscode.commands.registerCommand('pesto.retryWorkspace', () => clientManager.retryWorkspace()),
+    vscode.commands.registerCommand('pesto.searchTargets', () => targetsProvider.searchTargets()),
+    vscode.commands.registerCommand('pesto.explainLabel', () => inspectCursor('explain')),
+    vscode.commands.registerCommand('pesto.openResolvedRepository', () => inspectCursor('open')),
+    vscode.commands.registerCommand('pesto.showInferredType', () => inspectCursor('type')),
+    vscode.commands.registerCommand('pesto.debugTargetAtCursor', () => debugTarget(undefined, true)),
+
     vscode.commands.registerCommand('pesto.restartServer', async () => {
       await clientManager.restart();
     }),
@@ -103,7 +158,7 @@ export function registerCommands(deps: CommandDependencies): vscode.Disposable[]
       }
 
       try {
-        const result = await client.sendRequest<LspLocation[] | null>('workspace/executeCommand', {
+        const result = await client.sendRequest<Location[] | null>('workspace/executeCommand', {
           command: 'pesto.gotoBazelRules',
           arguments: [uri.toString()],
         });
@@ -145,15 +200,15 @@ export function registerCommands(deps: CommandDependencies): vscode.Disposable[]
     }),
 
     vscode.commands.registerCommand('pesto.bazelBuild', async (arg?: unknown) => {
-      await executeBazelSubcommand('build', arg, log);
+      await executeBazelSubcommand(clientManager, 'build', arg, log);
     }),
 
     vscode.commands.registerCommand('pesto.bazelTest', async (arg?: unknown) => {
-      await executeBazelSubcommand('test', arg, log);
+      await executeBazelSubcommand(clientManager, 'test', arg, log);
     }),
 
     vscode.commands.registerCommand('pesto.bazelRun', async (arg?: unknown) => {
-      await executeBazelSubcommand('run', arg, log);
+      await executeBazelSubcommand(clientManager, 'run', arg, log);
     }),
 
     vscode.commands.registerCommand('pesto.bazelModTidy', async (arg?: unknown) => {
@@ -164,29 +219,7 @@ export function registerCommands(deps: CommandDependencies): vscode.Disposable[]
       await executeBazelWorkspaceCommand('fetch', arg, log);
     }),
 
-    vscode.commands.registerCommand('pesto.bazelDebug', async (arg?: unknown) => {
-      if (!vscode.workspace.isTrusted) {
-        await showNotification('warn', 'Debugging Starlark requires trusting the workspace.', log);
-        return;
-      }
-      const resolved = await resolveTargetForCommand(
-        arg,
-        'all',
-        'Enter the Bazel target to debug (e.g. //pkg:target)',
-      );
-      if (!resolved) {
-        return;
-      }
-      await vscode.debug.startDebugging(resolved.folder, {
-        type: 'starlark',
-        name: `Debug Starlark: ${resolved.target}`,
-        request: 'launch',
-        targets: [resolved.target],
-        cwd: resolved.root,
-        nobuild: true,
-        resetAnalysis: true,
-      });
-    }),
+    vscode.commands.registerCommand('pesto.bazelDebug', (arg?: unknown) => debugTarget(arg)),
 
     vscode.commands.registerCommand('pesto.copyLabel', async (arg?: unknown) => {
       let label: string | undefined;
@@ -204,13 +237,14 @@ export function registerCommands(deps: CommandDependencies): vscode.Disposable[]
           const origin = await resolveCommandOrigin(uri);
           if (origin) {
             const fileName = path.basename(uri.fsPath);
-            if (isBuildFileName(fileName) && vscode.window.activeTextEditor?.document.uri.toString() === uri.toString()) {
-              const editor = vscode.window.activeTextEditor;
-              const targets = parseBuildFileTargets(editor.document.getText());
-              const target = findTargetAtLine(targets, editor.selection.active.line);
-              if (target) {
-                const pkg = computePackagePath(origin.root, path.dirname(uri.fsPath));
-                label = formatTargetLabel(pkg, target.name);
+            const editor = vscode.window.activeTextEditor;
+            const client = indexClient(clientManager, uri);
+            if (client && isBuildFileName(fileName) && editor?.document.uri.toString() === uri.toString()) {
+              const target = await client.sendRequest<IndexedTarget | null>(
+                'pesto/targetAtCursor', cursorParams(editor),
+              );
+              if (target && targetInRoot(target, origin.root)) {
+                label = target.label;
               }
             }
             if (!label) {
@@ -239,11 +273,9 @@ export function registerCommands(deps: CommandDependencies): vscode.Disposable[]
       if (!(item instanceof BazelTargetItem)) {
         return;
       }
-      const doc = await vscode.workspace.openTextDocument(item.buildFileUri);
-      const pos = new vscode.Position(item.target.line, 0);
-      await vscode.window.showTextDocument(doc, {
-        selection: new vscode.Range(pos, pos),
-      });
+      if (item.target.location) {
+        await openLocation(item.target.location);
+      }
     }),
 
     vscode.commands.registerCommand('pesto.runCheck', async (arg?: unknown) => {

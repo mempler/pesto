@@ -104,6 +104,7 @@ Subcommands:
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--bazel_path <PATH>` | `bazel` | Path to the Bazel binary. |
+| `--bazel_startup_arg=<ARG>` | none | Pass one startup argument before each Bazel command. Repeat for additional arguments. Also supported by `pesto check`. |
 | `--buildifier_path <PATH>` | `buildifier` | Path to `buildifier` for formatting and linting. |
 | `--enable_buildifier_lint` | `false` | Emit `buildifier` lint diagnostics. |
 | `--disable_inlay_hints` | `false` | Disable inlay hints. |
@@ -115,7 +116,7 @@ Subcommands:
 | `--disable_bcr_network` | `false` | Disable network requests to the Bazel Central Registry. |
 | `--disable_infer_ctx_attributes` | `false` | Disable inference of rule `ctx.attr` fields (enabled by default). |
 | `--disable_code_flow_analysis` | `false` | Disable code-flow analysis and type-guard narrowing (enabled by default; `--experimental_use_code_flow_analysis` is still accepted for compatibility). |
-| `--experimental_enable_label_completions` | `false` | Enable workspace target label completions (queries all targets). |
+| `--experimental_enable_label_completions` | `false` | Augment local targets with Bazel query results at startup. BUILD saves refresh affected packages. |
 | `--experimental_goto_definition_skip_re_exports` | `false` | Skip re-exported `load()` statements on Go to Definition. |
 | `--analysis_debounce_interval <MS>` | `250` | Wait time after an edit before re-running diagnostics. |
 | `--stub_paths <PATHS>` | none | Comma-separated Starlark/Python stub files or directories providing extra builtins. |
@@ -127,6 +128,21 @@ Local navigation starts while Bazel loads. The language server reports the works
 Use `pesto server --local_only`, `pesto check --local_only .` or the VS Code setting `pesto.localOnly` to analyze local sources without starting Bazel or contacting registries. Expect limited external definitions, rule information and completions. Local Buildifier, explicit Bazel tasks and debugging are separate.
 
 Both commands support `--no_fetch` (`pesto.repositoryFetch.enable` set to false). This disables Pesto's automatic requests for missing repositories. Bazel metadata commands can still access the network. The server's `--disable_bcr_network` (`pesto.bcrNetwork.enable` set to false) controls registry network requests independently. The CLI check already uses local registry data only. Standalone nested workspaces resolve dependencies already on disk. Automatic fetching is limited to the main workspace.
+
+### Workspace targets
+
+Pesto uses the nearest Bazel workspace root and keeps standalone nested workspaces separate. The CLI and editor skip hidden directories, `bazel-*` directories, `target`, `node_modules` and directory prefixes listed in `.bazelignore`. Directory scans do not follow symlinks. You can still open or explicitly check a file. Open documents take priority over disk results, including during a rescan.
+
+Background discovery reads up to 5,000 local files and 300 external Starlark modules, each up to 1 MiB. The Targets view indexes literal declarations. Computed names, parse errors and incomplete local scans can make coverage partial. Bazel can confirm a target even if a macro generated it and there is no literal source location. The local index does not establish that a workspace builds.
+
+Other LSP clients can opt in with `initializationOptions.workspaceIndex = true`. Check for `capabilities.experimental.pestoWorkspaceIndex` before using these requests.
+
+| Request | Input and result |
+| --- | --- |
+| `pesto/workspaceStatus` | Send `{}` for the root URI, Bazel and index states, revision and repositories. The `pesto/workspaceChanged` notification has the same payload. |
+| `pesto/targets` | Omit `package` to list packages. Use an empty string for the root package or `*` to search across packages. Optional fields are `repository`, `search`, zero-based `offset` and `limit` (default 100, maximum 500). Compare the returned revision before combining pages. |
+| `pesto/targetAtCursor`, `pesto/resolveLabel`, `pesto/inferredType` | Send standard text document position parameters to inspect a target, explain label resolution or read an inferred type. |
+| `pesto/retryWorkspace` | Send `{}` to retry a failed Bazel startup or target query. |
 
 ### `pesto check` Example
 

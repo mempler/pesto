@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { BazelWorkspaceMode } from './bazel.js';
 import { BinarySource } from './binary.js';
+import type { WorkspaceStatus } from './workspaceIndex.js';
 import { PESTO_DOCUMENT_SELECTOR } from './util.js';
 
 export class StatusController implements vscode.Disposable {
@@ -59,25 +60,27 @@ export class StatusController implements vscode.Disposable {
     };
   }
 
-  setRunning(version?: string, source?: BinarySource, workspaceMode?: BazelWorkspaceMode): void {
-    this.item.text = version ? `Pesto ${version}` : 'Pesto: Ready';
-    const modeLabel =
-      workspaceMode === 'bzlmod'
-        ? 'Bzlmod'
-        : workspaceMode === 'workspace'
-          ? 'WORKSPACE'
-          : undefined;
-    const details = [modeLabel, source].filter((part): part is string => Boolean(part));
-    this.item.detail =
-      details.length > 0
-        ? `Language server running (${details.join(', ')})`
-        : 'Language server running';
-    this.item.busy = false;
-    this.item.severity = vscode.LanguageStatusSeverity.Information;
-    this.item.command = {
-      title: 'Show Output',
-      command: 'pesto.showOutputChannel',
-    };
+  setRunning(
+    version?: string, source?: BinarySource, mode?: BazelWorkspaceMode,
+    root?: string, workspace?: WorkspaceStatus, localOnly = false,
+  ): void {
+    this.item.text = version ? 'Pesto ' + version : 'Pesto: Ready';
+    const modeLabel = mode === 'bzlmod' ? 'Bzlmod' : mode === 'workspace' ? 'WORKSPACE' : undefined;
+    const selectedRoot = workspace ? vscode.Uri.parse(workspace.rootUri).fsPath : root;
+    this.item.detail = [
+      selectedRoot, modeLabel, source,
+      workspace && 'Bazel ' + workspace.bazel,
+      workspace && 'Index ' + workspace.index,
+      workspace?.message,
+    ].filter(Boolean).join(' · ');
+    this.item.busy = workspace?.index === 'loading' || workspace?.bazel === 'waiting';
+    const failed = workspace?.bazel === 'failed';
+    const partial = workspace?.index === 'partial' || workspace?.bazel === 'partial';
+    this.item.severity = failed || partial
+      ? vscode.LanguageStatusSeverity.Warning : vscode.LanguageStatusSeverity.Information;
+    this.item.command = !localOnly && (failed || workspace?.bazel === 'partial')
+      ? { title: 'Retry Bazel', command: 'pesto.retryWorkspace' }
+      : { title: 'Show Output', command: 'pesto.showOutputChannel' };
   }
 
   setStopped(): void {

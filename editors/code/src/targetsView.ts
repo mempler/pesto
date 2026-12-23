@@ -1,27 +1,20 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import type { PestoClientManager } from './client.js';
+import { errorMessage } from './util.js';
 import {
-  BAZEL_WORKSPACE_MARKERS,
-  computePackagePath,
-  findNearestBazelRoot,
-  formatTargetLabel,
-  isBuildFileName,
-  parseBuildFileTargets,
-  ParsedBuildTarget,
-} from './bazel.js';
-import { findBazelWorkspaceFolders } from './util.js';
+  indexClient, IndexedTarget, isBinaryRule, isTestRule, requestPage,
+  targetInRoot, TargetsRequest, validPackage,
+} from './workspaceIndex.js';
 
-const TARGET_FILES_GLOB =
-  `**/{BUILD,BUILD.bazel,BUILD.*,*.BUILD,*.BUILD.bazel,${BAZEL_WORKSPACE_MARKERS.join(',')}}`;
-const EXCLUDE_GLOB = '**/{node_modules,bazel-*,target,.git}/**';
-const REFRESH_DEBOUNCE_MS = 250;
-
-export class BazelWorkspaceItem extends vscode.TreeItem {
-  constructor(readonly workspaceFolder: vscode.WorkspaceFolder) {
-    super(workspaceFolder.name, vscode.TreeItemCollapsibleState.Expanded);
+class WorkspaceItem extends vscode.TreeItem {
+  constructor(readonly workspaceFolder: vscode.WorkspaceFolder, readonly repository?: string) {
+    super(repository ? vscode.Uri.parse(repository).fsPath : workspaceFolder.name,
+      vscode.TreeItemCollapsibleState.Collapsed);
+    this.id = JSON.stringify([workspaceFolder.uri.toString(), 'workspace', repository]);
     this.contextValue = 'bazelWorkspace';
     this.iconPath = new vscode.ThemeIcon('root-folder');
-    this.tooltip = workspaceFolder.uri.fsPath;
+    this.tooltip = repository ? vscode.Uri.parse(repository).fsPath : workspaceFolder.uri.fsPath;
   }
 }
 
@@ -30,18 +23,17 @@ export class BazelPackageItem extends vscode.TreeItem {
 
   constructor(
     readonly workspaceFolder: vscode.WorkspaceFolder,
+    readonly bazelRoot: vscode.Uri,
+    readonly repository: string,
     readonly packagePath: string,
-    readonly buildFileUri: vscode.Uri,
-    readonly targets: readonly ParsedBuildTarget[],
   ) {
-    const label = packagePath ? `//${packagePath}` : '//';
+    const label = '//' + packagePath;
     super(label, vscode.TreeItemCollapsibleState.Collapsed);
+    this.id = JSON.stringify([workspaceFolder.uri.toString(), 'package', bazelRoot.toString(), label]);
     this.packageLabel = label;
     this.contextValue = 'bazelPackage';
     this.iconPath = new vscode.ThemeIcon('package');
-    this.description = `${targets.length} ${targets.length === 1 ? 'target' : 'targets'}`;
-    this.resourceUri = buildFileUri;
-    this.tooltip = buildFileUri.fsPath;
+    this.tooltip = path.join(bazelRoot.fsPath, packagePath);
   }
 }
 
@@ -50,165 +42,147 @@ export class BazelTargetItem extends vscode.TreeItem {
 
   constructor(
     readonly workspaceFolder: vscode.WorkspaceFolder,
-    readonly packagePath: string,
-    readonly buildFileUri: vscode.Uri,
-    readonly target: ParsedBuildTarget,
+    readonly bazelRoot: vscode.Uri,
+    readonly target: IndexedTarget,
+    search: boolean,
   ) {
-    super(target.name, vscode.TreeItemCollapsibleState.None);
-    this.targetLabel = formatTargetLabel(packagePath, target.name);
+    super(search ? target.label : target.name, vscode.TreeItemCollapsibleState.None);
+    this.id = JSON.stringify([workspaceFolder.uri.toString(), 'target', bazelRoot.toString(), target.label]);
+    this.targetLabel = target.label;
     this.description = target.ruleKind;
-    this.tooltip = `${this.targetLabel} (${target.ruleKind})`;
-    this.contextValue = target.isTest
-      ? 'bazelTestTarget'
-      : target.isBinary
-        ? 'bazelBinaryTarget'
-        : 'bazelTarget';
-    this.iconPath = new vscode.ThemeIcon(
-      target.isTest ? 'beaker' : target.isBinary ? 'play' : 'symbol-method',
-    );
-    this.command = {
-      title: 'Open Target Definition',
-      command: 'pesto.openTargetDefinition',
-      arguments: [this],
-    };
+    this.tooltip = target.label + (target.confirmed ? ' (Bazel)' : ' (source only)');
+    const test = isTestRule(target.ruleKind);
+    const binary = isBinaryRule(target.ruleKind);
+    this.contextValue = test ? 'bazelTestTarget' : binary ? 'bazelBinaryTarget' : 'bazelTarget';
+    this.iconPath = new vscode.ThemeIcon(test ? 'beaker' : binary ? 'play' : 'symbol-method');
+    if (target.location) {
+      this.command = {
+        title: 'Open Target Definition', command: 'pesto.openTargetDefinition', arguments: [this],
+      };
+    }
   }
 }
 
-export type BazelTreeItem = BazelWorkspaceItem | BazelPackageItem | BazelTargetItem;
+class MoreItem extends vscode.TreeItem {
+  constructor(
+    readonly workspaceFolder: vscode.WorkspaceFolder,
+    readonly request: TargetsRequest,
+    readonly revision: number,
+    remaining: number,
+  ) {
+    super('More… (' + remaining + ' remaining)', vscode.TreeItemCollapsibleState.Collapsed);
+    this.id = JSON.stringify([workspaceFolder.uri.toString(), 'more', request]);
+  }
+}
 
-export class BazelTargetsProvider
-  implements vscode.TreeDataProvider<BazelTreeItem>, vscode.Disposable
-{
-  private readonly emitter = new vscode.EventEmitter<BazelTreeItem | undefined | void>();
+export class BazelTargetsProvider implements vscode.TreeDataProvider<vscode.TreeItem>, vscode.Disposable {
+  private readonly emitter = new vscode.EventEmitter<vscode.TreeItem | undefined | void>();
   readonly onDidChangeTreeData = this.emitter.event;
+  private generation = 0;
+  private timer?: NodeJS.Timeout;
+  private search = '';
 
-  private readonly disposables: vscode.Disposable[] = [];
-  private debounceTimer: NodeJS.Timeout | undefined;
-  private packagesByWorkspace = new Map<string, BazelPackageItem[]>();
-  private bazelFolders: vscode.WorkspaceFolder[] = [];
-  private loaded = false;
+  constructor(private readonly manager: PestoClientManager) {}
 
-  constructor() {
-    const watcher = vscode.workspace.createFileSystemWatcher(TARGET_FILES_GLOB);
-    this.disposables.push(
-      this.emitter,
-      watcher,
-      watcher.onDidCreate(() => this.scheduleRefresh()),
-      watcher.onDidChange(() => this.scheduleRefresh()),
-      watcher.onDidDelete(() => this.scheduleRefresh()),
-    );
+  // Invalidate pending pages now, but let a burst of editor or watcher
+  // updates settle before VS Code re-requests the expanded nodes.
+  scheduleRefresh(): void {
+    this.generation++;
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.refresh(), 150);
   }
 
   refresh(): void {
-    this.loaded = false;
-    this.packagesByWorkspace.clear();
+    clearTimeout(this.timer);
+    this.generation++;
     this.emitter.fire();
   }
 
-  private scheduleRefresh(): void {
-    if (this.debounceTimer) {
-      clearTimeout(this.debounceTimer);
-    }
-    this.debounceTimer = setTimeout(() => {
-      this.debounceTimer = undefined;
+  async searchTargets(): Promise<void> {
+    const value = await vscode.window.showInputBox({
+      prompt: 'Search Bazel targets. Leave empty to show all packages.',
+      value: this.search,
+    });
+    if (value !== undefined) {
+      this.search = value.trim();
       this.refresh();
-    }, REFRESH_DEBOUNCE_MS);
+      await vscode.commands.executeCommand('pesto.bazelTargets.focus');
+    }
   }
 
-  getTreeItem(element: BazelTreeItem): vscode.TreeItem {
+  getTreeItem(element: vscode.TreeItem): vscode.TreeItem {
     return element;
   }
 
-  async getChildren(element?: BazelTreeItem): Promise<BazelTreeItem[]> {
-    if (!this.loaded) {
-      await this.scanWorkspaces();
+  async getChildren(element?: vscode.TreeItem): Promise<vscode.TreeItem[]> {
+    if (!vscode.workspace.isTrusted) {
+      return [];
     }
-
-    if (!element) {
-      if (this.bazelFolders.length === 0) {
+    const folders = (vscode.workspace.workspaceFolders ?? []).filter((folder) => folder.uri.scheme === 'file');
+    if (!element && folders.length > 1) {
+      return folders.map((folder) => new WorkspaceItem(folder));
+    }
+    if (element && !(element instanceof WorkspaceItem || element instanceof BazelPackageItem ||
+        element instanceof MoreItem)) {
+      return [];
+    }
+    const folder = element?.workspaceFolder ?? folders[0];
+    if (!folder) {
+      return [];
+    }
+    const client = indexClient(this.manager, folder.uri);
+    if (!client) {
+      return [new vscode.TreeItem('Targets require a running Pesto server with workspace index support')];
+    }
+    const status = this.manager.statusFor(folder);
+    if (!status || status.index === 'disabled') {
+      return [new vscode.TreeItem(status ? 'Workspace indexing is disabled' : 'Loading workspace…')];
+    }
+    let request: TargetsRequest;
+    if (element instanceof MoreItem) {
+      request = element.request;
+    } else if (element instanceof BazelPackageItem) {
+      request = { repository: element.repository, package: element.packagePath };
+    } else {
+      if (element?.repository === undefined && status.repositories.length > 1) {
+        return status.repositories.map((repo) => new WorkspaceItem(folder, repo));
+      }
+      const repository = element?.repository ?? '';
+      request = this.search ? { repository, package: '*', search: this.search } : { repository };
+    }
+    const generation = this.generation;
+    try {
+      const page = await requestPage(client, request);
+      if (generation !== this.generation || page.revision < status.revision ||
+          (element instanceof MoreItem && page.revision !== element.revision)) {
         return [];
       }
-      if (this.bazelFolders.length === 1 && this.bazelFolders[0]) {
-        return this.packagesByWorkspace.get(this.bazelFolders[0].uri.toString()) ?? [];
+      const root = vscode.Uri.parse(request.repository || status.rootUri);
+      const items: vscode.TreeItem[] = request.package === undefined
+        ? page.packages.filter(validPackage).map((pkg) =>
+          new BazelPackageItem(folder, root, request.repository, pkg))
+        : page.targets.filter((target) => target.repository === request.repository &&
+          (request.package === '*' || target.package === request.package) &&
+          targetInRoot(target, root.fsPath)).map((target) =>
+          new BazelTargetItem(folder, root, target, Boolean(this.search)));
+      const count = request.package === undefined ? page.packages.length : page.targets.length;
+      const offset = (request.offset ?? 0) + count;
+      if (count && offset < page.total) {
+        items.push(new MoreItem(folder, { ...request, offset }, page.revision, page.total - offset));
       }
-      return this.bazelFolders.map((folder) => new BazelWorkspaceItem(folder));
-    }
-
-    if (element instanceof BazelWorkspaceItem) {
-      return this.packagesByWorkspace.get(element.workspaceFolder.uri.toString()) ?? [];
-    }
-
-    if (element instanceof BazelPackageItem) {
-      return element.targets.map(
-        (target) =>
-          new BazelTargetItem(
-            element.workspaceFolder,
-            element.packagePath,
-            element.buildFileUri,
-            target,
-          ),
-      );
-    }
-
-    return [];
-  }
-
-  private async scanWorkspaces(): Promise<void> {
-    this.loaded = true;
-    this.bazelFolders = await findBazelWorkspaceFolders();
-    this.packagesByWorkspace.clear();
-
-    const decoder = new TextDecoder('utf-8');
-    for (const folder of this.bazelFolders) {
-      const outerRoot = await findNearestBazelRoot(folder.uri.fsPath);
-      if (!outerRoot) {
-        continue;
+      if (!items.length) {
+        const message = this.search ? 'No matches for “' + this.search + '”' : 'No targets found';
+        items.push(new vscode.TreeItem(message + (page.partial ? ' (partial index)' : '')));
       }
-      const pattern = new vscode.RelativePattern(folder, TARGET_FILES_GLOB);
-      const uris = await vscode.workspace.findFiles(pattern, EXCLUDE_GLOB);
-      // Include workspace markers in the same scan to avoid walking the
-      // filesystem back to the root once per BUILD file.
-      const roots = new Set(uris.filter((uri) => !isBuildFileName(path.basename(uri.fsPath)))
-        .map((uri) => path.dirname(uri.fsPath)));
-      roots.add(outerRoot);
-      const packages: BazelPackageItem[] = [];
-
-      for (const uri of uris) {
-        const fileName = path.basename(uri.fsPath);
-        if (!isBuildFileName(fileName)) {
-          continue;
-        }
-        try {
-          const bytes = await vscode.workspace.fs.readFile(uri);
-          const content = decoder.decode(bytes);
-          const targets = parseBuildFileTargets(content);
-          if (targets.length === 0) {
-            continue;
-          }
-          const directory = path.dirname(uri.fsPath);
-          let root = directory;
-          while (!roots.has(root) && path.dirname(root) !== root) {
-            root = path.dirname(root);
-          }
-          const pkgPath = computePackagePath(root, directory);
-          packages.push(new BazelPackageItem(folder, pkgPath, uri, targets));
-        } catch {
-          // Ignore unreadable BUILD files.
-        }
-      }
-
-      packages.sort((a, b) => a.packagePath.localeCompare(b.packagePath));
-      this.packagesByWorkspace.set(folder.uri.toString(), packages);
+      return items;
+    } catch (error) {
+      return generation === this.generation ? [new vscode.TreeItem(errorMessage(error))] : [];
     }
   }
 
   dispose(): void {
-    if (this.debounceTimer) {
-      clearTimeout(this.debounceTimer);
-      this.debounceTimer = undefined;
-    }
-    for (const disposable of this.disposables) {
-      disposable.dispose();
-    }
+    clearTimeout(this.timer);
+    this.generation++;
+    this.emitter.dispose();
   }
 }

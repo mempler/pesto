@@ -4,13 +4,15 @@ import type { Middleware } from 'vscode-languageclient/node';
 import {
   computePackagePath,
   findNearestBazelRootSync,
-  findTargetAtLine,
-  formatTargetLabel,
   isBuildFileName,
-  parseBuildFileTargets,
 } from './bazel.js';
 import { resolveServerBinary } from './binary.js';
 import { buildCheckArgs, expandPathVariables } from './config.js';
+import type { PestoClientManager } from './client.js';
+import {
+  cursorParams, indexClient, IndexedTarget, isBinaryRule, isTestRule,
+  requestPage, targetInRoot, validTargetLabel,
+} from './workspaceIndex.js';
 import { CommandOrigin, readPestoConfig, resolveCommandOrigin, showNotification } from './util.js';
 
 export const BAZEL_TASK_TYPE = 'bazel';
@@ -34,8 +36,11 @@ export const provideCodeLenses: Middleware['provideCodeLenses'] = async (documen
     const command = lens.command;
     if (command?.command === 'pesto.bazelBuild' || command?.command === 'pesto.bazelTest') {
       const targetLabel = command.arguments?.[0];
-      if (typeof targetLabel === 'string') {
+      if (typeof targetLabel === 'string' && validTargetLabel(targetLabel)) {
         command.arguments = [{ targetLabel, buildFileUri: document.uri }];
+      } else {
+        command.command = '';
+        command.arguments = [];
       }
     }
   }
@@ -184,17 +189,24 @@ export class BazelTaskProvider implements vscode.TaskProvider {
     if (!vscode.workspace.isTrusted || !folder || folder.uri.scheme !== 'file') {
       return undefined;
     }
-    const { bazelPath } = bazelSettings(folder);
-    return createBazelTask(taskOrigin(folder), definition as BazelTaskDefinition, bazelPath);
+    const { bazel, bazelPath } = bazelSettings(folder);
+    return createBazelTask(taskOrigin(folder), {
+      ...definition as BazelTaskDefinition,
+      startupArgs: definition.startupArgs ?? bazel.startupArgs,
+    }, bazelPath);
   }
 }
 
 export async function resolveTargetForCommand(
+  manager: PestoClientManager,
   arg?: unknown,
   filter: TargetFilter = 'all',
   placeHolder = 'Select or enter a Bazel target (e.g. //pkg:target)',
+  cursorOnly = false,
 ): Promise<(CommandOrigin & { target: string }) | undefined> {
   const active = vscode.window.activeTextEditor;
+  const params = active && cursorParams(active);
+  const version = active?.document.version;
   const origin = await resolveCommandOrigin(arg);
   if (!origin) {
     return undefined;
@@ -205,31 +217,51 @@ export async function resolveTargetForCommand(
   }
 
   const { root, uri } = origin;
-  if (uri && isBuildFileName(path.basename(uri.fsPath))) {
+  if (uri && (cursorOnly || isBuildFileName(path.basename(uri.fsPath)))) {
+    const client = indexClient(manager, uri);
     const editor = active?.document.uri.toString() === uri.toString() ? active : undefined;
-    const document = editor?.document ?? await vscode.workspace.openTextDocument(uri);
-    const targets = parseBuildFileTargets(document.getText());
-    const filtered = targets.filter((target) =>
-      filter === 'test' ? target.isTest : filter === 'binary' ? target.isBinary : true,
-    );
     const pkg = computePackagePath(root, path.dirname(uri.fsPath));
-    const atCursor = editor && findTargetAtLine(filtered, editor.selection.active.line);
-    // If the cursor is outside a recognized target (e.g. on a computed
-    // name), ask before running even if only one other target is known.
-    const selected = atCursor ?? (!editor && filtered.length === 1 ? filtered[0] : undefined);
-    if (selected) {
-      return { ...origin, target: formatTargetLabel(pkg, selected.name) };
+    const matches = (target: IndexedTarget) => targetInRoot(target, root) &&
+      (filter === 'test' ? isTestRule(target.ruleKind) :
+        filter === 'binary' ? isBinaryRule(target.ruleKind) : true);
+    if (client && editor && params) {
+      const target = await client.sendRequest<IndexedTarget | null>('pesto/targetAtCursor', params);
+      if (version !== editor.document.version) {
+        return undefined;
+      }
+      if (target && matches(target)) {
+        return { ...origin, target: target.label };
+      }
     }
-    if (filtered.length > 0) {
-      const picked = await vscode.window.showQuickPick(
-        filtered.map((target) => ({
-          label: formatTargetLabel(pkg, target.name),
-          description: target.ruleKind,
-        })),
-        { placeHolder },
-      );
-      return picked && { ...origin, target: picked.label };
+    if (client && !cursorOnly) {
+      const status = manager.statusFor(origin.folder);
+      const repository = status?.repositories.find((repo) =>
+        vscode.Uri.parse(repo || status.rootUri).fsPath === root);
+      if (repository !== undefined) {
+        const page = await requestPage(client, { repository, package: pkg });
+        const targets = page.targets.filter((t) => t.package === pkg && matches(t));
+        // Never silently run an unrelated target on a computed name or
+        // when there may be more candidates on the next page.
+        if (!editor && page.total === 1 && targets[0] && !page.partial) {
+          return { ...origin, target: targets[0].label };
+        }
+        if (targets.length) {
+          const picked = await vscode.window.showQuickPick([
+            ...targets.map((target) => ({ label: target.label, description: target.ruleKind, target })),
+            { label: 'Enter target manually…', target: undefined },
+          ], { placeHolder });
+          if (!picked) {
+            return undefined;
+          }
+          if (picked.target) {
+            return { ...origin, target: picked.target.label };
+          }
+        }
+      }
     }
+  }
+  if (cursorOnly) {
+    return undefined;
   }
 
   const input = await vscode.window.showInputBox({
@@ -244,6 +276,7 @@ export async function resolveTargetForCommand(
 }
 
 export async function executeBazelSubcommand(
+  manager: PestoClientManager,
   subcommand: 'build' | 'test' | 'run',
   arg: unknown,
   log: vscode.LogOutputChannel,
@@ -259,6 +292,7 @@ export async function executeBazelSubcommand(
 
   const filter: TargetFilter = subcommand === 'test' ? 'test' : subcommand === 'run' ? 'binary' : 'all';
   const resolved = await resolveTargetForCommand(
+    manager,
     arg,
     filter,
     `Enter the Bazel target to ${subcommand} (e.g. //pkg:target)`,
@@ -357,6 +391,6 @@ export async function executePestoCheck(
     execution,
     [],
   );
-  log.info(`Executing check task: ${binary.path} ${args.join(' ')}`);
+  log.info(`Executing check task: ${binary.path} check in ${root}`);
   await vscode.tasks.executeTask(task);
 }

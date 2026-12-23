@@ -1,13 +1,7 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import {
-  computePackagePath,
-  findNearestBazelRootSync,
-  findTargetAtLine,
-  formatTargetLabel,
-  isBuildFileName,
-  parseBuildFileTargets,
-} from './bazel.js';
+import { findNearestBazelRootSync, isBuildFileName } from './bazel.js';
+import type { PestoClientManager } from './client.js';
 import { resolveServerBinary } from './binary.js';
 import { buildDapArgs, expandPathVariables } from './config.js';
 import { StatusController } from './status.js';
@@ -26,6 +20,8 @@ function activeEditorIn(folder: vscode.WorkspaceFolder): vscode.TextEditor | und
 }
 
 export class StarlarkDebugConfigurationProvider implements vscode.DebugConfigurationProvider {
+  constructor(private readonly manager: PestoClientManager) {}
+
   provideDebugConfigurations(folder: vscode.WorkspaceFolder | undefined): vscode.DebugConfiguration[] {
     let defaultTargets = ['//...'];
     let cwd = '${workspaceFolder}';
@@ -38,14 +34,9 @@ export class StarlarkDebugConfigurationProvider implements vscode.DebugConfigura
         cwd += '/' + relativeRoot.split(path.sep).join('/');
       }
       if (editor && file && isBuildFileName(path.basename(file))) {
-        const targets = parseBuildFileTargets(editor.document.getText());
-        const target = findTargetAtLine(targets, editor.selection.active.line);
-        if (target) {
-          const pkg = computePackagePath(root, path.dirname(file));
-          defaultTargets = [formatTargetLabel(pkg, target.name)];
-        } else {
-          defaultTargets = [];
-        }
+        // Resolve the target against the editor snapshot when the debug
+        // session starts, so edits after generating launch.json are respected.
+        defaultTargets = [];
       }
     }
 
@@ -88,7 +79,7 @@ export class StarlarkDebugConfigurationProvider implements vscode.DebugConfigura
       const origin = hasTargets
         ? await resolveCommandOrigin(scope)
         : await resolveTargetForCommand(
-            resource, 'all', 'Enter the Bazel target to debug (e.g. //pkg:target)',
+            this.manager, resource, 'all', 'Enter the Bazel target to debug (e.g. //pkg:target)',
           );
       if (!origin) {
         return undefined;
@@ -102,6 +93,7 @@ export class StarlarkDebugConfigurationProvider implements vscode.DebugConfigura
       }
       config.cwd ??= origin.root;
       const pestoConfig = readPestoConfig(origin.folder);
+      config.startupArgs ??= pestoConfig.bazel.startupArgs;
       if (!config.bazelPath && pestoConfig.server.bazelPath) {
         config.bazelPath = expandPathVariables(
           pestoConfig.server.bazelPath,

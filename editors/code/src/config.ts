@@ -7,6 +7,7 @@ export type ServerTraceLevel = 'off' | 'messages' | 'verbose';
 export interface PestoServerConfig {
   serverPath?: string;
   bazelPath?: string;
+  bazelStartupArgs?: string[];
   buildifierPath?: string;
   buildifierLintEnable: boolean;
   inlayHintsEnable: boolean;
@@ -43,6 +44,7 @@ export const DEFAULT_ANALYSIS_DEBOUNCE_INTERVAL = 250;
 export const SERVER_RESTART_SETTINGS: readonly string[] = [
   'pesto.serverPath',
   'pesto.bazelPath',
+  'pesto.bazel.startupArgs',
   'pesto.buildifierPath',
   'pesto.buildifierLint.enable',
   'pesto.inlayHints.enable',
@@ -90,6 +92,10 @@ export function normalizeDebounceInterval(value: number): number {
   return Math.round(value);
 }
 
+function bazelStartupArgs(config: PestoServerConfig): string[] {
+  return (config.bazelStartupArgs ?? []).map((arg) => '--bazel_startup_arg=' + arg);
+}
+
 function workspaceAccessArgs(config: PestoServerConfig): string[] {
   if (config.localOnly) {
     return ['--local_only'];
@@ -102,7 +108,8 @@ export function buildServerArgs(
   workspaceFolder?: string,
   homeDir: string = os.homedir(),
 ): string[] {
-  const args = ['server', ...bazelPathArgs(config.bazelPath, workspaceFolder, homeDir)];
+  const args = ['server', ...bazelPathArgs(config.bazelPath, workspaceFolder, homeDir),
+    ...bazelStartupArgs(config)];
 
   const buildifierPath = config.buildifierPath
     ? expandPathVariables(config.buildifierPath, workspaceFolder, homeDir)
@@ -182,7 +189,7 @@ export function buildCheckArgs(
   homeDir: string = os.homedir(),
 ): string[] {
   const args = ['check', ...bazelPathArgs(config.bazelPath, workspaceFolder, homeDir),
-    ...workspaceAccessArgs(config)];
+    ...bazelStartupArgs(config), ...workspaceAccessArgs(config)];
 
   if (!config.inferCtxAttributesEnable) {
     args.push('--disable_infer_ctx_attributes');

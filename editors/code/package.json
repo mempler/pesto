@@ -47,7 +47,8 @@
         "pesto.serverPath",
         "pesto.bazelPath",
         "pesto.buildifierPath",
-        "pesto.stubPaths"
+        "pesto.stubPaths",
+        "pesto.bazel.startupArgs"
       ]
     }
   },
@@ -211,7 +212,7 @@
           "default": [],
           "scope": "resource",
           "order": 30,
-          "markdownDescription": "Additional startup flags passed before the Bazel subcommand when running tasks."
+          "markdownDescription": "Startup flags passed before the Bazel subcommand for language server analysis, checks, tasks and debug launches. Each entry is one argument."
         },
         "pesto.bazel.buildArgs": {
           "type": "array",
@@ -279,93 +280,147 @@
         "command": "pesto.restartServer",
         "title": "Restart Language Server",
         "category": "Pesto",
-        "icon": "$(refresh)"
+        "icon": "$(refresh)",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "pesto.showOutputChannel",
         "title": "Show Language Server Output",
         "category": "Pesto",
-        "icon": "$(output)"
+        "icon": "$(output)",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "pesto.showVersion",
         "title": "Show Language Server Version",
-        "category": "Pesto"
+        "category": "Pesto",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "pesto.showHir",
         "title": "Show HIR",
-        "category": "Pesto"
+        "category": "Pesto",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "pesto.showSyntaxTree",
         "title": "Show Syntax Tree",
-        "category": "Pesto"
+        "category": "Pesto",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "pesto.openBazelRules",
         "title": "Go to Bazel Rules Referencing File",
         "category": "Pesto",
-        "icon": "$(go-to-file)"
+        "icon": "$(go-to-file)",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "pesto.bazelBuild",
         "title": "Build Bazel Target",
         "category": "Pesto",
-        "icon": "$(tools)"
+        "icon": "$(tools)",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "pesto.bazelTest",
         "title": "Test Bazel Target",
         "category": "Pesto",
-        "icon": "$(beaker)"
+        "icon": "$(beaker)",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "pesto.bazelRun",
         "title": "Run Bazel Target",
         "category": "Pesto",
-        "icon": "$(play)"
+        "icon": "$(play)",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "pesto.bazelDebug",
         "title": "Debug Bazel Target (Starlark)",
         "category": "Pesto",
-        "icon": "$(debug-alt)"
+        "icon": "$(debug-alt)",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "pesto.bazelModTidy",
         "title": "Tidy Bazel Module (bazel mod tidy)",
         "category": "Pesto",
-        "icon": "$(sparkle)"
+        "icon": "$(sparkle)",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "pesto.bazelFetch",
         "title": "Fetch External Repositories (bazel fetch)",
         "category": "Pesto",
-        "icon": "$(cloud-download)"
+        "icon": "$(cloud-download)",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "pesto.copyLabel",
         "title": "Copy Bazel Label",
         "category": "Pesto",
-        "icon": "$(copy)"
+        "icon": "$(copy)",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "pesto.refreshTargets",
         "title": "Refresh Bazel Targets",
         "category": "Pesto",
-        "icon": "$(refresh)"
+        "icon": "$(refresh)",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "pesto.openTargetDefinition",
         "title": "Open Target Definition",
-        "category": "Pesto"
+        "category": "Pesto",
+        "enablement": "isWorkspaceTrusted"
       },
       {
         "command": "pesto.runCheck",
         "title": "Run Pesto Check",
         "category": "Pesto",
-        "icon": "$(checklist)"
+        "icon": "$(checklist)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "pesto.explainLabel",
+        "title": "Why Is This Label Unresolved?",
+        "category": "Pesto",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "pesto.openResolvedRepository",
+        "title": "Open Resolved Repository",
+        "category": "Pesto",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "pesto.showInferredType",
+        "title": "Show Inferred Type",
+        "category": "Pesto",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "pesto.debugTargetAtCursor",
+        "title": "Debug Target at Cursor",
+        "category": "Pesto",
+        "icon": "$(debug-alt)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "pesto.searchTargets",
+        "title": "Search Bazel Targets",
+        "category": "Pesto",
+        "icon": "$(search)",
+        "enablement": "isWorkspaceTrusted"
+      },
+      {
+        "command": "pesto.retryWorkspace",
+        "title": "Retry Bazel",
+        "category": "Pesto",
+        "enablement": "isWorkspaceTrusted"
       }
     ],
     "menus": {
@@ -401,6 +456,30 @@
         {
           "command": "pesto.bazelFetch",
           "when": "pesto.hasBazelWorkspace"
+        },
+        {
+          "command": "pesto.explainLabel",
+          "when": "isWorkspaceTrusted && editorLangId == starlark && resourceScheme == file"
+        },
+        {
+          "command": "pesto.openResolvedRepository",
+          "when": "isWorkspaceTrusted && editorLangId == starlark && resourceScheme == file"
+        },
+        {
+          "command": "pesto.showInferredType",
+          "when": "isWorkspaceTrusted && editorLangId == starlark && resourceScheme == file"
+        },
+        {
+          "command": "pesto.debugTargetAtCursor",
+          "when": "isWorkspaceTrusted && editorLangId == starlark && resourceScheme == file"
+        },
+        {
+          "command": "pesto.searchTargets",
+          "when": "pesto.hasBazelWorkspace"
+        },
+        {
+          "command": "pesto.retryWorkspace",
+          "when": "false"
         }
       ],
       "editor/context": [
@@ -433,6 +512,26 @@
           "command": "pesto.bazelModTidy",
           "group": "pesto@4",
           "when": "resourceFilename == MODULE.bazel || resourceFilename =~ /\\.MODULE\\.bazel$/"
+        },
+        {
+          "command": "pesto.explainLabel",
+          "group": "pesto@5",
+          "when": "isWorkspaceTrusted && editorLangId == starlark && resourceScheme == file"
+        },
+        {
+          "command": "pesto.openResolvedRepository",
+          "group": "pesto@6",
+          "when": "isWorkspaceTrusted && editorLangId == starlark && resourceScheme == file"
+        },
+        {
+          "command": "pesto.showInferredType",
+          "group": "pesto@7",
+          "when": "isWorkspaceTrusted && editorLangId == starlark && resourceScheme == file"
+        },
+        {
+          "command": "pesto.debugTargetAtCursor",
+          "group": "pesto@8",
+          "when": "isWorkspaceTrusted && editorLangId == starlark && resourceScheme == file"
         }
       ],
       "explorer/context": [
@@ -453,6 +552,11 @@
         }
       ],
       "view/title": [
+        {
+          "command": "pesto.searchTargets",
+          "when": "view == pesto.bazelTargets",
+          "group": "navigation@1"
+        },
         {
           "command": "pesto.refreshTargets",
           "when": "view == pesto.bazelTargets",

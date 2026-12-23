@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, it } from 'node:test';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileFunction } from 'node:vm';
 import { buildSync } from 'esbuild';
 
@@ -33,6 +33,7 @@ class Uri {
   readonly scheme = 'file';
   constructor(readonly fsPath: string) {}
   toString() { return pathToFileURL(this.fsPath).href; }
+  static parse(value: string) { return new Uri(fileURLToPath(value)); }
   static joinPath(base: Uri, ...parts: string[]) {
     return new Uri(path.join(base.fsPath, ...parts));
   }
@@ -60,15 +61,47 @@ function host(active?: Uri, folders: Folder[] = [a.folder, b.folder]) {
   const launches: { folder: Folder; cwd: string; targets: string[] }[] = [];
   const commands = new Map<string, (arg?: unknown) => Promise<void>>();
   const document = (uri: Uri) => ({ uri, getText: () => fs.readFileSync(uri.fsPath, 'utf8') });
-  const files: Uri[] = [];
+  const requests: { method: string; uri: string; params: Record<string, unknown> }[] = [];
+  const messages: string[] = [];
+  const revealed: Uri[] = [];
+  const scans: string[] = [];
+  const refreshes: number[] = [];
+  const settings = { startupArgs: [] as string[], input: undefined as string | undefined };
+  const capabilities = { pestoWorkspaceIndex: true };
+  const status = {
+    rootUri: new Uri(folders[0] === sub.folder ? sub.root : (folders[0] ?? a.folder).uri.fsPath).toString(),
+    repositories: [''], revision: 1, index: 'partial', bazel: 'waiting', message: '',
+  };
+  const target = {
+    rootUri: new Uri(sub.root).toString(), repository: '', package: 'editors/code',
+    name: 'bundle', label: '//editors/code:bundle', ruleKind: 'cc_binary', confirmed: false,
+  };
+  const responses: Record<string, unknown> = {
+    'pesto/targetAtCursor': active === sub.build ? target : null,
+    'pesto/targets': { packages: [], targets: [target], revision: 1, total: 1, partial: false },
+  };
+  const clientManager = {
+    statusFor: (folder: Folder) => folder === sub.folder && folders[0] !== sub.folder
+      ? { ...status, rootUri: new Uri(sub.root).toString() } : status,
+    getClientForUri: (uri: Uri) => ({
+      initializeResult: { capabilities: { experimental: capabilities } },
+      sendRequest: async (method: string, params: Record<string, unknown>) => {
+        requests.push({ uri: uri.toString(), method, params });
+        return responses[method];
+      },
+    }),
+  };
   const api = {
     ThemeIcon: class {},
     RelativePattern: class {},
-    EventEmitter: class {},
+    EventEmitter: class { fire() { refreshes.push(1); } dispose() {} },
     TreeItemCollapsibleState: { Collapsed: 1, None: 0 },
-    commands: { registerCommand: commands.set.bind(commands) },
+    commands: {
+      registerCommand: commands.set.bind(commands),
+      executeCommand: (_id: string, uri: Uri) => revealed.push(uri),
+    },
     Uri,
-    TreeItem: class {},
+    TreeItem: class { constructor(readonly label: string) {} },
     TaskGroup: { Build: 1, Test: 2 },
     Task: class {
       constructor(_def: unknown, _scope: unknown, _name: string, _source: string,
@@ -87,25 +120,29 @@ function host(active?: Uri, folders: Folder[] = [a.folder, b.folder]) {
     },
     env: { clipboard: { writeText: (label: string) => labels.push(label) } },
     window: {
-      activeTextEditor: active && { document: document(active), selection: { active: { line: 0 } } },
+      activeTextEditor: active && { document: document(active), selection: { active: { line: 0, character: 4 } } },
       setStatusBarMessage() {},
       showQuickPick() {},
       showWorkspaceFolderPick(): Folder | undefined { return undefined; },
-      showInputBox() {},
-      showWarningMessage() {},
-      showInformationMessage() {},
+      showInputBox: () => settings.input,
+      showWarningMessage: (msg: string) => messages.push(msg),
+      showInformationMessage: (msg: string) => messages.push(msg),
+      showErrorMessage: (msg: string) => messages.push(msg),
     },
     workspace: {
       isTrusted: true,
       workspaceFolders: folders,
       createFileSystemWatcher: () => ({ onDidCreate() {}, onDidChange() {}, onDidDelete() {} }),
-      findFiles: () => files,
+      findFiles: () => { scans.push('findFiles'); return []; },
       fs: { readFile: (uri: Uri) => fs.readFileSync(uri.fsPath) },
       openTextDocument: document,
       getWorkspaceFolder: (uri: Uri) => folders.find(({ uri: base }) =>
         uri.fsPath === base.fsPath || uri.fsPath.startsWith(base.fsPath + path.sep)),
       getConfiguration: () => ({
         get: (key: string, fallback: unknown) => {
+          if (key === 'bazel.startupArgs') {
+            return settings.startupArgs;
+          }
           if (key === 'serverPath') {
             return process.execPath;
           }
@@ -116,26 +153,34 @@ function host(active?: Uri, folders: Folder[] = [a.folder, b.folder]) {
     tasks: { executeTask: (task: { execution: Invocation }) => calls.push({ ...task.execution }) },
   };
   type Lens = { command: { command: string; arguments: unknown[] } };
+  type Item = { id?: string; label: string; packageLabel?: string; targetLabel?: string };
   interface Commands {
     registerCommands(deps: unknown): void;
     provideCodeLenses(doc: { uri: Uri }, token: unknown, next: () => Lens[]): Promise<Lens[]>;
     BazelTaskProvider: new () => { provideTasks(): { execution: Invocation }[] };
-    BazelTargetsProvider: new () => {
-      getChildren(): Promise<{ packageLabel: string; buildFileUri: Uri }[]>;
+    BazelTargetsProvider: new (manager: unknown) => {
+      getChildren(item?: Item): Promise<Item[]>;
+      refresh(): void;
+      scheduleRefresh(): void;
+      dispose(): void;
     };
     StarlarkDebugConfigurationProvider: new () => {
+      resolveDebugConfiguration(folder: Folder, config: unknown): Promise<Record<string, unknown>>;
       provideDebugConfigurations(folder: Folder): { targets?: string[]; cwd?: string }[];
     };
   }
   const entry = { exports: {} as Commands };
   const nodeRequire = createRequire(__filename);
   loadCommands(entry, (id: string) => id === 'vscode' ? api : nodeRequire(id));
+  const tree = new entry.exports.BazelTargetsProvider(clientManager);
   entry.exports.registerCommands({
+    clientManager, targetsProvider: tree,
     extensionContext: { extensionPath: temp },
     log: { info() {}, warn() {}, error() {} },
   });
   return {
-    api, calls, labels, launches, files, ...entry.exports,
+    api, calls, labels, launches, tree, requests, messages, revealed, scans, refreshes,
+    capabilities, status, responses, target, settings, ...entry.exports,
     async run(name: string, arg?: unknown) {
       const command = commands.get('pesto.' + name);
       assert.ok(command);
@@ -249,11 +294,14 @@ it('does not use a different workspace to seed debug configurations', () => {
 it('resolves both subfolder and nested workspaces in the targets tree', async () => {
   const nested = workspace('sub/editors/code/inner', 'pkg');
   const h = host(sub.build, [sub.folder]);
-  h.files.push(sub.build, nested.build, new Uri(path.join(nested.root, 'MODULE.bazel')));
-  const tree = new h.BazelTargetsProvider();
-  const packages = await tree.getChildren();
-  assert.deepEqual(packages.map((pkg) => pkg.packageLabel), ['//editors/code', '//pkg']);
-  await h.run('bazelBuild', packages[1]);
+  h.status.repositories.push(new Uri(nested.root).toString());
+  const repos = await h.tree.getChildren();
+  assert.equal(repos.length, 2);
+  h.responses['pesto/targets'] = { packages: ['pkg'], targets: [], revision: 1, total: 1 };
+  const packages = await h.tree.getChildren(repos[1]);
+  assert.equal(h.requests[0]?.params.repository, new Uri(nested.root).toString());
+  assert.equal(packages[0]?.packageLabel, '//pkg');
+  await h.run('bazelBuild', packages[0]);
   assert.deepEqual(h.calls, [{
     command: sub.folder.uri.fsPath + '/bazelw', args: ['build', '//pkg/...'], cwd: nested.root,
   }]);
@@ -276,6 +324,188 @@ it('does not silently build an unrelated rule when the cursor is on a computed n
     'cc_binary(name = "other")',
   ].join('\n'));
   const h = host(computed.build, [computed.folder]);
+  h.responses['pesto/targets'] = {
+    packages: [], total: 1, revision: 1, partial: false,
+    targets: [{
+      ...h.target, rootUri: h.status.rootUri, package: '', name: 'other', label: '//:other',
+    }],
+  };
   await h.run('bazelBuild');
   assert.deepEqual(h.calls, []);
+});
+
+it('pages packages lazily and searches server targets without scanning BUILD files', async () => {
+  const h = host(sub.build, [sub.folder]);
+  assert.equal(h.requests.length, 0);
+  h.responses['pesto/targets'] = {
+    packages: ['editors/code'], targets: [], total: 2, revision: 1, partial: true,
+  };
+  const packages = await h.tree.getChildren();
+  assert.equal(packages[0]?.packageLabel, '//editors/code');
+  assert.equal(packages.length, 2);
+  assert.equal(h.requests[0]?.method, 'pesto/targets');
+  assert.equal(h.requests[0]?.params.package, undefined);
+  await h.tree.getChildren(packages[1]);
+  assert.equal(h.requests[1]?.params.offset, 1);
+  h.responses['pesto/targets'] = {
+    packages: [], targets: [{ ...h.target, confirmed: true }], total: 1, revision: 1,
+  };
+  const targets = await h.tree.getChildren(packages[0]);
+  assert.equal(h.requests[2]?.params.package, 'editors/code');
+  assert.equal(targets[0]?.targetLabel, '//editors/code:bundle');
+  await h.run('bazelBuild', targets[0]);
+  assert.equal(h.calls[0]?.cwd, sub.root);
+  h.settings.input = 'bund';
+  await h.run('searchTargets');
+  await h.tree.getChildren();
+  assert.equal(h.requests[3]?.params.package, '*');
+  assert.equal(h.requests[3]?.params.search, 'bund');
+  assert.deepEqual(h.scans, []);
+});
+
+it('discards an old targets response after workspaceChanged invalidates the tree', async () => {
+  const h = host(sub.build, [sub.folder]);
+  h.responses['pesto/targets'] = { packages: ['old'], targets: [], total: 1, revision: 1 };
+  const pending = h.tree.getChildren();
+  h.tree.refresh();
+  assert.deepEqual(await pending, []);
+});
+
+it('keeps explicit labels on older servers without scanning files or guessing targets', async () => {
+  const h = host(sub.build, [sub.folder]);
+  h.capabilities.pestoWorkspaceIndex = false;
+  await h.tree.getChildren();
+  await h.run('bazelRun');
+  assert.equal(h.calls.length, 0);
+  await h.run('bazelBuild', '//:manual');
+  assert.equal(h.calls[0]?.args[1], '//:manual');
+  assert.deepEqual(h.scans, []);
+  assert.equal(h.requests.length, 0);
+});
+
+it('uses the editor position and server result for all four cursor commands', async () => {
+  const h = host(sub.build, [sub.folder]);
+  h.responses['pesto/resolveLabel'] = { message: 'Package is missing', repositoryUri: h.status.rootUri };
+  h.responses['pesto/inferredType'] = 'list[Label]';
+  await h.run('explainLabel');
+  await h.run('openResolvedRepository');
+  await h.run('showInferredType');
+  await h.run('debugTargetAtCursor');
+  assert.ok(h.messages.some((message) => message.includes('Package is missing')));
+  assert.ok(h.messages.some((message) => message.includes('list[Label]')));
+  assert.equal(h.revealed[0]?.toString(), h.status.rootUri);
+  assert.deepEqual(h.launches[0]?.targets, [h.target.label]);
+  assert.equal(h.launches[0]?.cwd, sub.root);
+  for (const { params } of h.requests) {
+    assert.deepEqual(params.position, { line: 0, character: 4 });
+    assert.deepEqual(params.textDocument, { uri: sub.build.toString() });
+  }
+  h.responses['pesto/targetAtCursor'] = null;
+  await h.run('debugTargetAtCursor');
+  assert.equal(h.launches.length, 1);
+});
+
+it('never contacts servers or scans files from the tree or commands in restricted mode', async () => {
+  const h = host(sub.build, [sub.folder]);
+  h.api.workspace.isTrusted = false;
+  await h.tree.getChildren();
+  for (const cmd of ['explainLabel', 'openResolvedRepository', 'showInferredType', 'debugTargetAtCursor']) {
+    await h.run(cmd);
+  }
+  assert.equal(h.requests.length, 0);
+  assert.deepEqual(h.scans, []);
+  assert.deepEqual(h.launches, []);
+});
+
+it('forwards startup arguments to check and debug while respecting explicit launch overrides', async () => {
+  const h = host(sub.build, [sub.folder]);
+  h.settings.startupArgs = ['--output_base=/a b', '--batch'];
+  await h.run('runCheck');
+  assert.deepEqual(h.calls[0]?.args, [
+    'check', '--bazel_path', sub.folder.uri.fsPath + '/bazelw',
+    '--bazel_startup_arg=--output_base=/a b', '--bazel_startup_arg=--batch', '.',
+  ]);
+  const provider = new h.StarlarkDebugConfigurationProvider();
+  const config = { request: 'launch', targets: ['//:x'] };
+  const resolved = await provider.resolveDebugConfiguration(sub.folder, { ...config });
+  assert.deepEqual(resolved.startupArgs, h.settings.startupArgs);
+  const explicit = await provider.resolveDebugConfiguration(sub.folder, { ...config, startupArgs: [] });
+  assert.deepEqual(explicit.startupArgs, []);
+});
+
+it('rejects a foreign root, mismatched package or non-label from the server before debug', async () => {
+  const h = host(sub.build, [sub.folder]);
+  for (const invalid of [
+    { ...h.target, rootUri: new Uri(b.root).toString() },
+    { ...h.target, label: '--batch' },
+    { ...h.target, label: '//other:bundle' },
+    { ...h.target, label: '//editors/code:../outside', name: '../outside' },
+  ]) {
+    h.responses['pesto/targetAtCursor'] = invalid;
+    await h.run('debugTargetAtCursor');
+  }
+  assert.equal(h.launches.length, 0);
+});
+
+it('does not execute a task against an unrelated server-supplied tree root', async () => {
+  const h = host(sub.build, [sub.folder]);
+  h.status.rootUri = new Uri(b.root).toString();
+  h.responses['pesto/targets'] = { packages: ['pkg'], targets: [], total: 1, revision: 1 };
+  const pkgs = await h.tree.getChildren();
+  await h.run('bazelBuild', pkgs[0]);
+  assert.equal(h.calls.length, 0);
+});
+
+it('prevents a malformed CodeLens argument from becoming a task option', async () => {
+  const h = host(a.build);
+  const lenses = await h.provideCodeLenses({ uri: b.build }, {}, () => [
+    { command: { command: 'pesto.bazelTest', arguments: ['--batch'] } },
+  ]);
+  assert.equal(lenses[0]?.command.command, '');
+  assert.deepEqual(lenses[0]?.command.arguments, []);
+});
+
+it('debug at cursor honors indexed cross-package labels including query-only outputs', async () => {
+  const h = host(sub.build, [sub.folder]);
+  h.responses['pesto/targetAtCursor'] = {
+    ...h.target, label: '//lib:generated', package: 'lib', name: 'generated', confirmed: true,
+    ruleKind: undefined,
+  };
+  await h.run('debugTargetAtCursor');
+  assert.deepEqual(h.launches[0]?.targets, ['//lib:generated']);
+  assert.equal(h.launches[0]?.cwd, sub.root);
+});
+
+it('keeps expansion IDs stable across edits and distinct for identical packages in nested roots', async () => {
+  const h = host(sub.build, [sub.folder]);
+  h.status.repositories.push(new Uri(path.join(sub.root, 'nested')).toString());
+  h.responses['pesto/targets'] = { packages: ['pkg'], targets: [], total: 1, revision: 1 };
+  const roots = await h.tree.getChildren();
+  const first = (await h.tree.getChildren(roots[0]))[0];
+  const second = (await h.tree.getChildren(roots[1]))[0];
+  assert.ok(first?.id && second?.id);
+  assert.notEqual(first.id, second.id);
+  h.status.revision++;
+  h.tree.refresh();
+  h.responses['pesto/targets'] = { packages: ['pkg'], targets: [], total: 1, revision: 2 };
+  const updated = await h.tree.getChildren();
+  assert.equal((await h.tree.getChildren(updated[0]))[0]?.id, first.id);
+});
+
+it('coalesces index notifications and invalidates outstanding tree requests immediately', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = host(sub.build, [sub.folder]);
+  h.responses['pesto/targets'] = { packages: ['stale'], targets: [], total: 1, revision: 1 };
+  const pending = h.tree.getChildren();
+  for (let i = 0; i < 10; i++) {
+    h.tree.scheduleRefresh();
+  }
+  assert.deepEqual(await pending, []);
+  assert.equal(h.refreshes.length, 0);
+  t.mock.timers.tick(500);
+  assert.equal(h.refreshes.length, 1);
+  h.tree.scheduleRefresh();
+  h.tree.dispose();
+  t.mock.timers.tick(500);
+  assert.equal(h.refreshes.length, 1);
 });

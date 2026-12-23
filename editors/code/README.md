@@ -26,10 +26,10 @@ Default editor indentation for `[starlark]` is set to 4 spaces.
 - **LSP Support**: Completions, hover documentation, go to definition/declaration/type definition, find references, rename (`prepareRename`), document and workspace symbols, call hierarchy, semantic tokens, inlay hints, folding and selection ranges, document links, linked editing, code actions, organize imports, `willRenameFiles` updates to `load()` labels, `BUILD` CodeLens, and `buildifier` formatting/linting.
 - **Bazel 8/9 & Bzlmod**: File watchers for Starlark files, `MODULE.bazel.lock`, `.bazelrc`, `.bazeliskrc`, and `.bazelversion`; Bzlmod/Bazel directive highlighting, BCR metadata prefetching and diagnostics, `bazel mod tidy`, and `bazel fetch`.
 - **`.bazelrc` & `.bazeliskrc`**: TextMate syntax highlighting, language configuration, and full LSP support powered dynamically by `bazel help flags-as-proto`.
-- **Bazel Targets View**: Explorer tree view listing packages and targets across single- and multi-root Bazel workspaces with Build, Test, Run, Debug, and Copy Label actions.
+- **Bazel Targets View** lists packages and targets on demand in Explorer. Build, Test, Run, Debug, and Copy Label use the selected workspace and repository.
 - **Tasks & Problem Matchers**: `bazel` task provider (`build`, `test`, `run`, `mod tidy`, `fetch`), `pesto check` task, `$bazel-starlark` (`ERROR`/`WARNING`), and `$bazel-starlark-traceback` matchers.
 - **Starlark Debugger (DAP)**: Launch or attach to Bazel's `--experimental_skylark_debug` server via `type: "starlark"`.
-- **Status & Logging**: `LanguageStatusItem` reporting server version, binary source, and workspace mode (`Bzlmod` / `WORKSPACE`), backed by a native `LogOutputChannel`.
+- **Status & Logging** shows the active editor's Bazel root, server version, binary source, workspace mode, Bazel availability and indexing state in the language status menu. Use **Retry Bazel** there after fixing a failed initialization.
 - **Inspection & Navigation**: Virtual documents for HIR (`pesto-hir`) and syntax trees (`pesto-syntax-tree`), plus `Go to Bazel Rules Referencing File`.
 - **Workspace Trust & Agent Mode**: `untrustedWorkspaces: "limited"` keeps syntax highlighting active while disabling process execution and restricting executable/stub path settings. Toast notifications are routed to logs when `workspace.isAgentManaged` is true.
 
@@ -54,7 +54,7 @@ Default editor indentation for `[starlark]` is set to 4 spaces.
 | `pesto.gotoDefinitionSkipReExports` | `boolean` | `false` | `resource` | Skip re-exported `load()` statements during Go to Definition. |
 | `pesto.analysisDebounceInterval` | `number` | `250` | `resource` | Delay in milliseconds after an edit before re-running diagnostics (`>= 0`). |
 | `pesto.stubPaths` | `string[]` | `[]` | `resource` | Extra Starlark/Python stub files or directories providing builtins. Restricted in untrusted workspaces. |
-| `pesto.bazel.startupArgs` | `string[]` | `[]` | `resource` | Startup flags passed before the Bazel subcommand in tasks. |
+| `pesto.bazel.startupArgs` | `string[]` | `[]` | `resource` | Startup flags for analysis, checks, tasks and debug launches. Each entry is one argument before the Bazel subcommand. Explicit task or launch `startupArgs` overrides this list. |
 | `pesto.bazel.buildArgs` | `string[]` | `[]` | `resource` | Extra flags passed to `bazel build` tasks. |
 | `pesto.bazel.testArgs` | `string[]` | `[]` | `resource` | Extra flags passed to `bazel test` tasks. |
 | `pesto.bazel.runArgs` | `string[]` | `[]` | `resource` | Extra flags passed to `bazel run` tasks. |
@@ -78,8 +78,33 @@ Default editor indentation for `[starlark]` is set to 4 spaces.
 | `pesto.bazelModTidy` | Pesto: Tidy Bazel Module (`bazel mod tidy`) |
 | `pesto.bazelFetch` | Pesto: Fetch External Repositories (`bazel fetch`) |
 | `pesto.copyLabel` | Pesto: Copy Bazel Label |
+| `pesto.searchTargets` | Pesto: Search Bazel Targets |
+| `pesto.explainLabel` | Pesto: Why Is This Label Unresolved? |
+| `pesto.openResolvedRepository` | Pesto: Open Resolved Repository |
+| `pesto.showInferredType` | Pesto: Show Inferred Type |
+| `pesto.debugTargetAtCursor` | Pesto: Debug Target at Cursor |
 | `pesto.refreshTargets` | Pesto: Refresh Bazel Targets |
 | `pesto.runCheck` | Pesto: Run Pesto Check |
+
+## Finding targets and inspecting labels
+
+Expand **Bazel Targets** in Explorer. In a multi-root workspace, select a
+folder and, where applicable, a nested Bazel repository. Expand a package to
+request its targets or **More…** for the next page. Use the search icon to
+filter by target label across packages. Submit an empty search to clear it.
+Hover a target to see whether Bazel confirmed it or it comes from source
+alone. Only targets with a source location open a definition. A partial
+index means a missing result is inconclusive.
+
+Place the cursor on a label and use **Why Is This Label Unresolved?** for the
+server's explanation or **Open Resolved Repository** to reveal its directory
+in the system file manager. **Show Inferred Type** uses the expression under
+the cursor. **Debug Target at Cursor** only launches for an indexed target declaration or label reference. **Debug Bazel Target (Starlark)** also accepts a label manually.
+
+These features require a server advertising the Pesto workspace index.
+Older servers retain standard LSP support and explicit task labels. They
+may need upgrading before configuring `pesto.bazel.startupArgs`. Restricted
+Mode provides syntax highlighting and language configuration only.
 
 ## Debugging & Tasks
 
@@ -144,6 +169,13 @@ With Bazel:
 ```sh
 bazelisk build //editors/code/...
 bazelisk test //editors/code/...
+```
+
+On macOS, run the grammar snapshots with the tokenizer bundled in VS Code
+from the extension directory.
+
+```sh
+ELECTRON_RUN_AS_NODE=1 '/Applications/Visual Studio Code.app/Contents/MacOS/Code' test/grammar.test.mjs
 ```
 
 ## License

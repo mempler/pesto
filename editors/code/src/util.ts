@@ -68,8 +68,10 @@ export function readPestoConfig(scope?: vscode.ConfigurationScope): PestoConfig 
   const traceServer: ServerTraceLevel =
     traceRaw === 'messages' || traceRaw === 'verbose' ? traceRaw : 'off';
 
+  const startupArgs = cfg.get<string[]>('bazel.startupArgs', []);
   return {
     server: {
+      bazelStartupArgs: startupArgs,
       serverPath: cfg.get<string>('serverPath'),
       bazelPath: cfg.get<string>('bazelPath'),
       buildifierPath: cfg.get<string>('buildifierPath'),
@@ -92,7 +94,7 @@ export function readPestoConfig(scope?: vscode.ConfigurationScope): PestoConfig 
       stubPaths: cfg.get<string[]>('stubPaths', []),
     },
     bazel: {
-      startupArgs: cfg.get<string[]>('bazel.startupArgs', []),
+      startupArgs,
       buildArgs: cfg.get<string[]>('bazel.buildArgs', []),
       testArgs: cfg.get<string[]>('bazel.testArgs', []),
       runArgs: cfg.get<string[]>('bazel.runArgs', []),
@@ -113,9 +115,16 @@ export interface CommandOrigin {
 export async function resolveCommandOrigin(arg?: unknown): Promise<CommandOrigin | undefined> {
   let uri: vscode.Uri | undefined;
   let scope: vscode.Uri | undefined;
+  let bazelRoot: vscode.Uri | undefined;
   if (arg instanceof vscode.Uri) {
     uri = arg;
   } else if (arg && typeof arg === 'object') {
+    if ('bazelRoot' in arg) {
+      if (!(arg.bazelRoot instanceof vscode.Uri) || arg.bazelRoot.scheme !== 'file') {
+        return undefined;
+      }
+      bazelRoot = arg.bazelRoot;
+    }
     if ('buildFileUri' in arg) {
       if (!(arg.buildFileUri instanceof vscode.Uri)) {
         return undefined;
@@ -157,6 +166,15 @@ export async function resolveCommandOrigin(arg?: unknown): Promise<CommandOrigin
     return undefined;
   }
   const root = await findNearestBazelRoot((uri ?? folder.uri).fsPath) ?? folder.uri.fsPath;
+  if (bazelRoot && bazelRoot.fsPath !== root) {
+    // A nested repository is executable only if it is still an actual
+    // Bazel root inside this folder. Never take cwd directly from the server.
+    if (vscode.workspace.getWorkspaceFolder(bazelRoot)?.uri.toString() !== folder.uri.toString() ||
+        await findNearestBazelRoot(bazelRoot.fsPath) !== bazelRoot.fsPath) {
+      return undefined;
+    }
+    return { folder, root: bazelRoot.fsPath, uri };
+  }
   return { folder, root, uri };
 }
 

@@ -22,6 +22,20 @@ async function updateHasBazelWorkspaceContext(): Promise<void> {
 export async function activate(extensionContext: vscode.ExtensionContext): Promise<void> {
   const log = vscode.window.createOutputChannel('Pesto', { log: true });
   const status = new StatusController();
+  extensionContext.subscriptions.push(log, status);
+  if (!vscode.workspace.isTrusted) {
+    status.setUntrusted();
+    extensionContext.subscriptions.push(vscode.workspace.onDidGrantWorkspaceTrust(() => {
+      void activateTrusted(extensionContext, log, status);
+    }));
+    return;
+  }
+  await activateTrusted(extensionContext, log, status);
+}
+
+async function activateTrusted(
+  extensionContext: vscode.ExtensionContext, log: vscode.LogOutputChannel, status: StatusController,
+): Promise<void> {
   const manager = new PestoClientManager(extensionContext, log, status);
   clientManager = manager;
 
@@ -30,9 +44,10 @@ export async function activate(extensionContext: vscode.ExtensionContext): Promi
   manager.setOnClientRunning(() => {
     builtinProvider.refreshOpenDocuments();
   });
-  const targetsProvider = new BazelTargetsProvider();
+  const targetsProvider = new BazelTargetsProvider(manager);
+  manager.setOnWorkspaceChanged(() => targetsProvider.scheduleRefresh());
   const taskProvider = new BazelTaskProvider();
-  const debugConfigProvider = new StarlarkDebugConfigurationProvider();
+  const debugConfigProvider = new StarlarkDebugConfigurationProvider(manager);
   const debugAdapterFactory = createDebugAdapterDescriptorFactory(
     extensionContext.extensionPath,
     log,
@@ -40,8 +55,6 @@ export async function activate(extensionContext: vscode.ExtensionContext): Promi
   );
 
   extensionContext.subscriptions.push(
-    log,
-    status,
     manager,
     inspectionProvider,
     builtinProvider,
@@ -60,11 +73,7 @@ export async function activate(extensionContext: vscode.ExtensionContext): Promi
     vscode.workspace.onDidChangeConfiguration((event) => {
       void manager.handleConfigChange(event);
     }),
-    vscode.workspace.onDidGrantWorkspaceTrust(() => {
-      log.info('Workspace trust granted; starting Pesto language server.');
-      void manager.restart();
-      targetsProvider.refresh();
-    }),
+    vscode.window.onDidChangeActiveTextEditor(() => manager.refreshStatus()),
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
       void updateHasBazelWorkspaceContext();
       targetsProvider.refresh();

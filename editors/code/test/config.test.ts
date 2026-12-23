@@ -161,3 +161,10 @@ describe('workspace access controls', () => {
       ['server', '--no_fetch', '--disable_bcr_network']);
   });
 });
+
+it('passes Bazel startup args as individual values to the server and checker', () => {
+  const cfg = { ...defaultServerConfig(), bazelStartupArgs: ['--batch', '--output_base=/a b'] };
+  const flags = ['--bazel_startup_arg=--batch', '--bazel_startup_arg=--output_base=/a b'];
+  assert.deepEqual(buildServerArgs(cfg), ['server', ...flags]);
+  assert.deepEqual(buildCheckArgs(cfg, ['.']), ['check', ...flags, '.']);
+});

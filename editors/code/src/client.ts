@@ -24,10 +24,11 @@ import {
   readPestoConfig,
   showNotification,
 } from './util.js';
+import { supportsWorkspaceIndex, WorkspaceStatus } from './workspaceIndex.js';
 import { BUILTIN_SCHEME } from './virtualDocs.js';
 
 const WATCHED_FILES_GLOB =
-  '**/{BUILD,BUILD.bazel,BUILD.*,*.BUILD,*.BUILD.bazel,MODULE.bazel,*.MODULE.bazel,MODULE.bazel.lock,REPO.bazel,VENDOR.bazel,WORKSPACE,WORKSPACE.bazel,WORKSPACE.bzlmod,*.bzl,*.scl,*.cquery,prelude_bazel,.bazelrc,*.bazelrc,.bazelrc.*,.bazeliskrc,*.bazeliskrc,.bazelversion}';
+  '**/{BUILD,BUILD.bazel,BUILD.*,*.BUILD,*.BUILD.bazel,MODULE.bazel,*.MODULE.bazel,MODULE.bazel.lock,REPO.bazel,VENDOR.bazel,WORKSPACE,WORKSPACE.bazel,WORKSPACE.bzlmod,*.bzl,*.scl,*.cquery,prelude_bazel,.bazelrc,*.bazelrc,.bazelrc.*,.bazeliskrc,*.bazeliskrc,.bazelversion,.bazelignore}';
 
 const MAX_CRASH_RESTARTS = 3;
 const CRASH_WINDOW_MS = 3 * 60 * 1000;
@@ -39,6 +40,9 @@ interface ManagedClient {
   binaryPath: string;
   binarySource: 'debug' | 'config' | 'bundled' | 'path';
   workspaceMode?: BazelWorkspaceMode;
+  root?: string;
+  localOnly: boolean;
+  status?: WorkspaceStatus;
   version?: string;
   disposables: vscode.Disposable[];
 }
@@ -59,7 +63,7 @@ class PestoErrorHandler implements ErrorHandler {
 
   constructor(
     private readonly log: vscode.LogOutputChannel,
-    private readonly status: StatusController,
+    private readonly reportCrash: (error?: string) => void,
     private readonly label: string,
   ) {}
 
@@ -82,13 +86,13 @@ class PestoErrorHandler implements ErrorHandler {
       this.log.warn(
         `[${this.label}] Pesto server exited unexpectedly (${this.crashTimestamps.length}/${MAX_CRASH_RESTARTS} in window); restarting.`,
       );
-      this.status.setRestarting();
+      this.reportCrash();
       return { action: CloseAction.Restart };
     }
 
     const detail = `Pesto server crashed ${MAX_CRASH_RESTARTS + 1} times in 3 minutes. Check output logs.`;
     this.log.error(`[${this.label}] ${detail}`);
-    this.status.setError(detail);
+    this.reportCrash(detail);
     return { action: CloseAction.DoNotRestart, message: detail };
   }
 }
@@ -96,7 +100,8 @@ class PestoErrorHandler implements ErrorHandler {
 export class PestoClientManager implements vscode.Disposable {
   private readonly clients = new Map<string, ManagedClient>();
   private restarting = false;
-  private primaryBinary: { path: string; source: 'debug' | 'config' | 'bundled' | 'path'; version?: string } | undefined;
+  private readonly errors = new Map<string, string>();
+  private onWorkspaceChanged?: () => void;
   private onClientRunningCallback: (() => void) | undefined;
 
   constructor(
@@ -109,28 +114,92 @@ export class PestoClientManager implements vscode.Disposable {
     this.onClientRunningCallback = callback;
   }
 
+  setOnWorkspaceChanged(callback: () => void): void {
+    this.onWorkspaceChanged = callback;
+  }
+
+  private keyFor(uri?: vscode.Uri): string {
+    if (uri?.scheme === 'file') {
+      const folder = vscode.workspace.getWorkspaceFolder(uri);
+      if (folder) {
+        return folder.uri.toString();
+      }
+      if (vscode.workspace.workspaceFolders?.length) {
+        return uri.toString();
+      }
+    }
+    return this.clients.keys().next().value ?? 'default';
+  }
+
+  private get selectedKey(): string {
+    return this.keyFor(vscode.window.activeTextEditor?.document.uri);
+  }
+
   get activeBinaryInfo() {
-    return this.primaryBinary;
+    const current = this.clients.get(this.selectedKey);
+    return current && { path: current.binaryPath, source: current.binarySource, version: current.version };
   }
 
   getClientForUri(uri?: vscode.Uri): LanguageClient | undefined {
-    if (this.clients.size === 0) {
-      return undefined;
+    const client = this.clients.get(this.keyFor(uri))?.client;
+    return client?.state === State.Running ? client : undefined;
+  }
+
+  statusFor(folder: vscode.WorkspaceFolder): WorkspaceStatus | undefined {
+    return this.clients.get(folder.uri.toString())?.status;
+  }
+
+  refreshStatus(): void {
+    const key = this.selectedKey;
+    const error = this.errors.get(key);
+    const current = this.clients.get(key);
+    if (error) {
+      this.status.setError(error);
+    } else if (current?.client.state === State.Running) {
+      this.status.setRunning(current.version, current.binarySource, current.workspaceMode,
+        current.root, current.status, current.localOnly);
+    } else if (current?.client.state === State.Starting) {
+      this.status.setStarting();
+    } else {
+      this.status.setStopped();
     }
-    const defaultClient = this.clients.get('default');
-    if (defaultClient) {
-      return defaultClient.client;
+  }
+
+  private updateWorkspace(managed: ManagedClient, update: WorkspaceStatus): void {
+    if (this.clients.get(managed.key) !== managed || managed.client.state !== State.Running ||
+        !supportsWorkspaceIndex(managed.client) || update.revision < (managed.status?.revision ?? 0)) {
+      return;
     }
-    if (uri) {
-      const folder = vscode.workspace.getWorkspaceFolder(uri);
-      if (folder) {
-        const match = this.clients.get(folder.uri.toString());
-        if (match) {
-          return match.client;
-        }
-      }
+    managed.status = update;
+    this.refreshStatus();
+    this.onWorkspaceChanged?.();
+  }
+
+  private async requestStatus(managed: ManagedClient): Promise<void> {
+    if (!supportsWorkspaceIndex(managed.client)) {
+      return;
     }
-    return this.clients.values().next().value?.client;
+    try {
+      const status = await managed.client.sendRequest<WorkspaceStatus>('pesto/workspaceStatus', {});
+      this.updateWorkspace(managed, status);
+    } catch (error) {
+      this.log.warn('Unable to request Pesto workspace status: ' + errorMessage(error));
+    }
+  }
+
+  async retryWorkspace(): Promise<void> {
+    const managed = this.clients.get(this.selectedKey);
+    if (!vscode.workspace.isTrusted || !managed || managed.localOnly ||
+        managed.client.state !== State.Running ||
+        !supportsWorkspaceIndex(managed.client)) {
+      return;
+    }
+    try {
+      await managed.client.sendRequest('pesto/retryWorkspace', {});
+      await this.requestStatus(managed);
+    } catch (error) {
+      await showNotification('warn', 'Workspace retry failed: ' + errorMessage(error), this.log);
+    }
   }
 
   async start(): Promise<void> {
@@ -145,7 +214,8 @@ export class PestoClientManager implements vscode.Disposable {
 
     if (bazelFolders.length <= 1) {
       const folder = bazelFolders[0] ?? vscode.workspace.workspaceFolders?.[0];
-      await this.startClient('default', folder, false, true);
+      await this.startClient(folder?.uri.toString() ?? 'default', folder,
+        (vscode.workspace.workspaceFolders?.length ?? 0) > 1, true);
     } else {
       for (const [index, folder] of bazelFolders.entries()) {
         await this.startClient(folder.uri.toString(), folder, true, index === 0);
@@ -156,6 +226,7 @@ export class PestoClientManager implements vscode.Disposable {
   async stop(): Promise<void> {
     const active = Array.from(this.clients.values());
     this.clients.clear();
+    this.errors.clear();
 
     await Promise.all(
       active.map(async (managed) => {
@@ -241,7 +312,8 @@ export class PestoClientManager implements vscode.Disposable {
   ): Promise<void> {
     const resolution = this.resolveBinary(folder);
     if (!resolution.found) {
-      this.status.setMissingBinary(resolution.reason);
+      this.errors.set(key, resolution.reason);
+      this.refreshStatus();
       const choice = await showNotification('error', resolution.reason, this.log, 'Open Output');
       if (choice === 'Open Output') {
         this.log.show(true);
@@ -263,7 +335,8 @@ export class PestoClientManager implements vscode.Disposable {
     };
 
     const watcher = vscode.workspace.createFileSystemWatcher(
-      folder ? new vscode.RelativePattern(folder, WATCHED_FILES_GLOB) : WATCHED_FILES_GLOB,
+      // The server also indexes siblings of a VS Code subfolder.
+      root ? new vscode.RelativePattern(root, WATCHED_FILES_GLOB) : WATCHED_FILES_GLOB,
     );
     const documentSelector: LanguageClientOptions['documentSelector'] =
       scopedSelector && folder
@@ -287,9 +360,17 @@ export class PestoClientManager implements vscode.Disposable {
       middleware: { provideCodeLenses },
       outputChannel: this.log,
       traceOutputChannel: this.log,
-      errorHandler: new PestoErrorHandler(this.log, this.status, label),
+      errorHandler: new PestoErrorHandler(this.log, (error) => {
+        if (error) {
+          this.errors.set(key, error);
+          this.refreshStatus();
+        } else if (this.selectedKey === key) {
+          this.status.setRestarting();
+        }
+      }, label),
       initializationOptions: {
         builtinVirtualDocs: true,
+        workspaceIndex: true,
       },
       synchronize: {
         fileEvents: watcher,
@@ -306,20 +387,6 @@ export class PestoClientManager implements vscode.Disposable {
     const workspaceMode = root ? await detectWorkspaceMode(root) : undefined;
 
     const disposables: vscode.Disposable[] = [watcher];
-    disposables.push(
-      client.onDidChangeState((event) => {
-        if (event.newState === State.Starting) {
-          this.status.setStarting();
-        } else if (event.newState === State.Running) {
-          const info = this.clients.get(key);
-          this.status.setRunning(info?.version, info?.binarySource, info?.workspaceMode);
-          this.onClientRunningCallback?.();
-        } else if (event.newState === State.Stopped && !this.restarting) {
-          this.status.setStopped();
-        }
-      }),
-    );
-
     const managed: ManagedClient = {
       key,
       folder,
@@ -327,30 +394,50 @@ export class PestoClientManager implements vscode.Disposable {
       binaryPath: resolution.path,
       binarySource: resolution.source,
       workspaceMode,
+      root,
+      localOnly: config.server.localOnly,
       disposables,
     };
     this.clients.set(key, managed);
+    let started = false;
+    disposables.push(
+      client.onNotification('pesto/workspaceChanged', (status: WorkspaceStatus) => {
+        this.updateWorkspace(managed, status);
+      }),
+      client.onDidChangeState((event) => {
+        if (this.clients.get(key) !== managed) {
+          return;
+        }
+        if (event.newState === State.Running) {
+          managed.version = client.initializeResult?.serverInfo?.version;
+          this.onClientRunningCallback?.();
+          if (started) {
+            // The language client also restarts automatically after a crash.
+            queueMicrotask(() => void this.requestStatus(managed));
+          }
+        } else {
+          managed.status = undefined;
+        }
+        this.refreshStatus();
+        this.onWorkspaceChanged?.();
+      }),
+    );
 
     this.log.info(
-      `[${label}] Starting ${resolution.path} (${resolution.source}) with args: ${args.join(' ')}`,
+      `[${label}] Starting ${resolution.path} (${resolution.source})`,
     );
 
     try {
       await client.setTrace(toLspTrace(config.traceServer));
       await client.start();
-      const version = await queryBinaryVersion(resolution.path);
-      managed.version = version;
-      if (!this.primaryBinary || key === 'default') {
-        this.primaryBinary = {
-          path: resolution.path,
-          source: resolution.source,
-          version,
-        };
-      }
-      this.status.setRunning(version, resolution.source, workspaceMode);
+      started = true;
+      await this.requestStatus(managed);
+      managed.version ??= await queryBinaryVersion(resolution.path);
+      this.refreshStatus();
     } catch (err) {
       const msg = `Failed to start Pesto language server: ${errorMessage(err)}`;
-      this.status.setError(msg);
+      this.errors.set(key, msg);
+      this.refreshStatus();
       await showNotification('error', msg, this.log);
     }
   }

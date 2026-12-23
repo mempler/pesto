@@ -5,12 +5,10 @@ import {
   BAZEL_WORKSPACE_MARKERS,
   computeLabelForFile,
   computePackagePath,
-  findTargetAtLine,
   formatTargetLabel,
   isBazeliskrcFileName,
   isBazelrcFileName,
   isBuildFileName,
-  parseBuildFileTargets,
 } from '../src/bazel.js';
 
 describe('BAZEL_WORKSPACE_MARKERS', () => {
@@ -54,62 +52,6 @@ describe('isBazelrcFileName & isBazeliskrcFileName', () => {
     assert.equal(isBazeliskrcFileName('ci.bazeliskrc'), true);
     assert.equal(isBazeliskrcFileName('bazeliskrc'), false);
     assert.equal(isBazeliskrcFileName('.bazeliskrc.bak'), false);
-  });
-});
-
-describe('parseBuildFileTargets', () => {
-  it('only advertises complete literal target names', () => {
-    const targets = parseBuildFileTargets([
-      'cc_test(name = "abc" + "_test")',
-      'cc_test(name = "%s" % suffix)',
-      'cc_test(name = "abc" if flag else "xyz")',
-      'cc_test(name = "complete" # trailing comment',
-      '  , srcs = [])',
-      'cc_test(name = "unfinished',
-    ].join('\n'));
-    assert.deepEqual(targets.map((target) => target.name), ['complete']);
-  });
-
-  it('extracts top-level rules and ignores load/package/comments/nested calls', () => {
-    const content = [
-      'load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")',
-      '',
-      'package(default_visibility = ["//visibility:public"])',
-      '',
-      '# rust_library(name = "commented_out")',
-      'rust_library(',
-      '    name = "mylib",',
-      '    srcs = glob(["src/**/*.rs"]),',
-      '    deps = select({',
-      '        "//conditions:default": [],',
-      '    }),',
-      ')',
-      '',
-      'rust_test(',
-      "    name = 'mytest',",
-      '    crate = ":mylib",',
-      ')',
-      '',
-      'rust_binary(',
-      '    name = "mybin",',
-      '    deps = [":mylib"],',
-      ')',
-      '',
-      'test_suite(name = "all_tests", tests = [":mytest"])',
-      'exports_files(["README.md"])',
-    ].join('\n');
-
-    const targets = parseBuildFileTargets(content);
-    assert.deepEqual(targets, [
-      { name: 'mylib', ruleKind: 'rust_library', line: 5, endLine: 11, isTest: false, isBinary: false },
-      { name: 'mytest', ruleKind: 'rust_test', line: 13, endLine: 16, isTest: true, isBinary: false },
-      { name: 'mybin', ruleKind: 'rust_binary', line: 18, endLine: 21, isTest: false, isBinary: true },
-      { name: 'all_tests', ruleKind: 'test_suite', line: 23, endLine: 23, isTest: true, isBinary: false },
-    ]);
-
-    assert.equal(findTargetAtLine(targets, 7)?.name, 'mylib');
-    assert.equal(findTargetAtLine(targets, 14)?.name, 'mytest');
-    assert.equal(findTargetAtLine(targets, 12), undefined);
   });
 });
 
