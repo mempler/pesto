@@ -12,6 +12,7 @@ run_tests.mjs
 node_modules/**
 pnpm-lock.yaml
 pnpm-workspace.yaml
+scripts/**
 src/**
 test/**
 tsconfig.json

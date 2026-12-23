@@ -53,6 +53,8 @@
     }
   },
   "activationEvents": [
+    "onDebugInitialConfigurations",
+    "onDebugResolve:starlark",
     "workspaceContains:MODULE.bazel",
     "workspaceContains:WORKSPACE.bazel",
     "workspaceContains:WORKSPACE",
@@ -65,10 +67,10 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint src test",
     "build-tests": "tsc -p tsconfig.test.json",
-    "test:unit": "node --test dist-test/test/**/*.test.js",
+    "test:unit": "node run_tests.mjs && node --test test/package.test.mjs",
     "test": "pnpm run typecheck && pnpm run lint && pnpm run build-tests && pnpm run test:unit",
     "vscode:prepublish": "pnpm run typecheck && node esbuild.mjs --production",
-    "package": "vsce package --no-dependencies",
+    "package": "pnpm run typecheck && node scripts/package-vsix.mjs",
     "vsix": "bazelisk run -c opt //editors/code:copy_pesto && pnpm run package",
     "build-ext": "bazelisk run //editors/code",
     "build-lsp": "bazelisk run //editors/code:copy_pesto",
@@ -88,7 +90,7 @@
           "type": "string",
           "scope": "machine-overridable",
           "order": 1,
-          "markdownDescription": "Custom path to the `pesto` executable. Supports `${workspaceFolder}` and `~`. Leave empty to use the bundled binary or look up `pesto` on `PATH`."
+          "markdownDescription": "Custom path to the `pesto` executable. Relative paths start at the selected workspace folder. Supports `${workspaceFolder}` and `~`. Leave empty to use the bundled binary or look up `pesto` on `PATH`."
         },
         "pesto.bazelPath": {
           "type": "string",
@@ -753,13 +755,33 @@
               },
               "nobuild": {
                 "type": "boolean",
-                "default": false,
+                "default": true,
                 "description": "Pass --nobuild to stop after analysis."
               },
               "verboseLogging": {
                 "type": "boolean",
                 "default": false,
                 "description": "Pass --experimental_skylark_debug_verbose_logging."
+              },
+              "pathMappings": {
+                "type": "array",
+                "description": "Map editor source directories to the corresponding directories in the Bazel debug server.",
+                "items": {
+                  "type": "object",
+                  "required": ["localRoot", "remoteRoot"],
+                  "properties": {
+                    "localRoot": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Source directory as opened in VS Code, such as ${workspaceFolder}."
+                    },
+                    "remoteRoot": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Source directory as seen by Bazel."
+                    }
+                  }
+                }
               },
               "connectTimeoutMs": {
                 "type": "number",
@@ -779,6 +801,26 @@
                 "type": "number",
                 "default": 7300,
                 "description": "Port where Bazel's Starlark debug server is listening."
+              },
+              "pathMappings": {
+                "type": "array",
+                "description": "Map editor source directories to the corresponding directories in the Bazel debug server.",
+                "items": {
+                  "type": "object",
+                  "required": ["localRoot", "remoteRoot"],
+                  "properties": {
+                    "localRoot": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Source directory as opened in VS Code, such as ${workspaceFolder}."
+                    },
+                    "remoteRoot": {
+                      "type": "string",
+                      "minLength": 1,
+                      "description": "Source directory as seen by Bazel."
+                    }
+                  }
+                }
               },
               "connectTimeoutMs": {
                 "type": "number",

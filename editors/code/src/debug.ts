@@ -64,6 +64,9 @@ export class StarlarkDebugConfigurationProvider implements vscode.DebugConfigura
     folder: vscode.WorkspaceFolder | undefined,
     config: vscode.DebugConfiguration,
   ): Promise<vscode.DebugConfiguration | undefined> {
+    if (!vscode.workspace.isTrusted) {
+      return undefined;
+    }
     if (!config.type && !config.request && !config.name) {
       config.type = STARLARK_DEBUG_TYPE;
       config.name = 'Debug Bazel Starlark';

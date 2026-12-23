@@ -16,7 +16,7 @@ const bundle = buildSync({
       'export { registerCommands } from "./commands.ts";',
       'export { provideCodeLenses, BazelTaskProvider } from "./tasks.ts";',
       'export { BazelTargetsProvider } from "./targetsView.ts";',
-      'export { StarlarkDebugConfigurationProvider } from "./debug.ts";',
+      'export { StarlarkDebugConfigurationProvider, createDebugAdapterDescriptorFactory } from "./debug.ts";',
     ].join('\n'),
     resolveDir: path.resolve(__dirname, '../../src'),
   },
@@ -73,7 +73,7 @@ function host(active?: Uri, folders: Folder[] = [a.folder, b.folder]) {
   const revealed: Uri[] = [];
   const scans: string[] = [];
   const refreshes: number[] = [];
-  const settings = { startupArgs: [] as string[], input: undefined as string | undefined };
+  const settings = { serverPath: process.execPath, startupArgs: [] as string[], input: undefined as string | undefined };
   const capabilities = { pestoWorkspaceIndex: true };
   const status = {
     rootUri: new Uri(folders[0] === sub.folder ? sub.root : (folders[0] ?? a.folder).uri.fsPath).toString(),
@@ -99,6 +99,9 @@ function host(active?: Uri, folders: Folder[] = [a.folder, b.folder]) {
     }),
   };
   const api = {
+    DebugAdapterExecutable: class {
+      constructor(readonly command: string, readonly args: string[]) {}
+    },
     ThemeIcon: class {},
     RelativePattern: class {},
     EventEmitter: class { fire() { refreshes.push(1); } dispose() {} },
@@ -151,7 +154,7 @@ function host(active?: Uri, folders: Folder[] = [a.folder, b.folder]) {
             return settings.startupArgs;
           }
           if (key === 'serverPath') {
-            return process.execPath;
+            return settings.serverPath;
           }
           return key === 'bazelPath' ? '${workspaceFolder}/bazelw' : fallback;
         },
@@ -170,6 +173,9 @@ function host(active?: Uri, folders: Folder[] = [a.folder, b.folder]) {
       refresh(): void;
       scheduleRefresh(): void;
       dispose(): void;
+    };
+    createDebugAdapterDescriptorFactory(extension: string, log: unknown, status: unknown): {
+      createDebugAdapterDescriptor(session: unknown): Promise<{ command: string; args: string[] }>;
     };
     StarlarkDebugConfigurationProvider: new () => {
       resolveDebugConfiguration(folder: Folder, config: unknown): Promise<Record<string, unknown>>;
@@ -573,4 +579,55 @@ it('honors the opt-in preview setting for check in the selected folder', async (
   });
   await h.run('runCheck', sub.build);
   assert.ok(h.calls[0]?.args.includes('--preview_diagnostics'));
+});
+
+it('activates debug providers in folders without an open file or workspace marker', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../package.json'), 'utf8'));
+  assert.ok(pkg.activationEvents.includes('onDebugResolve:starlark'));
+  assert.ok(pkg.activationEvents.includes('onDebugInitialConfigurations'));
+});
+
+it('blocks launch and attach before reading untrusted settings, then accepts a trust grant', async () => {
+  const h = host(sub.build, [sub.folder]);
+  const provider = new h.StarlarkDebugConfigurationProvider();
+  const launch = { request: 'launch', targets: ['//:x'] };
+  const attach = { request: 'attach', host: '127.0.0.1', port: 7300 };
+  h.api.workspace.isTrusted = false;
+  for (const config of [attach, launch]) {
+    assert.equal(await provider.resolveDebugConfiguration(sub.folder, { ...config }), undefined);
+  }
+  await h.run('bazelDebug');
+  assert.equal(h.launches.length, 0);
+  h.api.workspace.isTrusted = true;
+  assert.deepEqual(await provider.resolveDebugConfiguration(sub.folder, { ...attach }), attach);
+  assert.equal((await provider.resolveDebugConfiguration(sub.folder, { ...launch })).cwd, sub.root);
+});
+
+it('resolves a relative debugger path against the selected folder and rechecks trust at spawn', async () => {
+  const h = host(a.build, [a.folder, sub.folder]);
+  const binary = path.join(sub.folder.uri.fsPath, 'bin with spaces', 'pesto.exe');
+  fs.mkdirSync(path.dirname(binary), { recursive: true });
+  fs.writeFileSync(binary, '', { mode: 0o755 });
+  h.settings.serverPath = 'bin with spaces/pesto.exe';
+  const factory = h.createDebugAdapterDescriptorFactory(temp, { info() {}, warn() {}, error() {} },
+    { setMissingBinary() {} });
+  const session = { workspaceFolder: sub.folder, configuration: { request: 'attach' } };
+  h.api.workspace.isTrusted = false;
+  await assert.rejects(factory.createDebugAdapterDescriptor(session), /trusting the workspace/);
+  h.api.workspace.isTrusted = true;
+  const adapter = await factory.createDebugAdapterDescriptor(session);
+  assert.equal(adapter.command, binary);
+  assert.equal(adapter.args[0], 'dap');
+});
+
+it('offers explicit source path mappings for both launch and attach', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../package.json'), 'utf8'));
+  const attributes = pkg.contributes.debuggers[0].configurationAttributes;
+  for (const request of ['launch', 'attach']) {
+    const mappings = attributes[request].properties.pathMappings;
+    assert.equal(mappings?.type, 'array');
+    assert.deepEqual(mappings.items.required, ['localRoot', 'remoteRoot']);
+    assert.equal(mappings.items.properties.localRoot.type, 'string');
+    assert.equal(mappings.items.properties.remoteRoot.type, 'string');
+  }
 });

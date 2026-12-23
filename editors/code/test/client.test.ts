@@ -11,6 +11,7 @@ import { buildSync } from 'esbuild';
 const bundle = buildSync({
   stdin: {
     contents: [
+      'export { activate, deactivate } from "./main.ts";',
       'export { PestoClientManager } from "./client.ts";',
       'export { StatusController } from "./status.ts";',
     ].join('\n'),
@@ -45,19 +46,46 @@ function host(t: TestContext) {
     fs.mkdirSync(root.uri.fsPath);
     fs.writeFileSync(path.join(root.uri.fsPath, 'MODULE.bazel'), '');
   }
-  const item = { text: '', detail: '', command: { command: '' } };
+  const item = { dispose() {}, text: '', detail: '', command: { command: '' } };
   const activeTextEditor = { document: { uri: folder.uri } };
   const stubPaths: string[] = [];
   const watchers: Watcher[] = [];
+  const ready = Promise.withResolvers<void>();
+  const registration = () => ({ dispose() {} });
+  const commands = new Set<string>();
+  const adapters: string[] = [];
+  let grant: (() => void) | undefined;
   const api = {
+    TreeItem: class {},
+    EventEmitter: class { fire() {} dispose() {} },
+    commands: {
+      executeCommand() {},
+      registerCommand(id: string) { commands.add(id); return registration(); },
+    },
+    debug: {
+      registerDebugConfigurationProvider: registration,
+      registerDebugAdapterDescriptorFactory(type: string) { adapters.push(type); return registration(); },
+    },
+    tasks: { registerTaskProvider: registration },
     RelativePattern: class {
       constructor(readonly root: string, readonly glob: string) {}
     },
-    window: { activeTextEditor, showErrorMessage: assert.fail },
+    window: {
+      activeTextEditor, showErrorMessage: assert.fail,
+      registerTreeDataProvider: registration,
+      onDidChangeActiveTextEditor: registration,
+      createOutputChannel: () => ({ info() {}, warn() {}, error() {}, dispose() {} }),
+    },
     Uri,
     languages: { createLanguageStatusItem: () => item },
     LanguageStatusSeverity: { Information: 0, Warning: 1, Error: 2 },
     workspace: {
+      onDidGrantWorkspaceTrust(handler: () => void) { grant = handler; return registration(); },
+      onDidChangeWorkspaceFolders: registration,
+      onDidChangeConfiguration: registration,
+      onDidChangeTextDocument: registration,
+      registerTextDocumentContentProvider: registration,
+      textDocuments: [],
       isTrusted: true, workspaceFolders: [folder, other],
       getWorkspaceFolder: (uri: Uri) => uri === folder.uri ? folder : other,
       getConfiguration: (_section: string, scope: unknown) => ({
@@ -101,6 +129,9 @@ function host(t: TestContext) {
     start() { this.onState?.({ newState: this.state }); }
     async sendRequest(method: string) {
       this.requests.push(method);
+      if (this.options.workspaceFolder === other && method === 'pesto/workspaceStatus') {
+        ready.resolve();
+      }
       return {
         revision: 1, rootUri: this.options.workspaceFolder.uri.toString(),
         repositories: [''], bazel: 'failed', index: 'partial', message: 'Bazel unavailable',
@@ -109,6 +140,8 @@ function host(t: TestContext) {
   }
   const clientApi = { LanguageClient: MockClient, State: { Running: 2 }, Trace: { Off: 0 } };
   interface ClientModule {
+    activate(context: unknown): Promise<void>;
+    deactivate(): Promise<void>;
     StatusController: new () => unknown;
     PestoClientManager: new (...args: unknown[]) => {
       start(): Promise<void>;
@@ -124,7 +157,11 @@ function host(t: TestContext) {
   const manager = new entry.exports.PestoClientManager(
     { extensionPath: __dirname }, { info() {}, warn() {}, error() {} }, new entry.exports.StatusController(),
   );
-  return { manager, api, clients, watchers, stubPaths, folder, other, activeTextEditor, item, temp };
+  return {
+    manager, api, clients, watchers, stubPaths, folder, other, activeTextEditor, item, temp,
+    extension: entry.exports, commands, adapters, ready: ready.promise,
+    grantTrust() { api.workspace.isTrusted = true; assert.ok(grant); grant(); },
+  };
 }
 
 it('negotiates the index per client and binds status and retries to the selected root', async (t) => {
@@ -200,4 +237,26 @@ it('watches configured stub files and directories only for their trusted client'
   assert.equal(count(path.join(temp, 'other.star')), 0);
   await manager.stop();
   assert.ok(watchers.every((w) => w.disposed));
+});
+
+it('starts clients and registers debugging only after the workspace grants trust', async (t) => {
+  const h = host(t);
+  const subscriptions: { dispose?(): void }[] = [];
+  h.api.workspace.isTrusted = false;
+  await h.extension.activate({ extensionPath: __dirname, subscriptions });
+  assert.equal(h.item.command.command, 'workbench.trust.manage');
+  assert.equal(h.clients.length, 0);
+  assert.equal(h.commands.size, 0);
+  assert.equal(h.adapters.length, 0);
+
+  h.grantTrust();
+  await h.ready;
+  assert.equal(h.clients.length, 2);
+  assert.ok(h.commands.has('pesto.bazelDebug'));
+  assert.deepEqual(h.adapters, ['starlark']);
+  await h.extension.deactivate();
+  assert.ok(h.watchers.every((watcher) => watcher.disposed));
+  for (const resource of subscriptions) {
+    resource.dispose?.();
+  }
 });

@@ -53,12 +53,30 @@ write_source_files(
     },
 )
 
-write_source_file(
+# write_source_file resolves out_file while loading the package, before
+# select() values are available. Keep the public target platform-aware.
+alias(
     name = "copy_pesto",
+    actual = select({
+        "@bazel_tools//src/conditions:windows": ":copy_pesto_windows",
+        "//conditions:default": ":copy_pesto_unix",
+    }),
+)
+
+write_source_file(
+    name = "copy_pesto_unix",
     diff_test = False,
     executable = True,
     in_file = "//crates/pesto",
     out_file = "bin/pesto",
+)
+
+write_source_file(
+    name = "copy_pesto_windows",
+    diff_test = False,
+    executable = True,
+    in_file = "//crates/pesto",
+    out_file = "bin/pesto.exe",
 )
 
 ts_project(

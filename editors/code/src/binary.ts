@@ -45,7 +45,7 @@ export function resolveServerBinary(options: ResolveServerBinaryOptions): Binary
   const platform = options.platform ?? process.platform;
   const homeDir = options.homeDir ?? os.homedir();
   const exeName = binaryFileName(platform);
-  const pathDelimiter = platform === 'win32' ? ';' : ':';
+  const paths = platform === 'win32' ? path.win32 : path.posix;
   const checkExecutable = options.isExecutable ?? defaultIsExecutable;
   const searchedPaths: string[] = [];
 
@@ -58,7 +58,19 @@ export function resolveServerBinary(options: ResolveServerBinaryOptions): Binary
   }
 
   if (options.isTrusted && options.configuredPath && options.configuredPath.trim().length > 0) {
-    const configured = expandPathVariables(options.configuredPath, options.workspaceFolder, homeDir);
+    let configured = expandPathVariables(options.configuredPath, options.workspaceFolder, homeDir);
+    // LSP, CLI tasks and the debug adapter can start with different working
+    // directories. Pin a relative override to the folder that supplied it.
+    if (!paths.isAbsolute(configured)) {
+      if (!options.workspaceFolder) {
+        return {
+          found: false,
+          searchedPaths,
+          reason: 'A relative pesto.serverPath requires an open workspace folder.',
+        };
+      }
+      configured = paths.resolve(options.workspaceFolder, configured);
+    }
     searchedPaths.push(configured);
     if (checkExecutable(configured)) {
       return { found: true, path: configured, source: 'config' };
@@ -70,7 +82,7 @@ export function resolveServerBinary(options: ResolveServerBinaryOptions): Binary
     };
   }
 
-  const bundledPath = path.join(options.extensionPath, 'bin', exeName);
+  const bundledPath = paths.join(options.extensionPath, 'bin', exeName);
   searchedPaths.push(bundledPath);
   if (checkExecutable(bundledPath)) {
     return { found: true, path: bundledPath, source: 'bundled' };
@@ -78,12 +90,12 @@ export function resolveServerBinary(options: ResolveServerBinaryOptions): Binary
 
   const rawEnvPath = options.envPath ?? process.env.PATH ?? '';
   if (rawEnvPath) {
-    for (const dir of rawEnvPath.split(pathDelimiter)) {
+    for (const dir of rawEnvPath.split(paths.delimiter)) {
       const trimmedDir = dir.trim();
       if (!trimmedDir) {
         continue;
       }
-      const candidate = path.join(trimmedDir, exeName);
+      const candidate = paths.join(trimmedDir, exeName);
       searchedPaths.push(candidate);
       if (checkExecutable(candidate)) {
         return { found: true, path: candidate, source: 'path' };

@@ -147,6 +147,28 @@ explicit `cwd` in a task or debug configuration overrides the default.
 }
 ```
 
+Launch starts Bazel in the selected workspace and defaults to analysis only. Use `nobuild: false` to run build actions as well. Attach connects to a server started separately, for example with `bazel build --experimental_skylark_debug --experimental_skylark_debug_server_port=7300 --nobuild //pkg:target`. Both modes require a trusted workspace.
+
+When Bazel sees a different source tree, supply `pathMappings` on either configuration. The longest matching root wins. For example, an attach configuration for a forwarded port can use
+
+```json
+{
+  "type": "starlark",
+  "request": "attach",
+  "name": "Attach to Bazel",
+  "host": "127.0.0.1",
+  "port": 7300,
+  "pathMappings": [
+    { "localRoot": "${workspaceFolder}", "remoteRoot": "/work/project" }
+  ]
+}
+```
+
+- Bazel acknowledges the entire breakpoint list. Pesto marks an individual breakpoint verified on its first hit. Only the last condition per source line applies. Hit counts and logpoints are unsupported.
+- **Continue** resumes all threads by default. A single-thread action leaves the other pauses intact. A new stop invalidates earlier frame and variable handles for that thread.
+- Evaluate targets the current top frame. Some Bazel versions report local names as undefined even when Variables lists them. Pesto can recover an unambiguous bare local. Compound expressions still depend on Bazel's evaluator.
+- Restart begins a fresh configuration. Attach reconnects to an independently available debug server. Stopping an attached session leaves the external process under its owner's control.
+
 ### `tasks.json` (Bazel Task)
 
 ```json
@@ -169,9 +191,41 @@ explicit `cwd` in a task or debug configuration overrides the default.
 pnpm install
 pnpm run compile   # bundle dist/main.js with esbuild
 pnpm run test      # typecheck, eslint, and Node unit tests
-pnpm run package   # build .vsix via vsce (--no-dependencies)
-pnpm run vsix      # build optimized pesto binary (-c opt) and create .vsix
+pnpm run vsix      # build optimized native Pesto and the matching VSIX
 ```
+
+### Packaging and rollback
+
+Run these commands from `editors/code` with Node 26 and pnpm 12.
+`pnpm run package` uses the existing native executable in `bin/`.
+Pass `--binary` to package a specific build and `--out` to select an output
+directory. The packager checks the binary format, architecture and CLI version,
+then bundles the extension in an empty staging directory. A mismatched host,
+target or CLI stops packaging.
+
+For example, to package a Cargo release build on Apple silicon and exercise
+the installed extension with an isolated VS Code profile, run
+
+```sh
+pnpm run package --target darwin-arm64 --binary ../../target/release/pesto --out ../../target/vsix
+version=$(node -p "require('./package.json').version")
+vsix="../../target/vsix/pesto-darwin-arm64-$version.vsix"
+python3 test/verify_vsix.py darwin-arm64 ../../target/release/pesto "$vsix"
+node test/installed.mjs "$vsix" "/Applications/Visual Studio Code.app/Contents/MacOS/Code"
+```
+
+The release workflow builds `linux-x64`, `linux-arm64`, `darwin-x64`,
+`darwin-arm64` and `win32-x64` on native runners. Each archive contains one
+`bin/pesto` (`bin/pesto.exe` on Windows). The release gate checks the archived
+bytes against the Bazel output, then runs installation, workspace trust, server
+path and debugger tests in the declared minimum and stable VS Code versions.
+
+Before upgrading, keep the last working package for your platform. Rebuilding
+the same version locally saves the previous archive with a `.previous-<timestamp>.vsix`
+suffix. Release tags keep earlier packages and each new release includes
+`SHA256SUMS`. To roll back, verify the saved package and run
+`code --install-extension /path/to/previous.vsix --force`, then reload the
+window. Clear `pesto.serverPath` if you want to use the restored bundled CLI.
 
 With Bazel:
 

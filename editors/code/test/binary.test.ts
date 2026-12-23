@@ -66,7 +66,7 @@ describe('resolveServerBinary', () => {
   });
 
   it('ignores configured path in untrusted workspace and falls back to bundled', () => {
-    const bundled = path.join('/ext', 'bin', 'pesto');
+    const bundled = path.posix.join('/ext', 'bin', 'pesto');
     const res = resolveServerBinary({
       extensionPath: '/ext',
       configuredPath: '/untrusted/pesto',
@@ -103,4 +103,29 @@ describe('resolveServerBinary', () => {
       assert.ok(res.path.endsWith('pesto.exe'));
     }
   });
+});
+
+it('selects the exact bundled Windows executable before PATH on any test host', () => {
+  const expected = String.raw`C:\Program Files\Pesto\bin\pesto.exe`;
+  const result = resolveServerBinary({
+    extensionPath: String.raw`C:\Program Files\Pesto`,
+    envPath: String.raw`D:\tools`,
+    isTrusted: true,
+    platform: 'win32',
+    isExecutable: (candidate) => candidate === expected || candidate.startsWith('D:'),
+  });
+  assert.deepEqual(result, { found: true, source: 'bundled', path: expected });
+});
+
+it('resolves relative custom paths in trusted folders and refuses ambiguous ones without a folder', () => {
+  const config = {
+    extensionPath: '/ext',
+    configuredPath: 'local tools/pesto',
+    isTrusted: true,
+    platform: 'linux' as const,
+    isExecutable: () => true,
+  };
+  assert.deepEqual(resolveServerBinary({ ...config, workspaceFolder: '/chosen' }),
+    { found: true, source: 'config', path: '/chosen/local tools/pesto' });
+  assert.equal(resolveServerBinary(config).found, false);
 });
