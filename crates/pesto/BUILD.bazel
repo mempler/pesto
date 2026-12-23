@@ -38,7 +38,8 @@ rust_test(
 
 rust_test(
     name = "workspace_io_test",
-    srcs = ["tests/workspace_io.rs"],
+    srcs = ["tests/workspace_io.rs"] + glob(["tests/workspace_io/**/*.rs"]),
+    crate_root = "tests/workspace_io.rs",
     data = [":pesto"],
     env = {"PESTO_BIN": "$(rootpath :pesto)"},
     lint_config = ":lints",

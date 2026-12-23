@@ -857,3 +857,34 @@ fn watched_build_refreshes_query_evidence_only_for_disk_contents() {
         c.shutdown();
     }
 }
+
+#[path = "workspace_io/explain.rs"]
+mod explain;
+#[path = "workspace_io/stubs.rs"]
+mod stubs;
+
+#[test]
+fn cli_preview_catches_fallthrough_without_changing_normal_check() {
+    let ws = Workspace::new("preview_fallthrough");
+    fs::write(
+        ws.0.join("sample.bzl"),
+        "def maybe(flag):\n    # type: (bool) -> int\n    if flag:\n        return 42\n",
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        ws.command("check")
+            .arg("--local_only")
+            .args(extra)
+            .arg("sample.bzl")
+            .output()
+            .unwrap()
+    };
+    let normal = run(&[]);
+    assert!(normal.status.success(), "{normal:?}");
+    let preview = run(&["--preview_diagnostics"]);
+    let messages = String::from_utf8_lossy(&preview.stdout);
+    assert!(
+        messages.contains("None") && messages.contains("int"),
+        "{preview:?}"
+    );
+}
