@@ -25,12 +25,12 @@
           "name": "constant.character.format.placeholder.bazeliskrc"
         },
         {
-          "match": "\\b(?:true|false|yes|no|on|off|1|0)\\b",
-          "name": "constant.language.boolean.bazeliskrc"
-        },
-        {
           "match": "\\b(?:latest|last_green|last_rc|rolling|[0-9]+\\.x|[0-9]+\\.[0-9]+\\.[0-9]+(?:[A-Za-z0-9._+-]*)?)\\b",
           "name": "constant.numeric.version.bazeliskrc"
+        },
+        {
+          "match": "\\b(?:true|false|yes|no|on|off|1|0)\\b",
+          "name": "constant.language.boolean.bazeliskrc"
         },
         {
           "match": "https?://[^\\s%]+",

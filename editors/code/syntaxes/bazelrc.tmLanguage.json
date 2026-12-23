@@ -7,6 +7,7 @@
     { "include": "#import" },
     { "include": "#command" },
     { "include": "#starlark-flag" },
+    { "include": "#config" },
     { "include": "#long-flag" },
     { "include": "#short-flag" },
     { "include": "#string-double" },
@@ -34,15 +35,23 @@
       }
     },
     "starlark-flag": {
-      "match": "(--(?:no)?(?:@@|@|//)[^\\s=#]+)(?:(=)([^\\s#\"']*))?",
+      "match": "(--(?:no)?(?:@@|@|//)[^\\s=#]+)(?:(=)((?:[^\\s#\"'\\\\]|\\\\(?!$))*))?",
       "captures": {
         "1": { "name": "entity.name.tag.starlark-flag.bazelrc" },
         "2": { "name": "keyword.operator.assignment.bazelrc" },
         "3": { "name": "string.unquoted.value.bazelrc" }
       }
     },
+    "config": {
+      "match": "(--config)(?:(=)|[ \\t]+)([^\\s#\"'\\\\]+)",
+      "captures": {
+        "1": { "name": "variable.parameter.flag.bazelrc" },
+        "2": { "name": "keyword.operator.assignment.bazelrc" },
+        "3": { "name": "entity.name.type.config.bazelrc" }
+      }
+    },
     "long-flag": {
-      "match": "(--[A-Za-z_][A-Za-z0-9_-]*)(?:(=)([^\\s#\"']*))?",
+      "match": "(--[A-Za-z_][A-Za-z0-9_-]*)(?:(=)((?:[^\\s#\"'\\\\]|\\\\(?!$))*))?",
       "captures": {
         "1": { "name": "variable.parameter.flag.bazelrc" },
         "2": { "name": "keyword.operator.assignment.bazelrc" },
@@ -50,7 +59,7 @@
       }
     },
     "short-flag": {
-      "match": "(?<=\\s)(-[A-Za-z])(?:(=)([^\\s#\"']*))?",
+      "match": "(?<=\\s)(-[A-Za-z])(?:(=)((?:[^\\s#\"'\\\\]|\\\\(?!$))*))?",
       "captures": {
         "1": { "name": "variable.parameter.flag.short.bazelrc" },
         "2": { "name": "keyword.operator.assignment.bazelrc" },

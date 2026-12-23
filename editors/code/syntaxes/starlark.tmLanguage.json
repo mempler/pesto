@@ -27,6 +27,10 @@
                   "include": "#function-definition"
               },
               {
+                  "name": "entity.name.function.starlark",
+                  "match": "^[ \\t]*\\K[[:alpha:]_]\\w*(?=\\s*=\\s*(?:rule|macro|repository_rule|subrule)\\s*\\()"
+              },
+              {
                   "include": "#statement-keyword"
               },
               {
@@ -211,6 +215,9 @@
               },
               {
                   "include": "#parenthesized-expression"
+              },
+              {
+                  "include": "#load"
               },
               {
                   "include": "#function-call"
@@ -427,6 +434,9 @@
       "number": {
           "patterns": [
               {
+                  "include": "#number-float"
+              },
+              {
                   "include": "#number-decimal"
               },
               {
@@ -440,6 +450,10 @@
                   "match": "\\b[0-9]+\\w+"
               }
           ]
+      },
+      "number-float": {
+          "name": "constant.numeric.float.starlark",
+          "match": "(?<![\\w.])(?:(?:[0-9]+\\.[0-9]*|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+)(?!\\w)"
       },
       "number-decimal": {
           "name": "constant.numeric.decimal.starlark",
@@ -491,6 +505,9 @@
           },
           "patterns": [
               {
+                  "include": "#label"
+              },
+              {
                   "include": "#string-raw-content"
               }
           ]
@@ -513,6 +530,9 @@
               }
           },
           "patterns": [
+              {
+                  "include": "#label"
+              },
               {
                   "include": "#string-content"
               }
@@ -561,6 +581,10 @@
               }
           ]
       },
+      "label": {
+          "name": "constant.other.label.starlark",
+          "match": "(?<=['\"])(?:(?:@@?[\\w.+~-]*)?//(?:[\\w.+~/-]*:)?|:)[\\w.+~/-]+(?=['\"])"
+      },
       "string-content": {
           "patterns": [
               {
@@ -598,11 +622,11 @@
       },
       "string-escape-sequence": {
           "name": "constant.character.escape.starlark",
-          "match": "\\\\[\\\\\"'nrt]"
+          "match": "\\\\(?:[\\\\\"'abfnrtv]|[0-7]{1,3}|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})"
       },
       "string-illegal-escape-sequence": {
           "name": "invalid.illegal.character.escape.starlark",
-          "match": "\\\\[^\\\\\"'nrt]"
+          "match": "\\\\[^\\r\\n]"
       },
       "string-format-placeholder-percent": {
           "name": "constant.character.format.placeholder.other.starlark",
@@ -776,6 +800,42 @@
               }
           ]
       },
+      "load": {
+          "name": "meta.function-call.starlark",
+          "begin": "(?<!\\.)\\b(load)\\s*(\\()",
+          "beginCaptures": {
+              "1": {
+                  "name": "support.function.starlark"
+              },
+              "2": {
+                  "name": "punctuation.definition.arguments.begin.starlark"
+              }
+          },
+          "end": "(\\))",
+          "endCaptures": {
+              "1": {
+                  "name": "punctuation.definition.arguments.end.starlark"
+              }
+          },
+          "contentName": "meta.function-call.arguments.starlark",
+          "patterns": [
+              {
+                  "name": "variable.other.alias.starlark",
+                  "match": "\\b[[:alpha:]_]\\w*(?=\\s*=(?!=))"
+              },
+              {
+                  "name": "keyword.operator.assignment.starlark",
+                  "match": "="
+              },
+              {
+                  "name": "punctuation.separator.arguments.starlark",
+                  "match": ","
+              },
+              {
+                  "include": "#expression"
+              }
+          ]
+      },
       "function-call": {
           "name": "meta.function-call.starlark",
           "begin": "\\b(?=([[:alpha:]_]\\w*)\\s*(\\())",
@@ -919,6 +979,21 @@
           },
           "end": "($)",
           "patterns": [
+              {
+                  "begin": "\\G\\s*(type:)",
+                  "beginCaptures": {
+                      "1": {
+                          "name": "keyword.other.type-comment.starlark"
+                      }
+                  },
+                  "end": "$",
+                  "patterns": [
+                      {
+                          "name": "support.type.starlark",
+                          "match": "\\b[[:alpha:]_]\\w*\\b"
+                      }
+                  ]
+              },
               {
                   "include": "#code-tag"
               }
