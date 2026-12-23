@@ -7,88 +7,98 @@ on:
 
 jobs:
   build:
-    name: Build
-    runs-on: ${{ matrix.target.runs-on }}
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
     strategy:
+      fail-fast: false
       matrix:
-        target:
-          - name: linux-amd64
-            runs-on: ubuntu-latest
-          - name: linux-aarch64
-            runs-on: ubuntu-latest
-          - name: darwin-amd64
-            runs-on: macos-15-intel
-          - name: darwin-arm64
-            runs-on: macos-14
-      fail-fast: true
-
-    steps:
-      - uses: actions/checkout@v4
-      - name: Cache Bazel repository cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/bazel/repo
-          key: bazel-repo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'Cargo.lock', 'editors/code/pnpm-lock.yaml') }}
-          restore-keys: |
-            bazel-repo-${{ runner.os }}-${{ runner.arch }}-
-      - name: Cache Bazel disk cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/bazel/disk
-          key: bazel-disk-release-${{ matrix.target.name }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'Cargo.lock') }}-${{ github.sha }}
-          restore-keys: |
-            bazel-disk-release-${{ matrix.target.name }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'Cargo.lock') }}-
-            bazel-disk-release-${{ matrix.target.name }}-
-      - name: Prepare for build
-        run: |
-          mkdir -p "$HOME/.cache/bazel/disk" "$HOME/.cache/bazel/repo" editors/code/dist
-          echo "build:ci --disk_cache=$HOME/.cache/bazel/disk" >>.bazelrc
-          echo "build:ci --repository_cache=$HOME/.cache/bazel/repo" >>.bazelrc
-      - name: Build
-        run: bazel build --config=ci -c opt ${{ matrix.target.name == 'linux-aarch64' && '--platforms @zig_sdk//platform:linux_arm64' || '' }} //crates/pesto
-      - uses: actions/upload-artifact@v4
-        with:
-          name: pesto-${{ matrix.target.name }}
-          path: bazel-bin/crates/pesto/pesto
-
-  build-windows:
-    name: Build (Windows)
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Cache Bazel repository cache
-        uses: actions/cache@v4
-        with:
-          path: C:/b-cache/repo
-          key: bazel-repo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'Cargo.lock', 'editors/code/pnpm-lock.yaml') }}
-          restore-keys: |
-            bazel-repo-${{ runner.os }}-${{ runner.arch }}-
-      - name: Cache Bazel disk cache
-        uses: actions/cache@v4
-        with:
-          path: C:/b-cache/disk
-          key: bazel-disk-release-windows-amd64-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'Cargo.lock') }}-${{ github.sha }}
-          restore-keys: |
-            bazel-disk-release-windows-amd64-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'Cargo.lock') }}-
-            bazel-disk-release-windows-amd64-
-      - name: Prepare for build
-        run: |
-          mkdir -p C:/b-cache/disk C:/b-cache/repo editors/code/dist
-          echo "build:ci --disk_cache=C:/b-cache/disk" >>.bazelrc
-          echo "build:ci --repository_cache=C:/b-cache/repo" >>.bazelrc
-          echo "startup --output_user_root=C:/b" >>.bazelrc
-          echo "startup --windows_enable_symlinks" >>.bazelrc
+        include:
+          - { name: linux-amd64, platform: linux-x64, runner: ubuntu-24.04 }
+          - { name: linux-aarch64, platform: linux-arm64, runner: ubuntu-24.04-arm }
+          - { name: darwin-amd64, platform: darwin-x64, runner: macos-15-intel }
+          - { name: darwin-arm64, platform: darwin-arm64, runner: macos-15 }
+          - { name: windows-amd64, platform: win32-x64, runner: windows-latest }
+    permissions:
+      contents: read
+    defaults:
+      run:
         shell: bash
-      - name: Build
-        run: bazel build --config=ci -c opt //crates/pesto
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      BINARY: pesto${{ matrix.platform == 'win32-x64' && '.exe' || '' }}
+      CACHE_ROOT: ${{ matrix.platform == 'win32-x64' && 'C:/b-cache' || '~/.cache/bazel' }}
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - uses: pnpm/action-setup@v6
+        with:
+          version: "12.30.1"
+          package_json_file: editors/code/package.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Cache Bazel repository cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CACHE_ROOT }}/repo
+          key: bazel-repo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'Cargo.lock', 'editors/code/pnpm-lock.yaml') }}
+          restore-keys: |
+            bazel-repo-${{ runner.os }}-${{ runner.arch }}-
+      - name: Cache Bazel disk cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CACHE_ROOT }}/disk
+          key: bazel-disk-release-${{ matrix.name }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            bazel-disk-release-${{ matrix.name }}-${{ hashFiles('.bazelversion', 'MODULE.bazel.lock', 'Cargo.lock') }}-
+            bazel-disk-release-${{ matrix.name }}-
+      - name: Prepare for build
+        run: |
+          version=$(node -p "require('./editors/code/package.json').version")
+          test "$GITHUB_REF_NAME" = "v$version"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            echo "startup --output_user_root=C:/b" >>.bazelrc
+            echo "startup --windows_enable_symlinks" >>.bazelrc
+          else
+            CACHE_ROOT="$HOME/.cache/bazel"
+          fi
+          mkdir -p "$CACHE_ROOT/disk" "$CACHE_ROOT/repo" editors/code/dist
+          echo "build:ci --disk_cache=$CACHE_ROOT/disk" >>.bazelrc
+          echo "build:ci --repository_cache=$CACHE_ROOT/repo" >>.bazelrc
+          pnpm --dir editors/code install --frozen-lockfile
+      - name: Build native CLI and VSIX
+        run: |
+          MSYS_NO_PATHCONV=1 node editors/code/node_modules/@bazel/bazelisk/bazelisk.js build --config=ci -c opt //crates/pesto
+          # --config=ci restores bazel-bin on all native runners.
+          test -f "bazel-bin/crates/pesto/$BINARY"
+          mkdir package
+          cp "bazel-bin/crates/pesto/$BINARY" package/
+          pnpm --dir editors/code run typecheck
+          node --test editors/code/test/package.test.mjs
+          node editors/code/scripts/package-vsix.mjs --target "$PLATFORM" --binary "package/$BINARY" --out package
+          python editors/code/test/verify_vsix.py "$PLATFORM" "bazel-bin/crates/pesto/$BINARY" package/*.vsix
+      - name: Install headless display
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth libgtk-3-0t64 libasound2t64 libnss3 libgbm1
+      - name: Install and exercise the VSIX in minimum and stable VS Code
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pesto-tools" --no-save --ignore-scripts --no-audit @vscode/test-electron@2.5.2
+          node editors/code/test/release.mjs package/*.vsix
       - uses: actions/upload-artifact@v4
         with:
-          name: pesto-windows-amd64
-          path: bazel-bin/crates/pesto/pesto.exe
+          name: pesto-${{ matrix.name }}
+          path: package/
+          if-no-files-found: error
 
   release:
     name: Release
-    needs: [build, build-windows]
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -107,6 +117,8 @@ jobs:
           mv artifacts/pesto-darwin-arm64/pesto release/pesto-darwin-arm64
           mv artifacts/pesto-windows-amd64/pesto.exe release/pesto-windows-amd64.exe
           chmod +x release/pesto-*
+          cp artifacts/*/*.vsix release/
+          test "$(find release -name '*.vsix' | wc -l)" -eq 5
 
           # Also create archives for usage by installation methods like Homebrew.
           # Eventually, we'll remove the non-zipped binaries above.
@@ -116,10 +128,12 @@ jobs:
           cp pesto-darwin-amd64 pesto && tar -czvf pesto-darwin-amd64.tar.gz pesto && rm pesto
           cp pesto-darwin-arm64 pesto && tar -czvf pesto-darwin-arm64.tar.gz pesto && rm pesto
           cp pesto-windows-amd64.exe pesto.exe && zip pesto-windows-amd64.zip pesto.exe && rm pesto.exe
+          sha256sum * >SHA256SUMS
       - name: Show release artifacts
         run: find release
       - name: Create release
         run: |
-          gh release create ${{ github.ref_name }} release/*
+          # Earlier release assets remain available for rollback.
+          gh release create "$GITHUB_REF_NAME" --verify-tag release/*
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

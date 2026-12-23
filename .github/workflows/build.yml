@@ -38,6 +38,17 @@ jobs:
         run: bazel build --config=ci //...
       - name: Run tests
         run: bazel test --config=ci --build_tests_only //...
+      - name: Debug a Starlark rule with Bazel
+        run: |
+          # --config=ci restores bazel-bin. The generated fixture has no .bazelversion.
+          test -x bazel-bin/crates/pesto/pesto
+          USE_BAZEL_VERSION="$(cat .bazelversion)" python3 crates/pesto/tests/debug_smoke.py bazel-bin/crates/pesto/pesto
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - name: Test native VSIX platform checks
+        run: node --test editors/code/test/package.test.mjs
 
   build-windows:
     runs-on: windows-latest

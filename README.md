@@ -172,6 +172,24 @@ def _impl(ctx):
 
 For rule implementations defined with `rule(implementation = _impl, attrs = { ... })`, `ctx.attr` attributes are inferred automatically unless `--disable_infer_ctx_attributes` is set.
 
+## Debugging Starlark
+
+`pesto dap` uses stdio by default. `pesto dap --port 4711` serves one DAP client over loopback. The editor connection and the Bazel debug server use separate ports. In VS Code, choose **Debug Bazel Target (Starlark)** or configure [launch or attach](editors/code/README.md#launchjson-starlark-dap).
+
+Breakpoints stay unverified until Bazel reports a hit. Stack, scope and variable handles last through paging and expire when their thread resumes, stops again or the target changes. Evaluate requires a current top frame. Bazel exposes only the selected thread's current environment and can reject expressions involving local variables. Pesto can still display a matching bare local from that frame when Bazel reports it as undefined.
+
+### Testing the adapter
+
+The Rust suite exercises DAP framing over loopback against a protobuf peer. The Python smoke test creates a temporary module and uses an installed Bazel to launch a real analysis-only debug build, set a conditional breakpoint, inspect the frame, evaluate a local, step and resume.
+
+```sh
+cargo test --locked -p pesto --bin pesto dap::
+cargo build --locked --release --bin pesto
+python3 crates/pesto/tests/debug_smoke.py target/release/pesto
+```
+
+For an offline fixture, add `--offline --platforms /absolute/path/to/platforms` with a local copy of `@platforms`. To exercise a separate Bazel process, start its Starlark debug server and pass `--attach-port`, `--workspace`, `--target`, `--source`, `--line` and `--expression`. Pick a line that will run in that build. The harness requires a real stop and a clean exit for builds it launches.
+
 ## Development
 
 ### Prerequisites
