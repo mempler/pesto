@@ -89,7 +89,7 @@ where
             .analysis_snapshot
             .virtual_document(virtual_path)
             .ok()??;
-        let uri = if snapshot.config.supports_virtual_builtins {
+        let uri = if snapshot.config.client.virtual_builtins {
             convert::virtual_url_from_path(virtual_path)?
         } else {
             let path = snapshot.materialize_virtual_builtin(virtual_path, &content)?;
@@ -199,7 +199,7 @@ where
         Some(location_link)
     };
 
-    if snapshot.config.has_text_document_definition_link_support() {
+    if snapshot.config.client.definition_links {
         locations
             .filter_map(to_lsp_location_link)
             .collect::<Vec<_>>()

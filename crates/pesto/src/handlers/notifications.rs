@@ -94,7 +94,7 @@ pub(crate) fn did_save_text_document(
         return Ok(());
     }
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
-    if crate::stubs::matches_stub(&server.config.args.stub_paths, &path) {
+    if crate::stubs::matches_stub(&server.config.stub_paths, &path) {
         server.refresh_stubs();
     }
     let saved = server.document_manager.write().saved(&path);
@@ -126,20 +126,7 @@ fn configuration_saved(server: &mut Server, path: &std::path::PathBuf) {
         _ if is_module_bazel_path(path) => {}
         _ => return,
     }
-    server.reset_targets();
-    server.bazel_client.clear_repo_mappings();
-    server.loader.clear_repo_map_cache();
-    server.analysis.invalidate_type_inference();
-    server.reset_fetches();
-    let open_ids = server.document_manager.read().open_file_ids();
-    server.force_analysis_for_files.extend(open_ids);
-    if server.bazel_ready {
-        server.update_bazel_status();
-        server.spawn_repo_mapping_prefetch();
-        server.refresh_all_workspace_targets();
-    } else {
-        server.retry_bazel_init();
-    }
+    server.reload_module_configuration();
     let dm = server.document_manager.read();
     let file_id = dm.lookup_by_path_buf(path);
     let names = file_id
@@ -161,7 +148,7 @@ pub(crate) fn did_change_watched_files(
             continue;
         };
         // Explicit stub inputs can live outside the indexed workspace.
-        if crate::stubs::matches_stub(&server.config.args.stub_paths, &path) {
+        if crate::stubs::matches_stub(&server.config.stub_paths, &path) {
             refresh_stubs = true;
             if path
                 .extension()

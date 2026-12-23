@@ -55,7 +55,7 @@ impl Diagnostics {
 
     /// Check freshness at both handoffs. A close/reopen can reuse a version
     /// and dependencies can change while the editor's own version stays put.
-    pub(crate) fn publish(mut self, server: &Server) {
+    pub(crate) fn publish(mut self, server: &mut Server) {
         let file = self.document.file_id;
         if self.generation != server.generation
             || self
@@ -79,6 +79,7 @@ impl Diagnostics {
         }
 
         if let Some(uri) = server.document_manager.read().uri(file) {
+            server.analysis_debouncer.published(self.document);
             server.send_notification::<lsp_types::notification::PublishDiagnostics>(
                 lsp_types::PublishDiagnosticsParams {
                     uri,

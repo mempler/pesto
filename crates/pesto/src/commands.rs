@@ -26,3 +26,16 @@ pub(crate) struct InferenceOptions {
     #[clap(long = "disable_code_flow_analysis", default_value_t = false)]
     pub(crate) disable_code_flow_analysis: bool,
 }
+
+impl From<InferenceOptions> for pesto_ide::InferenceOptions {
+    fn from(options: InferenceOptions) -> Self {
+        // The legacy opt-in flags remain accepted. Both features now default
+        // to enabled, and an explicit disable takes precedence.
+        Self {
+            preview_diagnostics: options.preview_diagnostics,
+            infer_ctx_attributes: !options.disable_infer_ctx_attributes,
+            use_code_flow_analysis: !options.disable_code_flow_analysis,
+            ..Default::default()
+        }
+    }
+}

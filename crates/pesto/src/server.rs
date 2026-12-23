@@ -1,15 +1,11 @@
 use std::fs;
-use std::mem;
 use std::panic;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
-use std::time::Instant;
 
 use log::debug;
-use log::error;
 use lsp_server::Connection;
 use lsp_server::Outgoing;
 use lsp_server::RequestId;
@@ -25,93 +21,66 @@ use pesto_common::FileId;
 use pesto_ide::Analysis;
 use pesto_ide::AnalysisSnapshot;
 use pesto_ide::Change;
-use pesto_ide::InferenceOptions;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
 use crate::bazel::BazelContext;
 use crate::config::ServerConfig;
+use crate::config::Startup;
 use crate::debouncer::AnalysisDebouncer;
 use crate::dispatcher::RequestQueue;
 use crate::document::DefaultFileLoader;
 use crate::document::DocumentChangeKind;
 use crate::document::DocumentManager;
 use crate::document::PathInterner;
-use crate::event_loop::RefreshAllWorkspaceTargetsProgress;
 use crate::event_loop::Task;
 use crate::task_pool::TaskPool;
 use crate::task_pool::TaskPoolHandle;
 
-pub(crate) const TARGETS_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
-
 mod index;
+mod lifecycle;
+mod progress;
+mod registry;
 mod repositories;
 mod targets;
+
 pub(crate) use index::IndexedFiles;
-
-mod registry;
+use lifecycle::BazelState;
+use lifecycle::Refresh;
 pub(crate) use registry::BcrModuleRegistry;
-
-/// One outstanding operation and at most one trailing refresh. Ignore results
-/// superseded by newer configuration instead of publishing stale data.
-#[derive(Default)]
-pub(crate) enum Refresh {
-    #[default]
-    Idle,
-    Running,
-    Dirty,
-}
-
-impl Refresh {
-    fn start(&mut self) -> bool {
-        if matches!(self, Self::Idle) {
-            *self = Self::Running;
-            true
-        } else {
-            *self = Self::Dirty;
-            false
-        }
-    }
-
-    pub(crate) fn needs_retry(&mut self) -> bool {
-        matches!(mem::take(self), Self::Dirty)
-    }
-}
 
 pub(crate) struct Server {
     pub(crate) config: Arc<ServerConfig>,
     pub(crate) connection: Connection,
-    pub(crate) outgoing: Outgoing<()>,
+    outgoing: Outgoing<()>,
     pub(crate) pending: FxHashMap<RequestId, Arc<AtomicBool>>,
     pub(crate) generation: u64,
     index: index::Index,
     target_queries: targets::TargetQueries,
     pub(crate) workspace: index::WorkspaceState,
     pub(crate) task_pool_handle: TaskPoolHandle<Task>,
-    pub(crate) bg_task_pool: TaskPool<Task>,
+    bg_task_pool: TaskPool<Task>,
     pub(crate) buildifier: crate::buildifier::BuildifierSupervisor,
     pub(crate) document_manager: Arc<RwLock<DocumentManager>>,
     pub(crate) analysis: Analysis,
     pub(crate) analysis_debouncer: AnalysisDebouncer,
     pub(crate) requests: RequestQueue,
-    pub(crate) bazel_client: Arc<dyn BazelClient>,
+    bazel_client: Arc<dyn BazelClient>,
     pub(crate) registry: Arc<BcrModuleRegistry>,
     pub(crate) loader: Arc<DefaultFileLoader>,
     repos: repositories::Fetches,
     pub(crate) force_analysis_for_files: FxHashSet<FileId>,
-    pub(crate) is_refreshing_all_workspace_targets: bool,
-    pub(crate) last_targets_refresh: Option<Instant>,
-    pub(crate) targets_refresh_pending: bool,
-    pub(crate) bazel_ready: bool,
-    pub(crate) initializing: Refresh,
-    pub(crate) refreshing_flags: Refresh,
-    pub(crate) refreshing_stubs: Refresh,
-    pub(crate) bzlmod_enabled: bool,
+    bazel: BazelState,
+    refreshing_flags: Refresh,
+    refreshing_stubs: Refresh,
     pub(crate) virtual_builtin_cache_dir: Arc<Path>,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
+        for (_, pending) in self.pending.drain() {
+            pending.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         debug!("inference {}", self.analysis.inference_stats());
         self.bazel_client.shutdown();
         self.registry.client.shutdown();
@@ -188,22 +157,22 @@ impl ServerSnapshot {
 }
 
 impl Server {
-    pub(crate) fn new(connection: Connection, config: ServerConfig) -> anyhow::Result<Self> {
+    pub(crate) fn new(connection: Connection, startup: Startup) -> anyhow::Result<Self> {
+        let config = startup.config;
         // Establish local identity and navigation without waiting for any subprocess.
-        let local = BazelContext::local(config.root.clone().unwrap_or(std::env::current_dir()?))?;
-        let local_only = config.args.local_only;
-        let client = if local_only {
-            BazelCLI::local_only()
+        let local = BazelContext::local(match startup.root {
+            Some(path) => path,
+            None => std::env::current_dir()?,
+        })?;
+        let (client, bazel) = if startup.local_only {
+            (BazelCLI::local_only(), BazelState::LocalOnly)
         } else {
-            BazelCLI::with_working_dir(
-                config.args.bazel_path.as_deref().unwrap_or("bazel"),
-                &local.info.workspace,
-            )
-            .with_startup_args(&config.args.bazel_startup_args)
+            let client = BazelCLI::with_working_dir(&startup.bazel_path, &local.info.workspace)
+                .with_startup_args(&startup.bazel_startup_args);
+            (client, BazelState::Idle)
         };
-        let mut server =
-            Self::new_with_bazel_context(connection, config, Arc::new(client), local, true)?;
-        if local_only {
+        let mut server = Self::with_context(connection, config, Arc::new(client), local, bazel)?;
+        if startup.local_only {
             server.workspace_status(
                 "partial",
                 "Local-only mode. Bazel and registry network access are disabled.",
@@ -214,35 +183,34 @@ impl Server {
         Ok(server)
     }
 
-    pub(crate) fn workspace_status(&mut self, state: &str, detail: &str) {
-        state.clone_into(&mut self.workspace.bazel);
-        detail.clone_into(&mut self.workspace.message);
-        self.workspace.changed();
-        let root = self.registry.client.workspace();
-        self.send_notification::<lsp_types::notification::LogMessage>(
-            lsp_types::LogMessageParams {
-                typ: match state {
-                    "failed" => lsp_types::MessageType::ERROR,
-                    "partial" => lsp_types::MessageType::WARNING,
-                    _ => lsp_types::MessageType::INFO,
-                },
-                message: format!("[{}] Bazel {state}. {detail}", root.display()),
-            },
-        );
+    #[cfg(test)]
+    pub(crate) fn new_with_bazel_context(
+        connection: Connection,
+        config: ServerConfig,
+        client: Arc<dyn BazelClient>,
+        context: BazelContext,
+    ) -> anyhow::Result<Self> {
+        let bazel = BazelState::Ready {
+            bzlmod: context.bzlmod_enabled,
+        };
+        Self::with_context(connection, config, client, context, bazel)
     }
 
-    pub(crate) fn new_with_bazel_context(
+    fn with_context(
         connection: Connection,
         config: ServerConfig,
         bazel_client: Arc<dyn BazelClient>,
         bazel_cx: BazelContext,
-        start_local: bool,
+        bazel: BazelState,
     ) -> anyhow::Result<Self> {
-        // Create separate pools for interactive LSP requests and blocking background I/O.
+        // Even a small host needs one slot each for interactive reads,
+        // scans and diagnostics. Keep blocking I/O independent so a registry
+        // request and a workspace walk still leave room for Bazel to start.
         let (task_pool_sender, task_pool_receiver) = crossbeam_channel::unbounded();
-        let req_threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 8));
-        let task_pool = TaskPool::with_num_threads(task_pool_sender.clone(), req_threads)?;
-        let bg_task_pool = TaskPool::with_num_threads(task_pool_sender.clone(), 4)?;
+        let cores = std::thread::available_parallelism().map_or(4, usize::from);
+        let req_threads = cores.clamp(3, 8);
+        let task_pool = TaskPool::new(task_pool_sender.clone(), "cpu", req_threads)?;
+        let bg_task_pool = TaskPool::new(task_pool_sender.clone(), "io", cores.clamp(3, 4))?;
         let task_pool_handle = TaskPoolHandle::new(task_pool_receiver, task_pool);
 
         let path_interner = Arc::new(PathInterner::default());
@@ -256,19 +224,13 @@ impl Server {
             task_pool_sender.clone(),
             bazel_cx.bzlmod_enabled,
         ));
-        loader.enable_background_mappings(config.args.local_only || start_local);
-        let loader_copy = Arc::clone(&loader);
+        loader.enable_background_mappings(!bazel.ready());
         let mut analysis = Analysis::new(
-            loader_copy,
-            InferenceOptions {
-                preview_diagnostics: config.args.inference_options.preview_diagnostics,
-                infer_ctx_attributes: !config.args.inference_options.disable_infer_ctx_attributes,
-                use_code_flow_analysis: !config.args.inference_options.disable_code_flow_analysis,
-                ..Default::default()
-            },
+            Arc::<DefaultFileLoader>::clone(&loader),
+            config.inference.clone(),
         );
 
-        let builtins = crate::stubs::builtins_with_stubs(&config.args.stub_paths);
+        let builtins = crate::stubs::builtins_with_stubs(&config.stub_paths);
         analysis.set_builtin_defs(builtins, bazel_cx.rules);
         analysis.set_flag_catalog(bazel_cx.flag_catalog);
 
@@ -276,15 +238,10 @@ impl Server {
 
         let workspace = bazel_cx.info.workspace.clone();
         let bcr_client = Arc::new(match config.bcr_cache_dir.clone() {
-            Some(cache_dir) => BcrClient::with_cache_dir(
-                workspace.clone(),
-                cache_dir,
-                !config.args.disable_bcr_network && !config.args.local_only,
-            ),
-            None => BcrClient::new(
-                workspace.clone(),
-                !config.args.disable_bcr_network && !config.args.local_only,
-            ),
+            Some(cache_dir) => {
+                BcrClient::with_cache_dir(workspace.clone(), cache_dir, config.bcr_network)
+            }
+            None => BcrClient::new(workspace.clone(), config.bcr_network),
         });
         let registry = Arc::new(BcrModuleRegistry::new(
             bcr_client,
@@ -292,16 +249,14 @@ impl Server {
         ));
         analysis.set_module_registry(Arc::<BcrModuleRegistry>::clone(&registry));
 
-        let config_local_only = config.args.local_only;
-        let disable_workspace_indexing = config.args.disable_workspace_indexing;
-        let analysis_debounce_interval = config.args.analysis_debounce_interval;
+        let config = Arc::new(config);
         let document_manager = Arc::new(RwLock::new(DocumentManager::new(
             path_interner,
             bazel_cx.info.workspace,
             external_output_base.clone(),
         )));
         let mut server = Self {
-            config: Arc::new(config),
+            config: Arc::clone(&config),
             connection,
             outgoing: lsp_server::ReqQueue::<(), ()>::default().outgoing,
             pending: Default::default(),
@@ -317,45 +272,29 @@ impl Server {
             )?,
             document_manager,
             analysis,
-            analysis_debouncer: AnalysisDebouncer::new(Duration::from_millis(
-                analysis_debounce_interval,
-            )),
+            analysis_debouncer: AnalysisDebouncer::new(config.analysis_debounce),
             requests: RequestQueue::new(req_threads),
             bazel_client,
             registry,
             loader,
             repos: Default::default(),
             force_analysis_for_files: Default::default(),
-            is_refreshing_all_workspace_targets: false,
-            last_targets_refresh: None,
-            targets_refresh_pending: false,
-            bazel_ready: !start_local && !config_local_only,
-            initializing: Refresh::Idle,
+            bazel,
             refreshing_flags: Refresh::Idle,
             refreshing_stubs: Refresh::Idle,
-            bzlmod_enabled: bazel_cx.bzlmod_enabled,
             virtual_builtin_cache_dir: Arc::from(std::env::temp_dir().join("pesto-builtins")),
         };
 
-        if server.bzlmod_enabled && workspace.is_dir() {
-            let initial_modules = fs::read_to_string(workspace.join("MODULE.bazel"))
-                .map_or_default(|contents| extract_module_names_from_text(&contents));
-            server.registry.request(initial_modules, true);
-            server.spawn_repo_mapping_prefetch();
-        }
-
-        if !disable_workspace_indexing && workspace.is_dir() {
-            server.spawn_workspace_indexing(workspace, external_output_base);
-        }
-
-        if server.bazel_ready {
-            server.start_initial_target_query();
-        }
-
+        server.start_workspace_services(workspace, external_output_base);
         Ok(server)
     }
 
+    #[cfg(test)]
     pub(crate) fn snapshot(&self) -> ServerSnapshot {
+        self.snapshot_with(self.analysis.snapshot())
+    }
+
+    pub(crate) fn snapshot_with(&self, analysis_snapshot: AnalysisSnapshot) -> ServerSnapshot {
         ServerSnapshot {
             root: self.workspace.root.clone(),
             revision: self.workspace.revision,
@@ -363,10 +302,15 @@ impl Server {
             workspace_index_pending: !self.index.local_complete,
             open_versions: self.document_manager.read().open_versions(),
             config: Arc::clone(&self.config),
-            analysis_snapshot: self.analysis.snapshot(),
+            analysis_snapshot,
             document_manager: Arc::clone(&self.document_manager),
             virtual_builtin_cache_dir: Arc::clone(&self.virtual_builtin_cache_dir),
         }
+    }
+
+    fn recheck_open_files(&mut self) {
+        self.force_analysis_for_files
+            .extend(self.document_manager.read().open_file_ids());
     }
 
     pub(crate) fn process_changes(&mut self) -> Option<Vec<FileId>> {
@@ -378,15 +322,26 @@ impl Server {
             return None;
         }
 
-        // Imports are only part of the dependency graph. Prelude, mapping and
-        // rule schema changes can affect other open files as well.
+        // Start from open documents. After debounce, a worker can exclude
+        // published versions whose dependencies survived validation.
         self.generation += 1;
-        let files = document_manager.open_file_ids();
+        let mut files = document_manager.open_file_ids();
+        // The debouncer pops from the end. Check the latest edited buffer
+        // first while retaining every open importer in this generation.
+        if let Some((id, _)) = changes
+            .iter()
+            .rev()
+            .find(|(id, _)| document_manager.stamp(*id).is_some())
+            && let Some(index) = files.iter().position(|file| file == id)
+        {
+            let last = files.len() - 1;
+            files.swap(index, last);
+        }
         let mut prelude_file = None;
         for (file_id, change_kind) in &changes {
             // A new draft can arrive before the first local scan. Existing
             // files have their query evidence invalidated by Analysis.
-            if self.config.args.enable_label_completions
+            if self.config.query_targets
                 && matches!(change_kind, DocumentChangeKind::Create)
                 && document_manager.has_draft(*file_id)
                 && let Some(package) = targets::main_package(
@@ -446,155 +401,6 @@ impl Server {
 
     pub(crate) fn send(&self, message: lsp_server::Message) {
         let _ = self.connection.sender.send(message);
-    }
-
-    pub(crate) fn spawn_repo_mapping_prefetch(&self) {
-        if self.bzlmod_enabled && !self.config.args.local_only {
-            self.loader.request_root_mapping();
-        }
-    }
-
-    // A Bazel selector or rc edit can change the output base, semantics,
-    // repository names and builtin rules together. Keep the local index and
-    // unsaved documents alive while the normal initialization path runs.
-    pub(crate) fn reload_bazel_configuration(&mut self) {
-        if self.config.args.local_only {
-            return;
-        }
-        self.bazel_ready = false;
-        self.bzlmod_enabled = false;
-        self.targets_refresh_pending = false;
-        self.last_targets_refresh = None;
-        self.reset_targets();
-        self.reset_fetches();
-        self.loader.enable_background_mappings(true);
-        self.start_external_indexing();
-        self.bazel_client.clear_repo_mappings();
-        if matches!(self.refreshing_flags, Refresh::Running) {
-            self.refreshing_flags = Refresh::Dirty;
-        }
-        self.analysis
-            .set_flag_catalog(pesto_bazel::bazel_flags::FlagCatalog::empty());
-        self.analysis.set_rule_defs(Builtins::default());
-        self.force_analysis_for_files
-            .extend(self.document_manager.read().open_file_ids());
-        self.retry_bazel_init();
-    }
-
-    pub(crate) fn retry_bazel_init(&mut self) {
-        if self.config.args.local_only || self.bazel_ready || !self.initializing.start() {
-            return;
-        }
-        self.workspace_status(
-            "waiting",
-            "Loading workspace metadata. Local navigation is available.",
-        );
-        if self.config.has_work_done_progress_support() {
-            let token = lsp_types::NumberOrString::String("pesto/reinit".to_string());
-            self.send_request::<lsp_types::request::WorkDoneProgressCreate>(
-                lsp_types::WorkDoneProgressCreateParams {
-                    token: token.clone(),
-                },
-            );
-            self.send_notification::<lsp_types::notification::Progress>(
-                lsp_types::ProgressParams {
-                    token,
-                    value: lsp_types::ProgressParamsValue::WorkDone(
-                        lsp_types::WorkDoneProgress::Begin(lsp_types::WorkDoneProgressBegin {
-                            title: "Loading Bazel configuration".to_string(),
-                            ..Default::default()
-                        }),
-                    ),
-                },
-            );
-        }
-        let bazel_client = Arc::clone(&self.bazel_client);
-        self.bg_task_pool.spawn(move || {
-            let res =
-                BazelContext::new_without_flags(&*bazel_client).map_err(|err| err.to_string());
-            Task::BazelReinitialized(Box::new(res))
-        });
-    }
-
-    pub(crate) fn refresh_all_workspace_targets(&mut self) {
-        if !self.bazel_ready || !self.config.args.enable_label_completions {
-            return;
-        }
-        if self.is_refreshing_all_workspace_targets {
-            self.targets_refresh_pending = true;
-            return;
-        }
-        if self
-            .last_targets_refresh
-            .is_some_and(|t| t.elapsed() < TARGETS_REFRESH_COOLDOWN)
-        {
-            self.targets_refresh_pending = true;
-            return;
-        }
-
-        self.targets_refresh_pending = false;
-        self.last_targets_refresh = Some(Instant::now());
-        self.spawn_target_query();
-    }
-
-    pub(crate) fn start_initial_target_query(&mut self) {
-        if self.config.args.enable_label_completions {
-            self.last_targets_refresh = None;
-            if self.is_refreshing_all_workspace_targets {
-                self.targets_refresh_pending = true;
-                return;
-            }
-            self.spawn_target_query();
-        }
-    }
-
-    fn spawn_target_query(&mut self) {
-        let bazel_client = Arc::clone(&self.bazel_client);
-
-        let packages = self.target_queries.start();
-        self.is_refreshing_all_workspace_targets = true;
-        self.bg_task_pool.spawn_with_sender(move |sender| {
-            let _ = sender.send(Task::RefreshAllWorkspaceTargets(
-                RefreshAllWorkspaceTargetsProgress::Begin,
-            ));
-
-            let result = if packages.is_empty() {
-                bazel_client.query_all_workspace_targets()
-            } else {
-                bazel_client.query_package_targets(&packages)
-            };
-            let targets = match result {
-                Ok(targets) => Some(targets),
-                Err(err) => {
-                    error!("failed to query Bazel targets: {err}");
-                    None
-                }
-            };
-
-            let _ = sender.send(Task::RefreshAllWorkspaceTargets(
-                RefreshAllWorkspaceTargetsProgress::End(targets),
-            ));
-        });
-    }
-
-    pub(crate) fn refresh_stubs(&mut self) {
-        if !self.refreshing_stubs.start() {
-            return;
-        }
-        let paths = self.config.args.stub_paths.clone();
-        self.bg_task_pool
-            .spawn(move || Task::StubsRefreshed(crate::stubs::builtins_with_stubs(&paths)));
-    }
-
-    pub(crate) fn refresh_flag_catalog(&mut self) {
-        if !self.bazel_ready || !self.refreshing_flags.start() {
-            return;
-        }
-        let bazel_client = Arc::clone(&self.bazel_client);
-        self.bg_task_pool.spawn(move || {
-            let catalog = crate::bazel::fetch_flag_catalog(&*bazel_client);
-            Task::FlagCatalogRefreshed(catalog)
-        });
     }
 }
 
@@ -684,7 +490,7 @@ mod builtin_audit_tests {
             tx,
             true,
         ));
-        let mut analysis = Analysis::new(loader, InferenceOptions::default());
+        let mut analysis = Analysis::new(loader, pesto_ide::InferenceOptions::default());
         analysis.set_builtin_defs(load_bazel_builtins(), Builtins::default());
         let unresolved = analysis.audit_builtin_type_refs();
         assert!(

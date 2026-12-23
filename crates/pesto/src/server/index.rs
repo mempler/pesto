@@ -79,8 +79,7 @@ impl Server {
                 })
             });
         }
-        self.index.external_output_base =
-            (self.bzlmod_enabled && !self.config.args.local_only).then_some(external_output_base);
+        self.index.external_output_base = self.bazel.bzlmod().then_some(external_output_base);
         self.start_external_indexing();
     }
 
@@ -323,7 +322,7 @@ impl WorkspaceState {
 impl Server {
     pub(crate) fn index_status(&self) -> serde_json::Value {
         let w = &self.workspace;
-        let index = if self.config.args.disable_workspace_indexing {
+        let index = if !self.config.workspace_indexing {
             "disabled"
         } else if !self.index.finished || w.published != w.revision {
             "loading"
@@ -339,11 +338,15 @@ impl Server {
 
     pub(crate) fn schedule_index_status(&mut self) {
         let w = &mut self.workspace;
-        if !self.config.supports_workspace_index || w.summarizing || w.published == w.revision {
+        if !self.config.client.workspace_index || w.summarizing || w.published == w.revision {
             return;
         }
         w.summarizing = true;
-        let revision = w.revision;
+        self.requests.queue_index_summary();
+    }
+
+    pub(crate) fn start_index_summary(&self) {
+        let revision = self.workspace.revision;
         let snapshot = self.analysis.snapshot();
         self.task_pool_handle.spawn(move || {
             let summary = snapshot.target_repositories().and_then(|repos| {
@@ -360,6 +363,7 @@ impl Server {
         revision: u64,
         summary: Option<(Vec<String>, bool)>,
     ) {
+        self.requests.completed_scan();
         let w = &mut self.workspace;
         w.summarizing = false;
         if revision != w.revision {

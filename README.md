@@ -226,7 +226,7 @@ pnpm --dir editors/code run compile
 
 For interactive extension debugging in VS Code, run `Run and Debug > Run Extension (Debug Build)`.
 
-See the [IDE development guide](crates/pesto_ide/README.md) for completions, navigation and edits, and the [inference design notes](crates/pesto_hir/INFERENCE.md) for caching, invalidation and cycle handling.
+The [server guide](crates/pesto/SERVER.md) covers startup, configuration, request handling and shutdown. See the [IDE development guide](crates/pesto_ide/README.md) for completions, navigation and edits, and the [inference design notes](crates/pesto_hir/INFERENCE.md) for caching, invalidation and cycle handling.
 
 ### Repository Layout
 

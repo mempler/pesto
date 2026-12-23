@@ -854,7 +854,7 @@ impl DefaultFileLoader {
                     {
                         self.request_fetch(from, canonical_repo);
                     }
-                    return Err(err.into());
+                    return Err(pesto_common::MissingModule::load_error(path, err));
                 }
             };
 
@@ -1583,10 +1583,12 @@ mod tests {
         let workspace = base.join("ws");
         fs::create_dir_all(&workspace).unwrap();
         fs::write(workspace.join("MODULE.bazel"), "").unwrap();
-        let mut config = crate::config::ServerConfig::default();
-        config.args.disable_bcr_network = true;
-        config.args.disable_workspace_indexing = true;
-        config.bcr_cache_dir = Some(base.join("bcr"));
+        let config = crate::config::ServerConfig {
+            bcr_network: false,
+            workspace_indexing: false,
+            bcr_cache_dir: Some(base.join("bcr")),
+            ..Default::default()
+        };
         let (_client, connection) = lsp_server::Connection::memory();
         let server = crate::server::Server::new_with_bazel_context(
             connection,
@@ -1600,7 +1602,6 @@ mod tests {
                 },
                 ..Default::default()
             },
-            false,
         )
         .unwrap();
         // Simulate a newly configured Bzlmod workspace without startup prefetch.
@@ -1608,6 +1609,208 @@ mod tests {
             .loader
             .update_workspace_info(workspace, None, base.join("out/external"), true);
         server
+    }
+
+    fn interning_fixture(name: &str) -> (PathBuf, crate::server::Server, FileId) {
+        let base = make_temp_dir(name).canonicalize().unwrap();
+        let mut server = offline_server(&base, Arc::new(NestedMockBazelClient));
+        fs::create_dir_all(base.join("ws/pkg")).unwrap();
+        let main = base.join("ws/BUILD.bazel");
+        server.document_manager.write().open(
+            main.clone(),
+            1,
+            "load('//pkg:defs.bzl', 'value')\nfilegroup(name = value, srcs = ['//pkg:dep'])\n"
+                .into(),
+        );
+        server.process_changes().unwrap();
+        let id = server.loader.interner.lookup_by_path_buf(&main).unwrap();
+        (base, server, id)
+    }
+
+    #[test]
+    fn unrelated_edit_does_not_repeat_a_missing_repository_fetch() {
+        let (base, mut server, main) = interning_fixture("missing_repository");
+        let sibling = base.join("ws/pkg/edit.bzl");
+        {
+            let mut docs = server.document_manager.write();
+            docs.modify(
+                main,
+                "load('@@absent//:defs.bzl', 'value')\nout = value\n".into(),
+                2,
+            );
+            docs.open(sibling.clone(), 1, "x = 0\n".into());
+        }
+        server.process_changes().unwrap();
+        let edited = server.loader.interner.lookup_by_path_buf(&sibling).unwrap();
+        let fetches = |server: &crate::server::Server| {
+            server
+                .task_pool_handle
+                .receiver
+                .try_iter()
+                .filter(|t| matches!(t, Task::FetchExternalRepoRequest(_)))
+                .count()
+        };
+        let expected = server.analysis.snapshot().diagnostics(main).unwrap();
+        assert_eq!(fetches(&server), 1);
+        server
+            .document_manager
+            .write()
+            .modify(edited, "x = 1\n".into(), 2);
+        server.process_changes().unwrap();
+        assert_eq!(
+            server.analysis.snapshot().diagnostics(main).unwrap(),
+            expected
+        );
+        assert_eq!(fetches(&server), 0);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn recovering_a_missing_module_keeps_unrelated_files_warm() {
+        let (base, mut server, main) = interning_fixture("recover_selective");
+        let other = base.join("ws/pkg/other.bzl");
+        let edit = base.join("ws/pkg/edit.bzl");
+        {
+            let mut docs = server.document_manager.write();
+            docs.open(other.clone(), 1, "other = 5\n".into());
+            docs.open(edit.clone(), 1, "x = 0\n".into());
+        }
+        server.process_changes().unwrap();
+        let unrelated = server.loader.interner.lookup_by_path_buf(&other).unwrap();
+        let edited = server.loader.interner.lookup_by_path_buf(&edit).unwrap();
+        let missing = |server: &crate::server::Server| {
+            server
+                .analysis
+                .snapshot()
+                .diagnostics(main)
+                .unwrap()
+                .iter()
+                .any(|d| d.message.contains("Could not resolve module"))
+        };
+        assert!(missing(&server));
+        server.analysis.snapshot().diagnostics(unrelated).unwrap();
+        fs::write(base.join("ws/pkg/defs.bzl"), "value = 'now present'\n").unwrap();
+        server
+            .document_manager
+            .write()
+            .modify(edited, "x = 1\n".into(), 2);
+        server.process_changes().unwrap();
+        server.analysis.snapshot().diagnostics(unrelated).unwrap();
+        assert!(!missing(&server));
+        let stats = server.analysis.inference_stats();
+        assert!(stats.contains("file_hits=1 file_misses=3 "), "{stats}");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn missing_disk_import_is_reused_until_the_file_appears() {
+        let (base, mut server, main) = interning_fixture("recover_missing");
+        let sibling = base.join("ws/pkg/edit.bzl");
+        server
+            .document_manager
+            .write()
+            .open(sibling.clone(), 1, "x = 0\n".into());
+        server.process_changes().unwrap();
+        let edited = server.loader.interner.lookup_by_path_buf(&sibling).unwrap();
+        let missing = |server: &crate::server::Server| {
+            server
+                .analysis
+                .snapshot()
+                .diagnostics(main)
+                .unwrap()
+                .iter()
+                .any(|d| d.message.contains("Could not resolve module"))
+        };
+        assert!(missing(&server));
+        server
+            .document_manager
+            .write()
+            .modify(edited, "x = 1\n".into(), 2);
+        server.process_changes().unwrap();
+        assert!(missing(&server));
+        let stats = server.analysis.inference_stats();
+        assert!(stats.contains("file_hits=1 file_misses=1 "), "{stats}");
+        // No watcher notification. A generated module can appear between edits.
+        fs::write(base.join("ws/pkg/defs.bzl"), "value = 'now present'\n").unwrap();
+        server
+            .document_manager
+            .write()
+            .modify(edited, "x = 2\n".into(), 3);
+        server.process_changes().unwrap();
+        assert!(!missing(&server));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn interned_module_is_read_before_database_publication() {
+        let (base, mut server, main) = interning_fixture("interned_module");
+        let path = base.join("ws/pkg/defs.bzl");
+        let text = "value = 'disk'\n";
+        fs::write(&path, text).unwrap();
+        // Pause the first load after the ID is visible but before it reaches Salsa.
+        let first = server
+            .loader
+            .load_file("//pkg:defs.bzl", main)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.contents.as_deref(), Some(text));
+        let snapshot = server.analysis.snapshot();
+        snapshot.diagnostics(main).unwrap();
+        assert_eq!(snapshot.file_contents(first.file_id).unwrap(), Some(text));
+        drop(snapshot);
+
+        // Once published, an open buffer wins even when disk contents differ.
+        let draft = "value = 'draft'\n";
+        server.document_manager.write().open(path, 1, draft.into());
+        server.process_changes().unwrap();
+        let snapshot = server.analysis.snapshot();
+        snapshot.diagnostics(main).unwrap();
+        assert_eq!(snapshot.file_contents(first.file_id).unwrap(), Some(draft));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn interned_build_is_read_before_database_publication() {
+        let (base, server, main) = interning_fixture("interned_build");
+        let text = "filegroup(name = 'dep')\n";
+        fs::write(base.join("ws/pkg/BUILD.bazel"), text).unwrap();
+        let Some(ResolvedPath::BuildTarget {
+            build_file,
+            contents,
+            ..
+        }) = server.loader.resolve_path("//pkg:dep", main).unwrap()
+        else {
+            panic!("expected target in pkg")
+        };
+        assert_eq!(contents.as_deref(), Some(text));
+        let snapshot = server.analysis.snapshot();
+        let links = snapshot.document_links(main).unwrap().unwrap();
+        assert_eq!(snapshot.file_contents(build_file).unwrap(), Some(text));
+        assert!(
+            links
+                .iter()
+                .any(|link| link.tooltip.as_deref() == Some("//pkg:dep"))
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn interned_module_read_failure_does_not_publish_an_empty_input() {
+        let (base, mut server, main) = interning_fixture("interned_missing");
+        let path = base.join("ws/pkg/defs.bzl");
+        let id = server.loader.interner.intern_path(path.clone());
+        let snapshot = server.analysis.snapshot();
+        snapshot.diagnostics(main).unwrap();
+        assert!(snapshot.file_contents(id).unwrap().is_none());
+        drop(snapshot);
+
+        let text = "value = 'recovered'\n";
+        fs::write(path, text).unwrap();
+        server.analysis.invalidate_type_inference();
+        let snapshot = server.analysis.snapshot();
+        snapshot.diagnostics(main).unwrap();
+        assert_eq!(snapshot.file_contents(id).unwrap(), Some(text));
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

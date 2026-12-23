@@ -269,23 +269,18 @@ use_repo(rust, "")
         bzlmod_enabled: true,
         flag_catalog: pesto_bazel::bazel_flags::FlagCatalog::empty(),
     };
-    let mut config = ServerConfig {
-        caps: serde_json::from_value(serde_json::json!({
-            "workspace": { "workspaceEdit": { "documentChanges": true } }
-        }))
-        .unwrap(),
-        ..ServerConfig::default()
+    let config = ServerConfig {
+        client: crate::config::ClientFeatures {
+            document_changes: true,
+            ..Default::default()
+        },
+        bcr_network: false,
+        bcr_cache_dir: Some(ws.root.join(".bcr_cache")),
+        ..Default::default()
     };
-    config.args.disable_bcr_network = true;
-    config.bcr_cache_dir = Some(ws.root.join(".bcr_cache"));
-    let server = Server::new_with_bazel_context(
-        server_conn,
-        config,
-        Arc::new(MockBazelClient),
-        bazel_cx,
-        false,
-    )
-    .unwrap();
+    let server =
+        Server::new_with_bazel_context(server_conn, config, Arc::new(MockBazelClient), bazel_cx)
+            .unwrap();
     let server_thread = thread::spawn(move || {
         server.run().unwrap();
     });
@@ -900,18 +895,15 @@ BAZELISK_VERIFY_SHA256=bad
         bzlmod_enabled: true,
         flag_catalog: catalog,
     };
-    let mut config = ServerConfig::default();
-    config.args.disable_bcr_network = true;
-    config.args.analysis_debounce_interval = 10;
-    config.bcr_cache_dir = Some(ws.root.join(".bcr_cache"));
-    let server = Server::new_with_bazel_context(
-        server_conn,
-        config,
-        Arc::new(MockBazelClient),
-        bazel_cx,
-        false,
-    )
-    .unwrap();
+    let config = ServerConfig {
+        bcr_network: false,
+        analysis_debounce: Duration::from_millis(10),
+        bcr_cache_dir: Some(ws.root.join(".bcr_cache")),
+        ..Default::default()
+    };
+    let server =
+        Server::new_with_bazel_context(server_conn, config, Arc::new(MockBazelClient), bazel_cx)
+            .unwrap();
     let server_thread = thread::spawn(move || {
         server.run().unwrap();
     });
@@ -1164,17 +1156,18 @@ T = "@ext_targets//pkg:target"
         bzlmod_enabled: true,
         flag_catalog: pesto_bazel::bazel_flags::FlagCatalog::empty(),
     };
-    let mut config = ServerConfig::default();
-    config.args.disable_bcr_network = true;
-    config.args.disable_workspace_indexing = true;
-    config.args.analysis_debounce_interval = 10;
-    config.bcr_cache_dir = Some(ws.root.join(".bcr_cache"));
+    let config = ServerConfig {
+        bcr_network: false,
+        workspace_indexing: false,
+        analysis_debounce: Duration::from_millis(10),
+        bcr_cache_dir: Some(ws.root.join(".bcr_cache")),
+        ..Default::default()
+    };
 
     let (client_conn, server_conn) = Connection::memory();
     let client_for_server = Arc::clone(&mock_client);
     let server =
-        Server::new_with_bazel_context(server_conn, config, client_for_server, bazel_cx, false)
-            .unwrap();
+        Server::new_with_bazel_context(server_conn, config, client_for_server, bazel_cx).unwrap();
     let server_thread = thread::spawn(move || {
         server.run().unwrap();
     });
@@ -1372,18 +1365,16 @@ fn test_virtual_builtin_ctrl_click_and_fallback() {
     // Case 1: Client supports virtual builtin URIs (VS Code).
     let (client_conn, server_conn) = Connection::memory();
     let config = ServerConfig {
-        supports_virtual_builtins: true,
+        client: crate::config::ClientFeatures {
+            virtual_builtins: true,
+            ..Default::default()
+        },
         bcr_cache_dir: Some(ws.root.join(".bcr_cache")),
         ..Default::default()
     };
-    let server = Server::new_with_bazel_context(
-        server_conn,
-        config,
-        Arc::new(MockBazelClient),
-        make_cx(),
-        false,
-    )
-    .unwrap();
+    let server =
+        Server::new_with_bazel_context(server_conn, config, Arc::new(MockBazelClient), make_cx())
+            .unwrap();
     let server_thread = thread::spawn(move || {
         server.run().unwrap();
     });
@@ -1605,18 +1596,12 @@ fn test_virtual_builtin_ctrl_click_and_fallback() {
     // Case 2: Client does NOT support virtual builtin URIs (file fallback).
     let (client_conn2, server_conn2) = Connection::memory();
     let config2 = ServerConfig {
-        supports_virtual_builtins: false,
         bcr_cache_dir: Some(ws.root.join(".bcr_cache")),
         ..Default::default()
     };
-    let server2 = Server::new_with_bazel_context(
-        server_conn2,
-        config2,
-        Arc::new(MockBazelClient),
-        make_cx(),
-        false,
-    )
-    .unwrap();
+    let server2 =
+        Server::new_with_bazel_context(server_conn2, config2, Arc::new(MockBazelClient), make_cx())
+            .unwrap();
     let server_thread2 = thread::spawn(move || {
         server2.run().unwrap();
     });
@@ -1651,19 +1636,22 @@ mod lifecycle {
 
     use super::*;
 
+    mod scheduling;
+
     const TIMEOUT: Duration = Duration::from_secs(5);
 
     fn make_server(ws: &TempWorkspace, lint: bool) -> (TestClient, Server) {
         ws.write("WORKSPACE", "");
         ws.write("BUILD.bazel", "");
-        let mut config = ServerConfig::default();
-        config.args.disable_bcr_network = true;
-        config.args.disable_workspace_indexing = true;
-        config.args.analysis_debounce_interval = 10;
-        config.args.enable_buildifier_lint = lint;
-        config.args.buildifier_path =
-            Some(ws.root.join("buildifier").to_string_lossy().to_string());
-        config.bcr_cache_dir = Some(ws.root.join(".bcr_cache"));
+        let config = ServerConfig {
+            bcr_network: false,
+            workspace_indexing: false,
+            analysis_debounce: Duration::from_millis(10),
+            buildifier_lint: lint,
+            buildifier_path: ws.root.join("buildifier").to_string_lossy().to_string(),
+            bcr_cache_dir: Some(ws.root.join(".bcr_cache")),
+            ..Default::default()
+        };
         let (conn, server_conn) = Connection::memory();
         let server = Server::new_with_bazel_context(
             server_conn,
@@ -1679,7 +1667,6 @@ mod lifecycle {
                 bzlmod_enabled: false,
                 flag_catalog: pesto_bazel::bazel_flags::FlagCatalog::empty(),
             },
-            false,
         )
         .unwrap();
         (TestClient { conn, next_id: 1 }, server)
@@ -1762,7 +1749,7 @@ mod lifecycle {
         // result is consumed, then receiving a duplicate configuration.
         let output = ws.root.join("out/external");
         fs::create_dir_all(&output).unwrap();
-        server.bzlmod_enabled = true;
+        server.enable_bzlmod_for_indexing();
         for _ in 0..2 {
             server.spawn_workspace_indexing(ws.root.clone(), output.clone());
         }
@@ -1800,7 +1787,7 @@ mod lifecycle {
         // The new local scope contains an unreadable Starlark file.
         let other = TempWorkspace::new("incomplete_index");
         fs::write(other.root.join("invalid.bzl"), [0xff]).unwrap();
-        server.bzlmod_enabled = true;
+        server.enable_bzlmod_for_indexing();
         server.spawn_workspace_indexing(other.root.clone(), output);
         server.apply_indexed_files(stale);
         assert!(server.snapshot().workspace_index_pending);
@@ -1953,26 +1940,44 @@ mod lifecycle {
         let ws = TempWorkspace::new("trailing_refresh");
         let (client, mut server) = make_server(&ws, false);
         let config = Arc::get_mut(&mut server.config).unwrap();
-        config.args.enable_label_completions = true;
-        config.caps.window = Some(lsp_types::WindowClientCapabilities {
-            work_done_progress: Some(true),
-            ..Default::default()
-        });
+        config.query_targets = true;
+        config.client.work_done_progress = true;
         let now = Instant::now();
-        server.last_targets_refresh = Some(now);
+        server.simulate_target_refresh_at(now);
         server.refresh_all_workspace_targets();
-        assert!(server.targets_refresh_pending);
-        assert!(!server.is_refreshing_all_workspace_targets);
+        assert!(server.waiting_for_target_cooldown());
 
         // Advance the elapsed time without making the test sleep. There is no
         // subsequent input to wake the event loop until the refresh begins.
-        server.last_targets_refresh = now.checked_sub(Duration::from_secs(6));
+        server.simulate_target_refresh_at(now.checked_sub(Duration::from_secs(6)).unwrap());
         let handle = thread::spawn(move || server.run().unwrap());
         let Message::Request(progress) = client.conn.receiver.recv_timeout(TIMEOUT).unwrap() else {
             panic!("expected target refresh progress");
         };
         assert_eq!(progress.params["token"], "RefreshAllWorkspaceTargets");
         stop(client, handle);
+    }
+
+    #[test]
+    fn dropping_server_cancels_admitted_and_queued_work() {
+        let ws = TempWorkspace::new("drop_cancel");
+        let (_client, mut server) = make_server(&ws, false);
+        let (_, release) = server.task_pool_handle.park_workers();
+        for id in 2..=10 {
+            server.handle_request(
+                Request::new(id.into(), "workspace/symbol".into(), json!({"query":"x"})),
+                false,
+            );
+        }
+        let cancellation: Vec<_> = server.pending.values().cloned().collect();
+        assert!(cancellation.len() > 1);
+        drop(server);
+        drop(release);
+        assert!(
+            cancellation
+                .iter()
+                .all(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        );
     }
 
     #[test]
@@ -1986,9 +1991,46 @@ mod lifecycle {
                 false,
             );
         }
+        let mut pending = server
+            .pending
+            .keys()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(pending.len(), 31);
         let handle = thread::spawn(move || server.run().unwrap());
-        stop(client, handle);
+        client
+            .conn
+            .sender
+            .send(Request::new(1.into(), "shutdown".into(), ()).into())
+            .unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let Message::Response(response) = client.conn.receiver.recv_deadline(deadline).unwrap()
+            else {
+                continue;
+            };
+            if response.id == 1.into() {
+                assert!(response.response_result.unwrap().is_null());
+                break;
+            }
+            assert!(
+                pending.remove(&response.id),
+                "unexpected response {:?}",
+                response.id
+            );
+            assert_eq!(
+                response.response_result.unwrap_err().code,
+                lsp_server::ErrorCode::RequestCanceled as i32
+            );
+        }
+        client.send_notification::<Exit>(());
+        handle.join().unwrap();
         drop(release);
+        assert!(
+            pending.is_empty(),
+            "{} requests left unanswered",
+            pending.len()
+        );
     }
 
     #[test]

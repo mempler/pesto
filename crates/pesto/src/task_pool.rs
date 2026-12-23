@@ -9,8 +9,15 @@ pub(crate) struct TaskPool<T> {
 }
 
 impl<T> TaskPool<T> {
-    pub(crate) fn with_num_threads(sender: Sender<T>, num_threads: usize) -> anyhow::Result<Self> {
-        let thread_pool = ThreadPoolBuilder::new().num_threads(num_threads).build()?;
+    pub(crate) fn new(
+        sender: Sender<T>,
+        name: &'static str,
+        num_threads: usize,
+    ) -> anyhow::Result<Self> {
+        let thread_pool = ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .thread_name(move |i| format!("pesto-{name}-{i}"))
+            .build()?;
         Ok(Self {
             sender,
             inner: thread_pool,

@@ -9,6 +9,7 @@ use lsp_server::Request;
 use lsp_server::Response;
 use lsp_types::request::Request as _;
 use pesto_ide::Cancelled;
+use pesto_ide::RequestClass;
 
 use crate::buildifier::BuildifierInput;
 use crate::buildifier::FORMAT_QUEUE_CAPACITY;
@@ -156,26 +157,42 @@ impl RequestWork {
 // The coordinator starts a job only when there is a worker to run it.
 type StartRequest = Box<dyn FnOnce(&Server, RequestWork) + Send>;
 
-struct WaitingRequest {
-    work: RequestWork,
-    start: StartRequest,
+enum WaitingRequest {
+    Client {
+        work: RequestWork,
+        start: StartRequest,
+    },
+    // At most one summary may wait or run. Capture the latest workspace
+    // revision and snapshot when it reaches the front of the scan queue.
+    IndexSummary,
 }
 
 impl RequestWork {
-    fn bulk(&self) -> bool {
-        matches!(
+    fn class(&self) -> RequestClass {
+        if matches!(
             self.request.method.as_str(),
             "workspace/symbol"
+                | "pesto/targets"
                 | "textDocument/codeLens"
+                | "textDocument/documentLink"
+                | "textDocument/documentSymbol"
+                | "textDocument/foldingRange"
                 | "textDocument/references"
                 | "textDocument/semanticTokens/full"
+                | "textDocument/semanticTokens/range"
                 | "textDocument/inlayHint"
-        )
+        ) {
+            RequestClass::Scan
+        } else {
+            RequestClass::Interactive
+        }
     }
 }
 
 pub(crate) struct RequestQueue {
-    waiting: VecDeque<WaitingRequest>,
+    interactive: VecDeque<WaitingRequest>,
+    scans: VecDeque<WaitingRequest>,
+    interactive_turns: usize,
     running: usize,
     bulk_running: usize,
     limit: usize,
@@ -185,13 +202,16 @@ pub(crate) struct RequestQueue {
 impl RequestQueue {
     const CAPACITY: usize = 64;
     const INTERACTIVE_RESERVE: usize = 8;
+    const INTERACTIVE_BURST: usize = 3;
 
     pub(crate) fn new(workers: usize) -> Self {
         // The remaining worker runs a single diagnostic job. Keep at least
         // one request worker free of bulk scans for interactive reads.
         assert!(workers >= 3);
         Self {
-            waiting: VecDeque::new(),
+            interactive: VecDeque::new(),
+            scans: VecDeque::new(),
+            interactive_turns: 0,
             running: 0,
             bulk_running: 0,
             limit: workers - 1,
@@ -203,51 +223,95 @@ impl RequestQueue {
         if self.running == self.limit {
             return None;
         }
-        let allow_bulk = self.bulk_running < self.limit - 1;
-        let index = self
-            .waiting
-            .iter()
-            .position(|job| allow_bulk || !job.work.bulk())?;
-        self.waiting.remove(index)
+        // Prefer short reads, but give a waiting scan at least every fourth
+        // eligible slot. An interactive-only slot never consumes a turn.
+        if self.bulk_running < self.limit - 1 && !self.scans.is_empty() {
+            if self.interactive.is_empty() || self.interactive_turns >= Self::INTERACTIVE_BURST {
+                self.interactive_turns = 0;
+                return self.scans.pop_front();
+            }
+            self.interactive_turns += 1;
+        }
+        self.interactive.pop_front()
     }
 
     pub(crate) fn cancel(&mut self, id: &lsp_server::RequestId) {
-        self.waiting.retain(|job| &job.work.request.id != id);
+        for queue in [&mut self.interactive, &mut self.scans] {
+            queue.retain(
+                |job| !matches!(job, WaitingRequest::Client { work, .. } if &work.request.id == id),
+            );
+        }
+    }
+
+    pub(crate) fn queue_index_summary(&mut self) {
+        self.scans.push_back(WaitingRequest::IndexSummary);
+    }
+
+    fn client_queue_full(&self, capacity: usize) -> bool {
+        // A single coalesced summary has its own slot. Only inspect the
+        // bounded scan queue when the combined length reaches the limit.
+        let waiting = self.interactive.len() + self.scans.len();
+        waiting > capacity
+            || (waiting == capacity
+                && !self
+                    .scans
+                    .iter()
+                    .any(|job| matches!(job, WaitingRequest::IndexSummary)))
+    }
+
+    fn started(&mut self, class: RequestClass) {
+        self.running += 1;
+        self.bulk_running += usize::from(class == RequestClass::Scan);
+    }
+
+    pub(crate) fn completed_scan(&mut self) {
+        self.running -= 1;
+        self.bulk_running -= 1;
     }
 
     pub(crate) fn completed(&mut self, work: &RequestWork) {
         // Formatting runs on the independent tool supervisor.
         if work.request.method == lsp_types::request::Formatting::METHOD {
             self.format_outstanding -= 1;
+        } else if work.class() == RequestClass::Scan {
+            self.completed_scan();
         } else {
             self.running -= 1;
-            self.bulk_running -= usize::from(work.bulk());
         }
     }
 }
 
 impl Server {
     fn schedule_request(&mut self, work: RequestWork, start: StartRequest) {
-        let capacity = if work.bulk() {
+        let bulk = work.class() == RequestClass::Scan;
+        let capacity = if bulk {
             RequestQueue::CAPACITY - RequestQueue::INTERACTIVE_RESERVE
         } else {
             RequestQueue::CAPACITY
         };
-        if self.requests.waiting.len() >= capacity {
+        if self.requests.client_queue_full(capacity) {
             work.reject(
                 self,
                 "Pesto request queue is full. Retry after the current analysis.",
             );
             return;
         }
-        self.requests
-            .waiting
-            .push_back(WaitingRequest { work, start });
+        let queue = if bulk {
+            &mut self.requests.scans
+        } else {
+            &mut self.requests.interactive
+        };
+        queue.push_back(WaitingRequest::Client { work, start });
         self.admit_requests();
     }
 
     pub(crate) fn admit_requests(&mut self) {
-        while let Some(WaitingRequest { mut work, start }) = self.requests.next_ready() {
+        while let Some(job) = self.requests.next_ready() {
+            let WaitingRequest::Client { mut work, start } = job else {
+                self.requests.started(RequestClass::Scan);
+                self.start_index_summary();
+                continue;
+            };
             if work.generation != self.generation {
                 // Recheck the origin before creating a snapshot. A stale
                 // edit must never run, even against a fresh snapshot.
@@ -258,8 +322,7 @@ impl Server {
                 work.generation = self.generation;
                 work.retried = true;
             }
-            self.requests.running += 1;
-            self.requests.bulk_running += usize::from(work.bulk());
+            self.requests.started(work.class());
             start(self, work);
         }
     }
@@ -292,7 +355,10 @@ impl<'a> RequestDispatcher<'a> {
             self.server.schedule_request(
                 work,
                 Box::new(move |server, work| {
-                    let snapshot = server.snapshot();
+                    let analysis = server
+                        .analysis
+                        .request_snapshot(work.class(), Arc::clone(&work.cancelled));
+                    let snapshot = server.snapshot_with(analysis);
                     server
                         .task_pool_handle
                         .spawn(move || work.run(|| f(&snapshot, params)));

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crossbeam_channel::Sender;
 use parking_lot::Mutex;
+use pesto_bazel::APIContext;
 use pesto_bazel::bzlmod::BcrClient;
 use pesto_bazel::bzlmod::GeneratedRepoSpec;
 use pesto_bazel::bzlmod::ModuleMetadata;
@@ -64,6 +65,24 @@ impl BcrModuleRegistry {
 }
 
 impl Server {
+    pub(crate) fn publish_registry_batch(&mut self) {
+        if !self.registry_batch_finished() {
+            return;
+        }
+        // Registry updates do not invalidate reads in unrelated BUILD files.
+        let documents = self.document_manager.read();
+        let modules = documents.open_file_ids().into_iter().filter(|id| {
+            documents
+                .get(*id)
+                .is_some_and(|doc| doc.info.api_context == APIContext::Module)
+        });
+        self.analysis_debouncer.registry_changed(modules);
+        drop(documents);
+        if self.config.client.inlay_hint_refresh {
+            self.send_request::<lsp_types::request::InlayHintRefreshRequest>(());
+        }
+    }
+
     pub(crate) fn run_registry_batch(&self) {
         let mut pending = self.registry.pending.lock();
         let names: Vec<_> = pending
@@ -76,8 +95,7 @@ impl Server {
         pending.active_refresh = refresh_local;
         drop(pending);
         let client = Arc::clone(&self.registry.client);
-        let bazel =
-            (self.bazel_ready && self.bzlmod_enabled).then(|| Arc::clone(&self.bazel_client));
+        let bazel = self.bazel.bzlmod().then(|| Arc::clone(&self.bazel_client));
         self.bg_task_pool.spawn(move || {
             if refresh_local {
                 client.refresh_local_state(bazel.as_deref());

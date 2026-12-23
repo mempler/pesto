@@ -23,8 +23,53 @@ pub(super) struct Fetches {
     active: Option<(u64, FxHashSet<String>)>,
 }
 
+const FETCH_PROGRESS: &str = "FetchExternalRepos";
+
 impl Server {
-    pub(crate) fn reset_fetches(&mut self) {
+    pub(crate) fn start_mapping_job(&self) {
+        if let Some(job) = self.loader.take_mapping_job() {
+            self.bg_task_pool
+                .spawn(move || Task::MappingsLoaded(job.run()));
+        }
+    }
+
+    pub(crate) fn mapping_failed(&mut self, generation: u64) {
+        if generation == self.loader.mapping_generation() && self.loader.has_mapping_failures() {
+            self.update_bazel_status();
+        }
+    }
+
+    pub(crate) fn apply_mappings(&mut self, batch: crate::document::MappingBatch) {
+        if self.loader.apply_mappings(batch) {
+            self.update_bazel_status();
+            self.loader.prefetch_direct_dependencies();
+            self.analysis.invalidate_workspace_index();
+            self.workspace.changed();
+            self.start_external_indexing();
+            self.analysis.invalidate_type_inference();
+            self.recheck_open_files();
+        }
+    }
+
+    pub(crate) fn fetch_progress(&mut self, progress: FetchExternalReposProgress) {
+        match progress {
+            FetchExternalReposProgress::Begin(repos) => {
+                let mut repos = repos.into_iter().collect::<Vec<_>>();
+                repos.sort_unstable();
+                let title = format!(
+                    "Fetching external repositories: \"{}\"",
+                    repos.join("\", \"")
+                );
+                self.begin_progress(FETCH_PROGRESS, title);
+            }
+            FetchExternalReposProgress::End(files, failed_repos) => {
+                self.finish_fetches(files, failed_repos);
+                self.end_progress(FETCH_PROGRESS, None);
+            }
+        }
+    }
+
+    pub(super) fn reset_fetches(&mut self) {
         // Drain the old batch before admitting work for the new configuration.
         self.repos = Fetches {
             active: self.repos.active.take(),
@@ -33,18 +78,18 @@ impl Server {
     }
 
     pub(crate) fn request_repo(&mut self, request: FetchExternalRepoRequest) {
-        if !self.bazel_ready
+        if !self.bazel.ready()
             || request.generation != self.loader.mapping_generation()
             || !self.repos.attempted.insert(request.repo.clone())
         {
             return;
         }
-        if self.config.args.no_fetch {
-            self.repos.failed.insert(request.repo);
-            self.update_bazel_status();
-        } else {
+        if self.config.fetch_repositories {
             self.repos.pending.insert(request.repo);
             self.repos.files.insert(request.file_id);
+        } else {
+            self.repos.failed.insert(request.repo);
+            self.update_bazel_status();
         }
     }
 
@@ -55,7 +100,7 @@ impl Server {
         let repos = mem::take(&mut self.repos.pending);
         let files = mem::take(&mut self.repos.files);
         let bazel_client = Arc::clone(&self.bazel_client);
-        let bzlmod_enabled = self.bzlmod_enabled;
+        let bzlmod_enabled = self.bazel.bzlmod();
         self.repos.active = Some((self.loader.mapping_generation(), repos.clone()));
         self.bg_task_pool.spawn_with_sender(move |sender| {
             let _ = sender.send(Task::FetchExternalRepos(FetchExternalReposProgress::Begin(
@@ -89,7 +134,7 @@ impl Server {
         });
     }
 
-    pub(crate) fn finish_fetches(&mut self, files: FxHashSet<FileId>, failed: Vec<String>) {
+    fn finish_fetches(&mut self, files: FxHashSet<FileId>, failed: Vec<String>) {
         let Some((generation, repos)) = self.repos.active.take() else {
             return;
         };
@@ -109,8 +154,7 @@ impl Server {
     fn recheck_dependencies(&mut self) {
         self.loader.clear_load_cache();
         self.analysis.invalidate_type_inference();
-        self.force_analysis_for_files
-            .extend(self.document_manager.read().open_file_ids());
+        self.recheck_open_files();
     }
 
     pub(super) fn retry_dependencies(&mut self) {
@@ -118,13 +162,7 @@ impl Server {
             self.loader.retry_failed_mappings();
             self.recheck_dependencies();
         }
-        if self.config.args.no_fetch {
-            // A repository may have been materialized out of band. Retry
-            // local resolution without overriding the user's fetch policy.
-            self.repos.failed.clear();
-            self.repos.attempted.clear();
-            self.recheck_dependencies();
-        } else {
+        if self.config.fetch_repositories {
             for repo in &self.repos.failed {
                 if !self
                     .repos
@@ -135,18 +173,24 @@ impl Server {
                     self.repos.pending.insert(repo.clone());
                 }
             }
+        } else {
+            // A repository may have been materialized out of band. Retry
+            // local resolution without overriding the user's fetch policy.
+            self.repos.failed.clear();
+            self.repos.attempted.clear();
+            self.recheck_dependencies();
         }
         self.update_bazel_status();
     }
 
     // One successful background operation must not clear an unrelated failure.
-    pub(crate) fn update_bazel_status(&mut self) {
-        if !self.bazel_ready {
+    pub(super) fn update_bazel_status(&mut self) {
+        if !self.bazel.ready() {
             return;
         }
         let failures = &self.repos.failed;
         let (state, detail) = if let Some(repo) = failures.iter().min() {
-            if self.config.args.no_fetch {
+            if !self.config.fetch_repositories {
                 (
                     "partial",
                     format!("Missing @@{repo}. Automatic repository fetching is disabled."),

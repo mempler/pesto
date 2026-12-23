@@ -75,10 +75,6 @@ fn run_version() {
     println!("pesto version: v{}", get_version());
 }
 
-fn make_trigger_characters(chars: &[char]) -> Vec<String> {
-    chars.iter().map(ToString::to_string).collect()
-}
-
 fn get_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }

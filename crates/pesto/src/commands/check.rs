@@ -111,15 +111,9 @@ impl CheckCommand {
         if self.local_only {
             loader.enable_background_mappings(true);
         }
-        let loader_for_analysis = Arc::clone(&loader);
         let mut analysis = Analysis::new(
-            loader_for_analysis,
-            pesto_ide::InferenceOptions {
-                preview_diagnostics: self.inference_options.preview_diagnostics,
-                infer_ctx_attributes: !self.inference_options.disable_infer_ctx_attributes,
-                use_code_flow_analysis: !self.inference_options.disable_code_flow_analysis,
-                ..Default::default()
-            },
+            Arc::<DefaultFileLoader>::clone(&loader),
+            self.inference_options.into(),
         );
 
         analysis.set_builtin_defs(builtins, bazel_cx.rules);

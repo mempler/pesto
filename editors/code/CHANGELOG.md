@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Keep unaffected diagnostics and inferred types when editing aliases, callbacks, nested functions, repeated assignments and imports with mixed types.
+- Preserve captured argument types when a nested function is called with the same arguments under different outer calls.
+
+- Keep diagnostics for unaffected open files after an edit. Refresh callers of changed functions and packages that read changed visibility, including when a previously missing target appears.
+- Reuse inference for unchanged functions with branches, loops and recursion. Refresh affected callers when imported values, helpers or local argument types change.
+- Report an undefined list element at its source without also flagging the loop variable and its uses.
+- Keep readers of unchanged constants warm when editing a .bzl file. Reuse unchanged literal assignments after line moves and refresh only affected readers when a missing module appears.
+- Fix a crash when inspecting a cached function or lambda after editing another file.
+
+- Reuse type information for unaffected files after an edit. Refresh dependent files through transitive imports and recheck missing modules without repeating repository fetches.
+- Keep hover and completion responsive during diagnostics and document scans. Check the edited buffer first and cancel waiting requests promptly.
+- Avoid missing symbols when two workers load the same module concurrently.
+- Keep the current Bazel load when **Retry Bazel** is pressed repeatedly. Reload once if workspace configuration changes during startup.
+- Cancel outstanding requests on shutdown and tolerate late editor notifications while waiting for exit.
+- Use the same 250 ms analysis delay for both server entry points.
+- Exclude named parameters from inferred `**kwargs` keys when a caller unpacks a dictionary. For complete dictionary literals, infer the value type from the remaining entries.
 - Preserve quotes and replace the entire escaped name when moving a loaded file, renaming an import or updating a module version.
 - Follow module overrides and recognize keyword paths in module file moves. Target actions now select the dependency under the cursor inside a `select()` branch.
 - Complete BUILD labels with rule details and documentation. Replace the segment under the cursor and preserve aliases when completing `load()` symbols.

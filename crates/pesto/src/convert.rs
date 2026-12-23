@@ -204,7 +204,7 @@ pub(crate) fn lsp_workspace_edit_from_native(
     snapshot: &ServerSnapshot,
     edits: Vec<(FileId, Vec<pesto_ide::TextEdit>)>,
 ) -> anyhow::Result<lsp_types::WorkspaceEdit> {
-    let versioned = snapshot.config.supports_document_changes();
+    let versioned = snapshot.config.client.document_changes;
     let mut documents = Vec::new();
     #[expect(clippy::mutable_key_type)]
     let mut changes: HashMap<lsp_types::Uri, Vec<lsp_types::TextEdit>> = HashMap::new();

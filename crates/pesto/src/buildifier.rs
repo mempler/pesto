@@ -56,12 +56,7 @@ impl BuildifierInput {
         }
         Some(Self {
             submitted: Instant::now(),
-            executable: server
-                .config
-                .args
-                .buildifier_path
-                .clone()
-                .unwrap_or_else(|| "buildifier".into()),
+            executable: server.config.buildifier_path.clone(),
             path: documents.lookup_by_file_id(file),
             file_type,
             contents: doc.contents.clone(),
