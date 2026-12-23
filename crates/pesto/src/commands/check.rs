@@ -29,7 +29,6 @@ use crate::document::DefaultFileLoader;
 use crate::document::PathInterner;
 use crate::event_loop::Task;
 use crate::server::BcrModuleRegistry;
-use crate::server::load_bazel_builtins;
 use crate::workspace;
 
 #[derive(Args, Default)]
@@ -82,11 +81,7 @@ impl CheckCommand {
             BazelContext::new(&*bazel_client)
                 .map_err(|err| anyhow!("failed to initialize Bazel context: {err}"))?
         };
-        let mut builtins = load_bazel_builtins();
-        if !self.stub_paths.is_empty() {
-            let extra = crate::stubs::load_stub_builtins(&self.stub_paths);
-            crate::stubs::merge_builtins(&mut builtins, extra);
-        }
+        let builtins = crate::stubs::builtins_with_stubs(&self.stub_paths);
         let (fetch_repo_sender, fetch_repo_receiver) = crossbeam_channel::unbounded();
         let interner = Arc::new(PathInterner::default());
         let loader = Arc::new(DefaultFileLoader::new(
@@ -106,6 +101,7 @@ impl CheckCommand {
         let mut analysis = Analysis::new(
             loader_for_analysis,
             pesto_ide::InferenceOptions {
+                preview_diagnostics: self.inference_options.preview_diagnostics,
                 infer_ctx_attributes: !self.inference_options.disable_infer_ctx_attributes,
                 use_code_flow_analysis: !self.inference_options.disable_code_flow_analysis,
                 ..Default::default()
@@ -334,6 +330,7 @@ impl Checker {
 
     fn report_diagnostics(&mut self) -> anyhow::Result<()> {
         let diagnostics = self.collect_diagnostics()?;
+        log::debug!("inference {}", self.analysis.inference_stats());
         let mut num_errors = 0;
         let mut num_warnings = 0;
         let mut num_infos = 0;

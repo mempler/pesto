@@ -141,7 +141,9 @@ impl ServerCommand {
         let (connection, io_threads) = Connection::stdio();
 
         let server_capabilities = serde_json::to_value(ServerCapabilities {
-            experimental: Some(serde_json::json!({"pestoWorkspaceIndex":true})),
+            experimental: Some(
+                serde_json::json!({"pestoWorkspaceIndex":true,"pestoTypeExplanation":true}),
+            ),
             call_hierarchy_provider: Some(CallHierarchyServerCapability::Simple(true)),
             code_action_provider: Some(CodeActionProviderCapability::Options(CodeActionOptions {
                 code_action_kinds: Some(vec![

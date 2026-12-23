@@ -6,6 +6,10 @@ pub(crate) mod server;
 
 #[derive(Args, Default)]
 pub(crate) struct InferenceOptions {
+    /// Preview stricter union, optional-value and annotated return diagnostics.
+    #[clap(long = "preview_diagnostics")]
+    pub(crate) preview_diagnostics: bool,
+
     /// Infer attributes on a rule implementation function's context parameter (enabled by default).
     #[clap(long = "experimental_infer_ctx_attributes", default_value_t = true)]
     pub(crate) infer_ctx_attributes: bool,

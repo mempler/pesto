@@ -108,12 +108,14 @@ pub(crate) struct Server {
     pub(crate) bazel_ready: bool,
     pub(crate) initializing: Refresh,
     pub(crate) refreshing_flags: Refresh,
+    pub(crate) refreshing_stubs: Refresh,
     pub(crate) bzlmod_enabled: bool,
     pub(crate) virtual_builtin_cache_dir: Arc<Path>,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
+        debug!("inference {}", self.analysis.inference_stats());
         self.bazel_client.shutdown();
         self.registry.client.shutdown();
     }
@@ -262,17 +264,14 @@ impl Server {
         let mut analysis = Analysis::new(
             loader_copy,
             InferenceOptions {
+                preview_diagnostics: config.args.inference_options.preview_diagnostics,
                 infer_ctx_attributes: !config.args.inference_options.disable_infer_ctx_attributes,
                 use_code_flow_analysis: !config.args.inference_options.disable_code_flow_analysis,
                 ..Default::default()
             },
         );
 
-        let mut builtins = load_bazel_builtins();
-        if !config.args.stub_paths.is_empty() {
-            let extra = crate::stubs::load_stub_builtins(&config.args.stub_paths);
-            crate::stubs::merge_builtins(&mut builtins, extra);
-        }
+        let builtins = crate::stubs::builtins_with_stubs(&config.args.stub_paths);
         analysis.set_builtin_defs(builtins, bazel_cx.rules);
         analysis.set_flag_catalog(bazel_cx.flag_catalog);
 
@@ -339,6 +338,7 @@ impl Server {
             bazel_ready: !start_local && !config_local_only,
             initializing: Refresh::Idle,
             refreshing_flags: Refresh::Idle,
+            refreshing_stubs: Refresh::Idle,
             bzlmod_enabled: bazel_cx.bzlmod_enabled,
             virtual_builtin_cache_dir: Arc::from(std::env::temp_dir().join("pesto-builtins")),
         };
@@ -599,6 +599,15 @@ impl Server {
                 RefreshAllWorkspaceTargetsProgress::End(targets),
             ));
         });
+    }
+
+    pub(crate) fn refresh_stubs(&mut self) {
+        if !self.refreshing_stubs.start() {
+            return;
+        }
+        let paths = self.config.args.stub_paths.clone();
+        self.bg_task_pool
+            .spawn(move || Task::StubsRefreshed(crate::stubs::builtins_with_stubs(&paths)));
     }
 
     pub(crate) fn refresh_flag_catalog(&mut self) {

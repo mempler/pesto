@@ -115,6 +115,7 @@ impl RequestWork {
                 | "pesto/targetAtCursor"
                 | "pesto/resolveLabel"
                 | "pesto/inferredType"
+                | "pesto/explainType"
         );
         read && !self.retried && self.origin == Self::origin(server, &self.request)
     }

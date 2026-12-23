@@ -34,6 +34,25 @@ pub(crate) fn merge_builtins(base: &mut Builtins, extra: Builtins) {
     base.global.extend(extra.global);
 }
 
+/// Match without reading the filesystem. The path may have been deleted
+/// before the watcher delivered its event.
+pub(crate) fn matches_stub(paths: &[PathBuf], changed: &Path) -> bool {
+    paths.iter().any(|root| {
+        let Ok(root) = std::path::absolute(root) else {
+            return false;
+        };
+        changed == root || (changed.starts_with(root) && is_stub_file(changed))
+    })
+}
+
+pub(crate) fn builtins_with_stubs(paths: &[PathBuf]) -> Builtins {
+    let mut builtins = crate::server::load_bazel_builtins();
+    if !paths.is_empty() {
+        merge_builtins(&mut builtins, load_stub_builtins(paths));
+    }
+    builtins
+}
+
 fn is_stub_file(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()),

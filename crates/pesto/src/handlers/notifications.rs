@@ -94,6 +94,9 @@ pub(crate) fn did_save_text_document(
         return Ok(());
     }
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
+    if crate::stubs::matches_stub(&server.config.args.stub_paths, &path) {
+        server.refresh_stubs();
+    }
     let saved = server.document_manager.write().saved(&path);
     if let Some(saved) = saved {
         configuration_saved(server, &saved);
@@ -153,10 +156,21 @@ pub(crate) fn did_change_watched_files(
     server: &mut Server,
     params: lsp_types::DidChangeWatchedFilesParams,
 ) -> anyhow::Result<()> {
+    let mut refresh_stubs = false;
     for event in params.changes {
         let Ok(path) = convert::path_buf_from_url(&event.uri) else {
             continue;
         };
+        // Explicit stub inputs can live outside the indexed workspace.
+        if crate::stubs::matches_stub(&server.config.args.stub_paths, &path) {
+            refresh_stubs = true;
+            if path
+                .extension()
+                .is_some_and(|ext| ext == "pyi" || ext == "star")
+            {
+                continue;
+            }
+        }
         if path.file_name().is_some_and(|name| name == ".bazelignore") {
             server.rescan_workspace();
             server.reset_targets();
@@ -187,6 +201,9 @@ pub(crate) fn did_change_watched_files(
         }
 
         configuration_saved(server, &path);
+    }
+    if refresh_stubs {
+        server.refresh_stubs();
     }
     Ok(())
 }

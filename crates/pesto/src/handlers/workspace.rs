@@ -32,9 +32,9 @@ fn position(
 
 fn declaration(
     snapshot: &ServerSnapshot,
-    target: &WorkspaceTarget,
+    location: Option<&pesto_ide::Location>,
 ) -> anyhow::Result<Option<lsp_types::Location>> {
-    let Some(loc) = &target.declaration else {
+    let Some(loc) = location else {
         return Ok(None);
     };
     let Some(index) = snapshot.analysis_snapshot.line_index(loc.file_id)? else {
@@ -60,7 +60,7 @@ fn target_info(snapshot: &ServerSnapshot, t: WorkspaceTarget) -> anyhow::Result<
     };
     let mut result = json!({"name":t.name,"repository":t.repository,"package":t.package,"rootUri":root,
         "label":format!("{prefix}//{}:{}",t.package,t.name),"confirmed":t.confirmed});
-    if let Some(loc) = declaration(snapshot, &t)? {
+    if let Some(loc) = declaration(snapshot, t.declaration.as_ref())? {
         result["location"] = json!(loc);
     }
     if let Some(rule) = t.rule_kind {
@@ -111,6 +111,26 @@ pub(crate) fn inferred_type(
         return Ok(None);
     };
     Ok(snapshot.analysis_snapshot.inferred_type(pos)?)
+}
+
+pub(crate) fn explain_type(
+    snapshot: &ServerSnapshot,
+    params: TextDocumentPositionParams,
+) -> anyhow::Result<Option<Value>> {
+    let Some(pos) = position(snapshot, params)? else {
+        return Ok(None);
+    };
+    let Some(info) = snapshot.analysis_snapshot.explain_type(pos)? else {
+        return Ok(None);
+    };
+    let mut result = json!({"inferredType": info.inferred_type, "evidence": info.evidence});
+    if let Some(location) = declaration(snapshot, info.declaration.as_ref())? {
+        result["declaration"] = json!(location);
+    }
+    if let Some(reason) = info.unknown_reason {
+        result["unknownReason"] = json!(reason);
+    }
+    Ok(Some(result))
 }
 
 fn literal(text: &str, pos: FilePosition) -> Option<Box<str>> {
@@ -198,7 +218,7 @@ pub(crate) fn resolve_label(
             .analysis_snapshot
             .workspace_target(&repo, &package, label.target())?
     {
-        if let Some(location) = declaration(snapshot, &target)? {
+        if let Some(location) = declaration(snapshot, target.declaration.as_ref())? {
             result["location"] = json!(location);
             format!("{text} resolves to a declaration in //{package}.")
         } else {

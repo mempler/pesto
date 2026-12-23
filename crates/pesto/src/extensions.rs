@@ -85,3 +85,10 @@ impl Request for InferredType {
     type Result = Option<String>;
     const METHOD: &'static str = "pesto/inferredType";
 }
+
+pub(crate) enum ExplainType {}
+impl Request for ExplainType {
+    type Params = lsp_types::TextDocumentPositionParams;
+    type Result = Option<serde_json::Value>;
+    const METHOD: &'static str = "pesto/explainType";
+}

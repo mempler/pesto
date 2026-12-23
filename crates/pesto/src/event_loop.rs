@@ -77,6 +77,7 @@ pub(crate) enum Task {
     BazelReinitialized(Box<Result<crate::bazel::BazelContext, String>>),
     /// Live Bazel flag catalog refreshed from `bazel help flags-as-proto`.
     FlagCatalogRefreshed(pesto_bazel::bazel_flags::FlagCatalog),
+    StubsRefreshed(pesto_bazel::Builtins),
 }
 
 #[derive(Debug)]
@@ -266,7 +267,8 @@ impl Server {
                 .on::<extensions::Targets>(workspace::targets)
                 .on::<extensions::TargetAtCursor>(workspace::target_at_cursor)
                 .on::<extensions::ResolveLabel>(workspace::resolve_label)
-                .on::<extensions::InferredType>(workspace::inferred_type);
+                .on::<extensions::InferredType>(workspace::inferred_type)
+                .on::<extensions::ExplainType>(workspace::explain_type);
         }
         dispatcher
             .on::<extensions::ShowSyntaxTree>(requests::show_syntax_tree)
@@ -532,15 +534,8 @@ impl Server {
                             self.document_manager
                                 .write()
                                 .update_workspace(workspace.clone(), external_output_base.clone());
-                            let mut builtins = crate::server::load_bazel_builtins();
-                            if !self.config.args.stub_paths.is_empty() {
-                                let extra =
-                                    crate::stubs::load_stub_builtins(&self.config.args.stub_paths);
-                                crate::stubs::merge_builtins(&mut builtins, extra);
-                            }
-                            self.analysis.set_builtin_defs(builtins, bazel_cx.rules);
+                            self.analysis.set_rule_defs(bazel_cx.rules);
                             self.loader.enable_background_mappings(false);
-                            self.analysis.invalidate_type_inference();
                             self.refresh_flag_catalog();
                             if self.bzlmod_enabled {
                                 let names = std::fs::read_to_string(workspace.join("MODULE.bazel"))
@@ -580,6 +575,16 @@ impl Server {
                 if retry {
                     self.retry_bazel_init();
                 }
+            }
+            Task::StubsRefreshed(builtins) => {
+                if self.refreshing_stubs.needs_retry() {
+                    self.refresh_stubs();
+                    return;
+                }
+                self.analysis.set_builtin_globals(builtins);
+                self.workspace.changed();
+                self.force_analysis_for_files
+                    .extend(self.document_manager.read().open_file_ids());
             }
             Task::FlagCatalogRefreshed(catalog) => {
                 if self.refreshing_flags.needs_retry() {
