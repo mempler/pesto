@@ -7,6 +7,23 @@ const root = path.resolve(__dirname, '../..');
 const { contributes } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 const commands = new Set(contributes.commands.map((item: { command: string }) => item.command));
 
+it('recognizes BUILD files without claiming unrelated build scripts and data', () => {
+  const language = contributes.languages.find((item: { id: string }) => item.id === 'starlark');
+  // VS Code matches filename patterns case-insensitively before checking extensions.
+  const claims = (filename: string) => {
+    const name = filename.toLowerCase();
+    return language.filenames.some((file: string) => file.toLowerCase() === name)
+      || language.filenamePatterns.some((pattern: string) => path.matchesGlob(name, pattern.toLowerCase()))
+      || language.extensions.some((ext: string) => name.endsWith(ext.toLowerCase()));
+  };
+  for (const file of ['BUILD', 'BUILD.bazel', 'uncrustify.BUILD', 'custom.BUILD.bazel', 'build.bzl']) {
+    assert.ok(claims(file), file);
+  }
+  const unrelated = ['build.proto', 'build.builtins.json', 'build.rs', 'build.yml', 'build.gradle.kts', 'build.sh'];
+  assert.deepEqual(unrelated.filter(claims), []);
+  assert.equal(claims('BUILD.foo'), false, 'Custom BUILD suffixes require an explicit file association');
+});
+
 it('keeps target navigation distinct from filtering and avoids flooding editor context menus', () => {
   const menus = contributes.menus;
   const title = menus['view/title'];

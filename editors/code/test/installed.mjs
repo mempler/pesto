@@ -71,7 +71,18 @@ try {
     fs.writeFileSync(path.join(dir, 'pkg/BUILD.bazel'), 'filegroup(name = "shared", srcs = ["input.txt"])\n');
   }
   const multi = path.join(root, 'multi.code-workspace');
-  write(multi, { folders: roots.map((path) => ({ path })) });
+  // Open a subfolder in the first project, then navigate to a BUILD in a
+  // sibling package. The other project has the same target label.
+  const editor = path.join(roots[0], 'editors/code');
+  fs.mkdirSync(editor, { recursive: true });
+  write(multi, { folders: [{ path: editor }, { path: roots[1] }] });
+  const overlap = path.join(root, 'overlap.code-workspace');
+  const child = path.join(roots[0], 'pkg');
+  const docs = path.join(root, 'docs');
+  fs.mkdirSync(docs);
+  fs.mkdirSync(path.join(child, '.vscode'));
+  write(path.join(child, '.vscode/settings.json'), { 'pesto.bazel.buildArgs': ['--define=scope=child'] });
+  write(overlap, { folders: [roots[0], child, roots[1], docs].map(dir => ({ path: dir })) });
   const mock = path.join(root, 'record task.cjs');
   fs.writeFileSync(mock, `
     const fs = require('node:fs');
@@ -81,11 +92,11 @@ try {
     fs.renameSync(receipt + '.tmp', receipt);
   `);
 
-  for (const mode of ['restricted', 'bundled', 'multi', 'subfolder', 'custom']) {
+  for (const mode of ['restricted', 'bundled', 'multi', 'subfolder', 'overlap', 'custom']) {
     // A fresh folder prevents editors restored from a prior session from
     // activating Pesto before the first debug request.
-    const taskMode = mode === 'multi' || mode === 'subfolder';
-    const workspace = mode === 'multi' ? multi :
+    const taskMode = mode === 'multi' || mode === 'subfolder' || mode === 'overlap';
+    const workspace = mode === 'multi' ? multi : mode === 'overlap' ? overlap :
       mode === 'subfolder' ? path.join(roots[0], 'pkg') : path.join(root, mode);
     if (taskMode) {
       write(settingsFile, { ...settings, 'pesto.bazelPath': process.execPath, 'pesto.bazel.startupArgs': [mock] });

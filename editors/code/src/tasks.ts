@@ -13,7 +13,7 @@ import {
   cursorParams, indexClient, IndexedTarget, isBinaryRule, isTestRule,
   requestPage, targetInRoot, validTargetLabel,
 } from './workspaceIndex.js';
-import { CommandOrigin, readPestoConfig, resolveCommandOrigin, showNotification } from './util.js';
+import { CommandOrigin, readPestoConfig, resolveCommandOrigin, showNotification, workspaceFolderForUri } from './util.js';
 
 export const BAZEL_TASK_TYPE = 'bazel';
 
@@ -30,14 +30,18 @@ export type TargetFilter = 'all' | 'test' | 'binary';
 
 // The server supplies a label only. Preserve its originating document when
 // VS Code invokes a lens after focus has moved elsewhere.
-export const provideCodeLenses: Middleware['provideCodeLenses'] = async (document, token, next) => {
+export const provideCodeLenses: NonNullable<Middleware['provideCodeLenses']> = async (document, token, next) => {
+  const workspaceFolder = workspaceFolderForUri(document.uri);
+  if (!workspaceFolder && vscode.workspace.workspaceFolders?.length) {
+    return [];
+  }
   const lenses = await next(document, token);
   for (const lens of lenses ?? []) {
     const command = lens.command;
     if (command?.command === 'pesto.bazelBuild' || command?.command === 'pesto.bazelTest') {
       const targetLabel = command.arguments?.[0];
       if (typeof targetLabel === 'string' && validTargetLabel(targetLabel)) {
-        command.arguments = [{ targetLabel, buildFileUri: document.uri }];
+        command.arguments = [{ targetLabel, buildFileUri: document.uri, workspaceFolder }];
       } else {
         command.command = '';
         command.arguments = [];
@@ -123,7 +127,11 @@ export class BazelTaskProvider implements vscode.TaskProvider {
       if (folder.uri.scheme !== 'file') {
         continue;
       }
-      const origin = taskOrigin(folder);
+      const root = findNearestBazelRootSync(folder.uri.fsPath);
+      if (!root) {
+        continue;
+      }
+      const origin = { folder, root };
       const { bazel, bazelPath } = bazelSettings(folder);
       tasks.push(
         createBazelTask(

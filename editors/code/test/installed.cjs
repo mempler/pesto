@@ -60,10 +60,12 @@ async function attach(folder) {
 
 async function checkTasks(root, mode) {
   const folders = vscode.workspace.workspaceFolders;
-  assert.equal(folders.length, mode === 'multi' ? 2 : 1);
+  assert.equal(folders.length, mode === 'overlap' ? 4 : mode === 'multi' ? 2 : 1);
+  const roots = mode === 'overlap' ? [folders[0].uri.fsPath, folders[2].uri.fsPath] : mode === 'multi'
+    ? [path.resolve(folders[0].uri.fsPath, '../..'), folders[1].uri.fsPath]
+    : [path.dirname(folders[0].uri.fsPath)];
   const receipt = path.join(root, 'task.json');
-  for (const folder of folders) {
-    const cwd = mode === 'multi' ? folder.uri.fsPath : path.dirname(folder.uri.fsPath);
+  for (const cwd of roots) {
     const doc = await vscode.workspace.openTextDocument(path.join(cwd, 'pkg/BUILD.bazel'));
     await vscode.window.showTextDocument(doc);
     let builds;
@@ -75,10 +77,10 @@ async function checkTasks(root, mode) {
     assert.equal(builds.length, 1, 'Only the owning language server should provide lenses');
     const { command, arguments: args } = builds[0].command;
     // An editor change between rendering and invoking a lens must not redirect it.
-    const other = folders.find(item => item !== folder);
+    const other = roots.find(item => item !== cwd);
     if (other) {
       await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(
-        path.join(other.uri.fsPath, 'pkg/BUILD.bazel')));
+        path.join(other, 'pkg/BUILD.bazel')));
     }
     const input = vscode.Uri.file(path.join(cwd, 'pkg/input.txt'));
     const rules = await vscode.commands.executeCommand('pesto.gotoBazelRules', input.toString());
@@ -89,7 +91,8 @@ async function checkTasks(root, mode) {
     const task = JSON.parse(fs.readFileSync(receipt, 'utf8'));
     fs.unlinkSync(receipt);
     assert.equal(path.relative(cwd, task.cwd), '');
-    assert.deepEqual(task.args, ['build', '//pkg:shared']);
+    const child = mode === 'subfolder' || (mode === 'overlap' && cwd === roots[0]);
+    assert.deepEqual(task.args, ['build', ...(child ? ['--define=scope=child'] : []), '//pkg:shared']);
   }
 }
 
@@ -98,7 +101,7 @@ exports.run = async function () {
   const mode = process.env.PESTO_TEST_MODE;
   const ext = vscode.extensions.getExtension('mempler.pesto');
   assert.ok(ext);
-  if (mode === 'multi' || mode === 'subfolder') {
+  if (mode === 'multi' || mode === 'subfolder' || mode === 'overlap') {
     assert.ok(vscode.workspace.isTrusted);
     await ext.activate();
     await checkTasks(root, mode);

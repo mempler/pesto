@@ -26,6 +26,7 @@ const load = compileFunction(bundle.outputFiles[0]?.text ?? '', ['module', 'requ
 
 class Uri {
   constructor(readonly fsPath: string, readonly scheme = 'file') {}
+  static file(value: string) { return new Uri(value); }
   toString() { return this.scheme === 'file' ? pathToFileURL(this.fsPath).href : this.fsPath; }
   static parse(value: string) {
     return value.startsWith('file:') ? new Uri(fileURLToPath(value)) : new Uri(value, value.split(':')[0]);
@@ -108,7 +109,10 @@ function host(t: TestContext, failFirst?: 'missing' | 'launch') {
         provider.onDidChange(uri => refreshes.push([scheme, uri.scheme])),
       textDocuments: [],
       isTrusted: true, workspaceFolders: [folder, other],
-      getWorkspaceFolder: (uri: Uri) => [folder, other].find(entry => uri.fsPath === entry.uri.fsPath),
+      getWorkspaceFolder(this: { workspaceFolders: (typeof folder)[] }, uri: Uri) {
+        return this.workspaceFolders.toSorted((a, b) => b.uri.fsPath.length - a.uri.fsPath.length)
+          .find(entry => uri.fsPath === entry.uri.fsPath || uri.fsPath.startsWith(entry.uri.fsPath + path.sep));
+      },
       getConfiguration: (_section: string, scope: unknown) => ({
         get: (name: string, value: unknown) => {
           configReads.set(name, scope);
@@ -129,6 +133,7 @@ function host(t: TestContext, failFirst?: 'missing' | 'launch') {
     },
   };
   const clients: MockClient[] = [];
+  const starts: (() => Promise<void>)[] = [];
   type Capabilities = { executeCommandProvider?: { commands: string[] } };
   class MockClient {
     get initializeResult() { return {
@@ -147,6 +152,14 @@ function host(t: TestContext, failFirst?: 'missing' | 'launch') {
       documentSelector: { scheme: string; pattern?: unknown }[];
       initializationOptions: { workspaceIndex?: boolean };
       synchronize: { fileEvents: Watcher | Watcher[] };
+      middleware: {
+        didOpen?(doc: { uri: Uri }, next: () => void): Promise<void>;
+        didChange?(event: { document: { uri: Uri } }, next: () => void): Promise<void>;
+        provideHover?(doc: { uri: Uri }, pos: undefined, token: undefined, next: () => void): unknown;
+        provideCodeLenses(doc: { uri: Uri }, token: undefined, next: () => unknown[]): unknown;
+        handleDiagnostics?(uri: Uri, items: unknown[], next: () => void): void;
+        provideWorkspaceSymbols?(query: string, token: undefined, next: () => unknown[]): unknown;
+      };
     }) {
       this.capabilities = {
         executeCommandProvider: { commands: ['pesto.gotoBazelRules', options.workspaceFolder.name + '.other'] },
@@ -154,7 +167,7 @@ function host(t: TestContext, failFirst?: 'missing' | 'launch') {
       clients.push(this);
     }
     setTrace() {}
-    stop() {}
+    stop() { this.state = 0; }
     state = 2;
     onDidChangeState(callback: typeof this.onState) { this.onState = callback; return { dispose() {} }; }
     onNotification(id: string, callback: typeof this.notify) {
@@ -162,7 +175,8 @@ function host(t: TestContext, failFirst?: 'missing' | 'launch') {
       this.notify = callback;
       return { dispose() {} };
     }
-    start() {
+    async start() {
+      await starts.shift()?.();
       if (failFirst === 'launch' && this.options.workspaceFolder === folder) {
         throw new Error('test launch failure');
       }
@@ -186,7 +200,10 @@ function host(t: TestContext, failFirst?: 'missing' | 'launch') {
     StatusController: new () => unknown;
     PestoClientManager: new (...args: unknown[]) => {
       start(): Promise<void>;
+      restart(): Promise<void>;
+      readonly bazelFolders: readonly (typeof folder)[];
       stop(): Promise<void>;
+      getClientForUri(uri: Uri): MockClient | undefined;
       retryWorkspace(selected?: typeof folder): Promise<void>;
       setOnWorkspaceChanged(handler: () => void): void;
       refreshStatus(): void;
@@ -200,7 +217,7 @@ function host(t: TestContext, failFirst?: 'missing' | 'launch') {
     { extensionPath: __dirname }, { info() {}, warn() {}, error() {} }, new entry.exports.StatusController(),
   );
   return {
-    manager, api, clients, watchers, stubPaths, folder, other, activeTextEditor, item, temp,
+    manager, api, clients, starts, watchers, stubPaths, folder, other, activeTextEditor, item, temp,
     activeEditors, refreshes, configReads,
     extension: entry.exports, commands, handlers, adapters, ready: ready.promise,
     grantTrust() { api.workspace.isTrusted = true; assert.ok(grant); grant(); },
@@ -260,6 +277,130 @@ it('uses a literal base URI for each multi-root document selector', async (t) =>
       assert.deepEqual(filter.pattern, { baseUri: workspaceFolder.uri.toString(), pattern: '**/*' });
     }
   }
+});
+
+it('keeps language features and status on a sibling package opened from the target picker', async (t) => {
+  const { manager, clients, api, folder, other, activeTextEditor, item, temp } = host(t);
+  const editor = { name: 'code', uri: new Uri(path.join(folder.uri.fsPath, 'editors/code')) };
+  fs.mkdirSync(editor.uri.fsPath, { recursive: true });
+  api.workspace.workspaceFolders = [other, editor];
+  await manager.start();
+  const sibling = new Uri(path.join(folder.uri.fsPath, 'crates/pesto/BUILD.bazel'));
+  activeTextEditor.document.uri = sibling;
+  manager.refreshStatus();
+  assert.equal(manager.getClientForUri(sibling), clients[1]);
+  assert.match(item.text, /code-version/);
+  const selector = clients[1]?.options.documentSelector.find(filter => filter.scheme === 'file');
+  assert.deepEqual(selector?.pattern, { baseUri: folder.uri.toString(), pattern: '**/*' });
+  assert.equal(manager.getClientForUri(new Uri(path.join(temp, 'unrelated/BUILD'))), undefined);
+  const nested = path.join(folder.uri.fsPath, 'third_party');
+  fs.mkdirSync(nested);
+  fs.writeFileSync(path.join(nested, 'MODULE.bazel'), '');
+  assert.equal(manager.getClientForUri(new Uri(path.join(nested, 'BUILD'))), undefined);
+  await manager.stop();
+});
+
+it('does not assign a sibling file to either of two subfolders sharing one Bazel root', async (t) => {
+  const { manager, clients, api, folder } = host(t);
+  const folders = ['one', 'two'].map(name => ({ name, uri: new Uri(path.join(folder.uri.fsPath, name)) }));
+  for (const sub of folders) {
+    fs.mkdirSync(sub.uri.fsPath);
+  }
+  api.workspace.workspaceFolders = folders;
+  await manager.start();
+  assert.equal(manager.getClientForUri(new Uri(path.join(folder.uri.fsPath, 'BUILD'))), undefined);
+  for (const client of clients) {
+    const sub = client.options.workspaceFolder;
+    assert.equal(manager.getClientForUri(new Uri(path.join(sub.uri.fsPath, 'BUILD'))), client);
+    const selector = client.options.documentSelector.find(filter => filter.scheme === 'file');
+    assert.deepEqual(selector?.pattern, { baseUri: sub.uri.toString(), pattern: '**/*' });
+  }
+  await manager.stop();
+});
+
+it('keeps unavailable Bazel folders in the index while omitting unmarked folders', async (t) => {
+  const { manager, api, temp, folder, other } = host(t, 'missing');
+  const plain = { name: 'docs', uri: new Uri(path.join(temp, 'docs')) };
+  fs.mkdirSync(plain.uri.fsPath);
+  api.workspace.workspaceFolders = [folder, plain, other];
+  await manager.start();
+  assert.deepEqual(manager.bazelFolders, [folder, other]);
+  await manager.stop();
+  assert.deepEqual(manager.bazelFolders, []);
+});
+
+for (const nestedRepo of [false, true]) {
+  it('only serves documents from the closest ' + (nestedRepo ? 'repository' : 'subfolder'), async (t) => {
+    const { manager, api, folder, clients } = host(t);
+    const nested = { name: 'nested', uri: new Uri(path.join(folder.uri.fsPath, 'pkg')) };
+    fs.mkdirSync(nested.uri.fsPath);
+    if (nestedRepo) {
+      fs.writeFileSync(path.join(nested.uri.fsPath, 'MODULE.bazel'), '');
+    }
+    api.workspace.workspaceFolders = [folder, nested];
+    await manager.start();
+    assert.equal(clients.length, 2);
+    for (const owner of [folder, nested]) {
+      const doc = { uri: new Uri(path.join(owner.uri.fsPath, 'BUILD')) };
+      const symbol = { location: doc };
+      assert.equal(manager.getClientForUri(doc.uri)?.options.workspaceFolder, owner);
+      for (const { options: { workspaceFolder, middleware } } of clients) {
+        const events: string[] = [];
+        await (middleware.didOpen ?? ((_, next) => next()))(doc, () => events.push('open'));
+        await (middleware.didChange ?? ((_, next) => next()))({ document: doc }, () => events.push('change'));
+        await (middleware.provideHover ?? ((_, _p, _t, next) => next()))(doc, undefined, undefined,
+          () => events.push('hover'));
+        await middleware.provideCodeLenses(doc, undefined, () => { events.push('lens'); return []; });
+        (middleware.handleDiagnostics ?? ((_, _items, next) => next()))(doc.uri, [], () => events.push('diagnostics'));
+        const symbols = await (middleware.provideWorkspaceSymbols ?? ((_, _t, next) => next()))('', undefined, () => [symbol]);
+        const owns = workspaceFolder === owner;
+        assert.deepEqual(events, owns ? ['open', 'change', 'hover', 'lens', 'diagnostics'] : []);
+        assert.deepEqual(symbols, owns ? [symbol] : []);
+      }
+    }
+    await manager.stop();
+  });
+}
+
+for (const phase of ['start', 'restart'] as const) {
+  it('applies the latest folder change during ' + phase + ' and retires all prior clients', async (t) => {
+    const { manager, api, starts, clients, watchers, folder, other } = host(t);
+    api.workspace.workspaceFolders = [folder];
+    if (phase === 'restart') {
+      await manager.start();
+    }
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    starts.push(() => { entered.resolve(); return resume.promise; });
+    const pending = manager[phase]();
+    await entered.promise;
+    api.workspace.workspaceFolders = [folder, other];
+    const add = manager.restart();
+    api.workspace.workspaceFolders = [other];
+    const remove = manager.restart();
+    resume.resolve();
+    await Promise.all([pending, add, remove]);
+    assert.deepEqual(clients.at(-2)?.requests, [], 'skip status requests for a superseded startup');
+    assert.deepEqual(clients.filter(c => c.state === 2).map(c => c.options.workspaceFolder), [other]);
+    assert.equal(manager.getClientForUri(other.uri)?.options.workspaceFolder, other);
+    await manager.stop();
+    assert.ok(watchers.every(watcher => watcher.disposed));
+  });
+}
+
+it('stopping during startup cancels the remaining folders and disposes watchers', async (t) => {
+  const { manager, starts, clients, watchers } = host(t);
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  starts.push(() => { entered.resolve(); return resume.promise; });
+  const pending = manager.start();
+  await entered.promise;
+  const stopping = manager.stop();
+  resume.resolve();
+  await Promise.all([pending, stopping]);
+  assert.equal(clients.length, 1);
+  assert.equal(clients[0]?.state, 0);
+  assert.ok(watchers.every(watcher => watcher.disposed));
 });
 
 it('retries the root chosen in the tree even with another editor active', async (t) => {

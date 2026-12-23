@@ -1,5 +1,6 @@
+import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { findNearestBazelRoot } from './bazel.js';
+import { findNearestBazelRoot, findNearestBazelRootSync } from './bazel.js';
 import {
   DEFAULT_ANALYSIS_DEBOUNCE_INTERVAL,
   PestoConfig,
@@ -114,6 +115,40 @@ export interface CommandOrigin {
   uri?: vscode.Uri;
 }
 
+// Target navigation can open a package outside the VS Code folder. Use that
+// folder's settings only if it uniquely represents the file's Bazel root.
+// A direct VS Code match takes precedence, including for nested folders.
+export function workspaceFolderForUri(uri: vscode.Uri): vscode.WorkspaceFolder | undefined {
+  const direct = vscode.workspace.getWorkspaceFolder(uri);
+  const folders = vscode.workspace.workspaceFolders;
+  if (direct || uri.scheme !== 'file' || !folders?.length) {
+    return direct;
+  }
+  const root = findNearestBazelRootSync(uri.fsPath);
+  if (!root) {
+    return undefined;
+  }
+  let owner: vscode.WorkspaceFolder | undefined;
+  for (const folder of folders) {
+    if (folder.uri.scheme !== 'file') {
+      continue;
+    }
+    const relative = path.relative(root, folder.uri.fsPath);
+    if (path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep)) {
+      continue;
+    }
+    // A folder beneath the same directory can be a separate Bazel repository.
+    const candidate = findNearestBazelRootSync(folder.uri.fsPath);
+    if (candidate && !path.relative(root, candidate)) {
+      if (owner) {
+        return undefined;
+      }
+      owner = folder;
+    }
+  }
+  return owner;
+}
+
 export async function resolveCommandOrigin(arg?: unknown): Promise<CommandOrigin | undefined> {
   let uri: vscode.Uri | undefined;
   let scope: vscode.Uri | undefined;
@@ -149,7 +184,7 @@ export async function resolveCommandOrigin(arg?: unknown): Promise<CommandOrigin
 
   const source = uri ?? scope;
   const folders = vscode.workspace.workspaceFolders ?? [];
-  let folder = source ? vscode.workspace.getWorkspaceFolder(source) : undefined;
+  let folder = source ? workspaceFolderForUri(source) : undefined;
   if (source && (!folder || source.scheme !== 'file')) {
     if (arg !== undefined) {
       // Never redirect stale tree items or outside resources.

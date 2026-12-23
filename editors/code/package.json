@@ -123,7 +123,7 @@
             "default": false,
             "scope": "resource",
             "order": 5,
-            "markdownDescription": "Enable experimental completions for Bazel target labels in the current workspace."
+            "markdownDescription": "Supplement indexed BUILD labels with Bazel query results, including generated targets. Local labels are available with workspace indexing. This setting has no effect in Local Only mode."
           }
         }
       },
@@ -1020,6 +1020,24 @@
         ]
       }
     ],
+    "semanticTokenModifiers": [
+      {
+        "id": "bazelRule",
+        "description": "A Bazel rule, repository rule or subrule."
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "starlark",
+        "scopes": {
+          "function.bazelRule": ["entity.name.function.rule.starlark"],
+          "function.defaultLibrary.bazelRule": ["entity.name.function.rule.starlark"],
+          "macro": ["entity.name.function.macro.starlark"],
+          "method": ["entity.name.function.member.starlark"],
+          "function.defaultLibrary": ["support.function.starlark"]
+        }
+      }
+    ],
     "grammars": [
       {
         "language": "starlark",
@@ -1062,7 +1080,6 @@
         ],
         "filenamePatterns": [
           "*.MODULE.bazel",
-          "BUILD.*",
           "*.BUILD",
           "*.BUILD.bazel",
           "*.query.bzl"

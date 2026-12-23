@@ -1,3 +1,4 @@
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { LanguageClient } from 'vscode-languageclient/node';
 import type { PestoClientManager } from './client.js';
@@ -69,6 +70,56 @@ export function indexClient(manager: PestoClientManager, uri: vscode.Uri): Langu
   }
   const client = manager.getClientForUri(uri);
   return client && supportsWorkspaceIndex(client) ? client : undefined;
+}
+
+// A repository may appear as a standalone workspace, through one or more
+// open package folders, and as a nested repository in another server's index.
+// Query its canonical root once, preferring a complete, direct index.
+export function targetWorkspaces(manager: PestoClientManager) {
+  const entries = manager.bazelFolders.map(folder => ({
+    folder,
+    client: indexClient(manager, folder.uri),
+    status: manager.statusFor(folder),
+    repositories: [] as string[],
+  }));
+  const owners = new Map<string, { entry: typeof entries[number]; repository: string; rank: number }>();
+  for (const entry of entries) {
+    const { client, folder, status } = entry;
+    if (!client || !status || status.index === 'disabled') {
+      continue;
+    }
+    for (const repository of status.repositories) {
+      // Both fields come from the server's canonical URL conversion. Group
+      // them before loading any pages so response order cannot pick a winner.
+      const root = repository || status.rootUri;
+      const key = process.platform === 'win32' ? root.toLowerCase() : root;
+      const direct = repository ? 0 : root === folder.uri.toString() ? 2 : 1;
+      const rank = (status.index === 'ready' ? 3 : 0) + direct;
+      const current = owners.get(key);
+      if (!current || rank > current.rank) {
+        owners.set(key, { entry, repository, rank });
+      }
+    }
+  }
+  for (const { entry, repository } of owners.values()) {
+    entry.repositories.push(repository);
+  }
+  // Keep failed, pending and disabled folders visible so they can be repaired.
+  return entries.filter(({ client, status, repositories }) =>
+    !client || !status?.repositories.length || status.index === 'disabled' || repositories.length > 0);
+}
+
+// Keep the index request on its original server, but use the most specific
+// open folder for actions on this package (and its per-folder settings).
+export function packageFolder(
+  manager: PestoClientManager, source: vscode.WorkspaceFolder, root: vscode.Uri, pkg: string,
+): vscode.WorkspaceFolder {
+  const owner = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(path.join(root.fsPath, pkg)));
+  const uri = owner && owner !== source && manager.statusFor(owner)?.rootUri;
+  if (owner && uri && !path.relative(vscode.Uri.parse(uri).fsPath, root.fsPath)) {
+    return owner;
+  }
+  return source;
 }
 
 export function cursorParams(editor: vscode.TextEditor) {

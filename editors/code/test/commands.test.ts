@@ -32,6 +32,7 @@ after(() => fs.rmSync(temp, { recursive: true, force: true }));
 class Uri {
   readonly scheme = 'file';
   constructor(readonly fsPath: string) {}
+  static file(value: string) { return new Uri(value); }
   toString() { return pathToFileURL(this.fsPath).href; }
   static parse(value: string) { return new Uri(fileURLToPath(value)); }
   static joinPath(base: Uri, ...parts: string[]) {
@@ -90,6 +91,7 @@ function host(active?: Uri, folders: Folder[] = [a.folder, b.folder]) {
     'pesto/targets': { packages: [], targets: [target], revision: 1, total: 1, partial: false },
   };
   const clientManager = {
+    bazelFolders: folders,
     retryWorkspace: (folder?: Folder) => retries.push(folder),
     statusFor: (folder: Folder) => folder === sub.folder && folders[0] !== sub.folder
       ? { ...status, rootUri: new Uri(sub.root).toString() } : status,
@@ -155,8 +157,9 @@ function host(active?: Uri, folders: Folder[] = [a.folder, b.folder]) {
       findFiles: () => { scans.push('findFiles'); return []; },
       fs: { readFile: (uri: Uri) => fs.readFileSync(uri.fsPath) },
       openTextDocument: document,
-      getWorkspaceFolder: (uri: Uri) => folders.find(({ uri: base }) =>
-        uri.fsPath === base.fsPath || uri.fsPath.startsWith(base.fsPath + path.sep)),
+      getWorkspaceFolder: (uri: Uri) => folders.filter(({ uri: base }) =>
+        uri.fsPath === base.fsPath || uri.fsPath.startsWith(base.fsPath + path.sep))
+        .sort((left, right) => right.uri.fsPath.length - left.uri.fsPath.length)[0],
       getConfiguration: () => ({
         get: (key: string, fallback: unknown) => {
           if (key === 'bazel.startupArgs') {
@@ -201,7 +204,7 @@ function host(active?: Uri, folders: Folder[] = [a.folder, b.folder]) {
     log: { info() {}, warn() {}, error() {} },
   });
   return {
-    api, calls, labels, launches, tree, requests, messages, revealed, scans, refreshes,
+    api, calls, labels, launches, tree, requests, messages, revealed, scans, refreshes, clientManager,
     capabilities, status, responses, target, settings, retries, executed, ...entry.exports,
     async run(name: string, arg?: unknown) {
       const command = commands.get('pesto.' + name);
@@ -256,6 +259,73 @@ it('does not retarget a lens when focus has moved', async () => {
   assert.deepEqual(h.calls, [
     { command: b.root + '/bazelw', args: ['test', '//pkg:test'], cwd: b.root },
   ]);
+});
+
+it('routes sibling package lenses, check and debug through the owning subfolder after focus moves', async () => {
+  const sibling = new Uri(path.join(sub.root, 'crates/pesto/BUILD.bazel'));
+  const h = host(a.build, [a.folder, sub.folder]);
+  const targetLabel = '//crates/pesto:pesto';
+  const lenses = await h.provideCodeLenses({ uri: sibling }, {}, () => [
+    { command: { command: 'pesto.bazelBuild', arguments: [targetLabel] } },
+  ]);
+  const origin = lenses[0]?.command.arguments[0];
+  await h.run('bazelBuild', origin);
+  await h.run('runCheck', sibling);
+  await h.run('bazelDebug', origin);
+  const binary = sub.folder.uri.fsPath + '/bazelw';
+  assert.deepEqual(h.calls, [
+    { command: binary, args: ['build', targetLabel], cwd: sub.root },
+    { command: process.execPath, args: ['check', '--bazel_path', binary, '.'], cwd: sub.root },
+  ]);
+  assert.deepEqual(h.launches, [{ folder: sub.folder, cwd: sub.root, targets: [targetLabel] }]);
+});
+
+it('uses the active sibling package for label, workspace menu and generated debug configurations', async () => {
+  const sibling = new Uri(path.join(sub.root, 'crates/pesto/BUILD.bazel'));
+  const h = host(sibling, [a.folder, sub.folder]);
+  h.responses['pesto/targetAtCursor'] = { ...h.target, package: 'crates/pesto', name: 'pesto',
+    label: '//crates/pesto:pesto' };
+  await h.run('copyLabel');
+  assert.deepEqual(h.labels, ['//crates/pesto:pesto']);
+  Object.assign(h.api.window, {
+    showQuickPick: (items: { command?: string }[]) => items.find(item => item.command === 'pesto.runCheck'),
+  });
+  await h.run('workspaceActions');
+  assert.equal(h.executed.find(item => item.id === 'pesto.runCheck')?.args[0], sibling);
+  const debug = new h.StarlarkDebugConfigurationProvider();
+  assert.deepEqual(debug.provideDebugConfigurations(sub.folder)[0]?.targets, []);
+  assert.deepEqual(debug.provideDebugConfigurations(a.folder)[0]?.targets, ['//...']);
+});
+
+it('ignores ambiguous siblings, closed tree folders and unopened independent nested repositories', async () => {
+  const second = { name: 'tools', uri: new Uri(path.join(sub.root, 'tools')) };
+  fs.mkdirSync(second.uri.fsPath);
+  const folders = [a.folder, sub.folder];
+  const stale = host(a.build, folders);
+  const rendered = await stale.provideCodeLenses({ uri: sub.build }, {}, () => [
+    { command: { command: 'pesto.bazelBuild', arguments: ['//editors/code:bundle'] } },
+  ]);
+  folders[1] = second;
+  await stale.run('bazelBuild', rendered[0]?.command.arguments[0]);
+  assert.deepEqual(stale.calls, []);
+  const ambiguous = host(a.build, [a.folder, sub.folder, second]);
+  await ambiguous.run('bazelBuild', { targetLabel: '//:pesto', buildFileUri: new Uri(path.join(sub.root, 'BUILD')) });
+  assert.deepEqual(ambiguous.calls, []);
+  const nested = workspace('sub/vendor');
+  const h = host(a.build, [a.folder, sub.folder]);
+  await h.run('bazelBuild', { targetLabel: '//:pesto', workspaceFolder: second });
+  await h.run('bazelBuild', { targetLabel: '//:pesto', buildFileUri: nested.build });
+  await h.run('bazelBuild', { targetLabel: '//:pesto', buildFileUri: new Uri(path.join(temp, 'outside/BUILD')) });
+  assert.deepEqual(h.calls, []);
+});
+
+it('omits automatic Bazel tasks for unrelated non-Bazel folders in a mixed workspace', () => {
+  const notes = { name: 'notes', uri: new Uri(path.join(temp, 'notes')) };
+  fs.mkdirSync(notes.uri.fsPath);
+  const h = host(a.build, [notes, a.folder]);
+  const tasks = new h.BazelTaskProvider().provideTasks();
+  assert.equal(tasks.length, 4);
+  assert.ok(tasks.every(task => task.execution.cwd === a.root));
 });
 
 it('does nothing on cancelled workspace selection or an unrelated explicit URI', async () => {
@@ -696,6 +766,53 @@ it('makes the active target filter visible, cancellable and clearable without an
   assert.equal(h.requests.at(-1)?.params.search, undefined);
   assert.ok(h.executed.some(({ id, args }) =>
     id === 'setContext' && args[0] === 'pesto.targetsFiltered' && args[1] === false));
+});
+
+it('omits plain folders from the targets tree while keeping disabled and unavailable Bazel roots visible', async () => {
+  const docs = { name: 'notes', uri: new Uri(path.join(temp, 'docs')) };
+  const h = host(a.build, [a.folder, docs, b.folder]);
+  h.clientManager.bazelFolders = [a.folder, b.folder];
+  h.clientManager.statusFor = folder => ({ ...h.status, rootUri: folder.uri.toString(), index: 'disabled' });
+  const roots = await h.tree.getChildren();
+  assert.deepEqual(roots.map(item => item.label), ['a', 'b']);
+  const [disabled] = await h.tree.getChildren(roots[1]);
+  assert.equal(disabled?.command?.command, 'pesto.openIndexSettings');
+  h.capabilities.pestoWorkspaceIndex = false;
+  const [unavailable] = await h.tree.getChildren(roots[0]);
+  assert.equal(unavailable?.command?.command, 'pesto.showOutputChannel');
+  assert.equal(h.requests.length, 0);
+});
+
+it('shows a nested repository only under its own folder when also indexed by its parent', async () => {
+  const child = workspace('a/vendor/child');
+  const h = host(a.build, [a.folder, child.folder]);
+  h.clientManager.statusFor = folder => ({
+    ...h.status, rootUri: folder.uri.toString(), index: 'ready',
+    repositories: folder === a.folder ? ['', child.folder.uri.toString()] : [''],
+  });
+  h.responses['pesto/targets'] = { packages: ['pkg'], targets: [], total: 1, revision: 1 };
+  const roots = await h.tree.getChildren();
+  assert.equal(roots.length, 2);
+  for (const root of roots) {
+    const items = await h.tree.getChildren(root);
+    assert.deepEqual(items.map(item => item.packageLabel), ['//pkg']);
+  }
+  assert.deepEqual(h.requests.map(r => [r.uri, r.params.repository]),
+    [[a.folder.uri.toString(), ''], [child.folder.uri.toString(), '']]);
+});
+
+it('queries a shared root once while tree actions use the specific package folder settings', async () => {
+  const parent = { name: 'Pesto', uri: new Uri(sub.root) };
+  const h = host(sub.build, [parent, sub.folder]);
+  h.responses['pesto/targets'] = { packages: ['editors/code'], targets: [], total: 1, revision: 1 };
+  const packages = await h.tree.getChildren();
+  assert.deepEqual(packages.map(item => item.packageLabel), ['//editors/code']);
+  await h.run('bazelBuild', packages[0]);
+  h.responses['pesto/targets'] = { targets: [h.target], packages: [], total: 1, revision: 1 };
+  const targets = await h.tree.getChildren(packages[0]);
+  await h.run('bazelBuild', targets[0]);
+  assert.deepEqual(h.requests.map(r => r.uri), [parent.uri.toString(), parent.uri.toString()]);
+  assert.deepEqual(h.calls.map(call => call.command), [sub.folder.uri.fsPath + '/bazelw', sub.folder.uri.fsPath + '/bazelw']);
 });
 
 it('offers useful actions when indexing is disabled, pending or has failed', async () => {

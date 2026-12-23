@@ -9,15 +9,10 @@ import {
 import { StatusController } from './status.js';
 import { BazelTargetsProvider } from './targetsView.js';
 import { BAZEL_TASK_TYPE, BazelTaskProvider } from './tasks.js';
-import { errorMessage, findBazelWorkspaceFolders } from './util.js';
+import { errorMessage } from './util.js';
 import { PestoBuiltinProvider, PestoInspectionProvider } from './virtualDocs.js';
 
 let clientManager: PestoClientManager | undefined;
-
-async function updateHasBazelWorkspaceContext(): Promise<void> {
-  const folders = await findBazelWorkspaceFolders();
-  await vscode.commands.executeCommand('setContext', 'pesto.hasBazelWorkspace', folders.length > 0);
-}
 
 export async function activate(extensionContext: vscode.ExtensionContext): Promise<void> {
   const log = vscode.window.createOutputChannel('Pesto', { log: true });
@@ -51,7 +46,17 @@ async function activateTrusted(
     treeDataProvider: targetsProvider,
     showCollapseAll: true,
   });
-  manager.setOnWorkspaceChanged(() => targetsProvider.scheduleRefresh());
+  let hasBazelWorkspace: boolean | undefined;
+  manager.setOnWorkspaceChanged(() => {
+    // Use the same scan for the view context and the clients. A separate
+    // folder scan can finish after a more recent workspace change.
+    const available = manager.bazelFolders.length > 0;
+    if (available !== hasBazelWorkspace) {
+      hasBazelWorkspace = available;
+      void vscode.commands.executeCommand('setContext', 'pesto.hasBazelWorkspace', available);
+    }
+    targetsProvider.scheduleRefresh();
+  });
   const taskProvider = new BazelTaskProvider();
   const debugConfigProvider = new StarlarkDebugConfigurationProvider(manager);
   const debugAdapterFactory = createDebugAdapterDescriptorFactory(
@@ -81,13 +86,10 @@ async function activateTrusted(
     }),
     vscode.window.onDidChangeActiveTextEditor(() => manager.refreshStatus()),
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
-      void updateHasBazelWorkspaceContext();
       targetsProvider.refresh();
       void manager.restart();
     }),
   );
-
-  await updateHasBazelWorkspaceContext();
 
   try {
     await manager.start();

@@ -16,13 +16,15 @@ const load = compileFunction(bundle.outputFiles[0]?.text ?? '', ['module', 'requ
 class Uri {
   readonly scheme = 'file';
   constructor(readonly fsPath: string) {}
+  static file(value: string) { return new Uri(value); }
   toString() { return pathToFileURL(this.fsPath).href; }
   static parse(value: string) { return new Uri(fileURLToPath(value)); }
 }
 
 function folder(name: string) {
   const uri = new Uri(path.resolve(name));
-  return { name, uri, status: { rootUri: uri.toString(), revision: 2, repositories: [''], index: 'ready' } };
+  return { name, uri, bazel: true, available: true,
+    status: { rootUri: uri.toString(), revision: 2, repositories: [''], index: 'ready' } };
 }
 
 function target(root: string, name: string, repository = '') {
@@ -60,9 +62,13 @@ function host(folders: Folder[], respond: (folder: Folder, request: Request) => 
     hide() { hide.listener?.(); },
     dispose() { this.disposed = true; },
   };
-  const workspace = { isTrusted: trusted, workspaceFolders: folders };
+  const workspace = { isTrusted: trusted, workspaceFolders: folders,
+    getWorkspaceFolder: (uri: Uri) => folders.filter(f =>
+      uri.fsPath === f.uri.fsPath || uri.fsPath.startsWith(f.uri.fsPath + path.sep))
+      .sort((left, right) => right.uri.fsPath.length - left.uri.fsPath.length)[0],
+  };
   const calls: Request[] = [];
-  const clients = new Map(folders.map((f) => [f.uri, {
+  const clients = new Map(folders.filter(f => f.available).map((f) => [f.uri, {
     initializeResult: { capabilities: { experimental: { pestoWorkspaceIndex: true } } },
     sendRequest: async (method: string, request: Request) => {
       assert.equal(method, 'pesto/targets');
@@ -75,11 +81,77 @@ function host(folders: Folder[], respond: (folder: Folder, request: Request) => 
   const require = createRequire(__filename);
   load(entry, (id: string) => id === 'vscode' ? api : require(id));
   const result = entry.exports.pickTarget({
+    bazelFolders: folders.filter(f => f.bazel),
     getClientForUri: (uri: Uri) => clients.get(uri),
-    statusFor: (f: Folder) => f.status,
+    statusFor: (f: Folder) => f.available ? f.status : undefined,
   });
   return { picker, workspace, result, calls, change, accept, hide };
 }
+
+it('skips plain folders without marking healthy results partial but reports a missing Bazel client', async () => {
+  const repo = folder('Pesto');
+  const docs = { ...folder('notes'), bazel: false, available: false };
+  const unavailable = { ...folder('Bolt'), available: false };
+  const healthy = host([repo, docs], () => page(target(repo.status.rootUri, 'run')));
+  await setImmediate();
+  assert.equal(healthy.picker.items.length, 1);
+  assert.doesNotMatch(healthy.picker.prompt ?? '', /partial/i);
+  healthy.picker.hide();
+  await healthy.result;
+  const partial = host([repo, docs, unavailable], () => page(target(repo.status.rootUri, 'run')));
+  await setImmediate();
+  assert.match(partial.picker.prompt, /partial/i);
+  partial.picker.hide();
+  await partial.result;
+});
+
+it('queries each repository once across overlapping folders, retaining identical labels in distinct repos', async () => {
+  const repo = folder('Pesto');
+  const sub = folder('Pesto/editors/code');
+  sub.status.rootUri = repo.status.rootUri;
+  const vendor = folder('Pesto/vendor/lib');
+  repo.status.repositories.push(vendor.status.rootUri);
+  sub.status.repositories.push(vendor.status.rootUri);
+  const other = folder('Bolt');
+  const direct = target(vendor.status.rootUri, 'run');
+  const h = host([sub, repo, vendor, other], (f, request) => {
+    if (f === vendor) {
+      return page(direct);
+    }
+    return page(target(request.repository || f.status.rootUri, 'run', request.repository));
+  });
+  await setImmediate();
+  assert.equal(h.calls.length, 3);
+  assert.equal(h.picker.items.length, 3);
+  const nested = h.picker.items.find(i => i.description?.endsWith(vendor.name));
+  assert.ok(nested);
+  h.picker.selectedItems = [nested];
+  h.accept.listener?.();
+  assert.equal(await h.result, direct);
+});
+
+it('collapses subfolders of one repository even without the parent folder open', async () => {
+  const first = folder('Pesto/editors/code'), second = folder('Pesto/crates');
+  first.status.rootUri = second.status.rootUri = folder('Pesto').status.rootUri;
+  const h = host([first, second], f => page(target(f.status.rootUri, 'run')));
+  await setImmediate();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.picker.items.length, 1);
+  h.picker.hide();
+  await h.result;
+});
+
+it('uses the specific folder in the picker description and shows repeated definitions once', async () => {
+  const a = folder('Pesto'), app = folder('Pesto/app');
+  app.status.rootUri = a.status.rootUri;
+  const item = target(a.status.rootUri, 'run');
+  const h = host([a, app], () => page(item, item));
+  await setImmediate();
+  assert.equal(h.picker.items.length, 1);
+  assert.ok(h.picker.items[0]?.description?.endsWith(app.name));
+  h.picker.hide();
+  await h.result;
+});
 
 it('searches indexed folders and nested repositories and offers only source-backed targets in the requested root', async () => {
   const a = folder('Pesto'), b = folder('Bolt');

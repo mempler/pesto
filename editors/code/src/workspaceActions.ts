@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import type { PestoClientManager } from './client.js';
-import { findBazelWorkspaceFolders, readPestoConfig } from './util.js';
+import { findBazelWorkspaceFolders, readPestoConfig, workspaceFolderForUri } from './util.js';
 
 interface Action extends vscode.QuickPickItem {
   command?: string;
@@ -22,7 +22,7 @@ export async function showWorkspaceActions(manager: PestoClientManager): Promise
     return;
   }
   const uri = vscode.window.activeTextEditor?.document.uri;
-  const active = uri && vscode.workspace.getWorkspaceFolder(uri);
+  const active = uri && workspaceFolderForUri(uri);
   const folders = await findBazelWorkspaceFolders();
   const folder = folders.find(item => item.uri.toString() === active?.uri.toString())
     ?? (folders.length === 1 ? folders[0] : undefined);

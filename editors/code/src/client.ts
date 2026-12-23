@@ -9,6 +9,7 @@ import {
   LanguageClient,
   LanguageClientOptions,
   Message,
+  Middleware,
   ServerOptions,
   State,
   Trace,
@@ -24,6 +25,7 @@ import {
   PESTO_LANGUAGE_IDS,
   readPestoConfig,
   showNotification,
+  workspaceFolderForUri,
 } from './util.js';
 import { supportsWorkspaceIndex, WorkspaceStatus } from './workspaceIndex.js';
 import { BUILTIN_SCHEME } from './virtualDocs.js';
@@ -145,9 +147,74 @@ class PestoErrorHandler implements ErrorHandler {
   }
 }
 
+// VS Code selectors are inclusive. A document below two open folders matches
+// both clients even when each uses a literal base URI. Check ownership before
+// syncing the buffer or producing a result, including after a folder change.
+function scopedMiddleware(key: string): Middleware {
+  const owns = (uri: vscode.Uri) =>
+    uri.scheme !== 'file' || workspaceFolderForUri(uri)?.uri.toString() === key;
+
+  // Language client document providers take the document first and the
+  // continuation last. Preserve each provider's argument and return types.
+  function provide<Args extends unknown[], Result>(
+    doc: vscode.TextDocument,
+    ...args: [...Args, (doc: vscode.TextDocument, ...args: Args) => Result]
+  ): Result | undefined {
+    if (!owns(doc.uri)) {
+      return;
+    }
+    const next = args.at(-1) as (doc: vscode.TextDocument, ...args: Args) => Result;
+    return next(doc, ...args.slice(0, -1) as Args);
+  }
+
+  return {
+    didOpen: (doc, next) => owns(doc.uri) ? next(doc) : Promise.resolve(),
+    didChange: (event, next) => owns(event.document.uri) ? next(event) : Promise.resolve(),
+    didSave: (doc, next) => owns(doc.uri) ? next(doc) : Promise.resolve(),
+    didClose: (doc, next) => owns(doc.uri) ? next(doc) : Promise.resolve(),
+    handleDiagnostics(uri, diagnostics, next) {
+      if (owns(uri)) {
+        next(uri, diagnostics);
+      }
+    },
+    provideCodeLenses: (doc, token, next) => owns(doc.uri) ? provideCodeLenses(doc, token, next) : [],
+    provideWorkspaceSymbols: async (query, token, next) =>
+      (await next(query, token))?.filter(symbol => owns(symbol.location.uri)),
+    workspace: {
+      async willRenameFiles(event, next) {
+        const files = event.files.filter(file => owns(file.oldUri));
+        return files.length ? next({ ...event, files }) : undefined;
+      },
+    },
+    prepareCallHierarchy: provide,
+    prepareRename: provide,
+    provideCodeActions: provide,
+    provideCompletionItem: provide,
+    provideDeclaration: provide,
+    provideDefinition: provide,
+    provideDocumentFormattingEdits: provide,
+    provideDocumentHighlights: provide,
+    provideDocumentLinks: provide,
+    provideDocumentRangeSemanticTokens: provide,
+    provideDocumentSemanticTokens: provide,
+    provideDocumentSymbols: provide,
+    provideFoldingRanges: provide,
+    provideHover: provide,
+    provideInlayHints: provide,
+    provideLinkedEditingRange: provide,
+    provideReferences: provide,
+    provideRenameEdits: provide,
+    provideSelectionRanges: provide,
+    provideSignatureHelp: provide,
+    provideTypeDefinition: provide,
+  };
+}
+
 export class PestoClientManager implements vscode.Disposable {
   private readonly clients = new Map<string, ManagedClient>();
-  private restarting = false;
+  private folders: readonly vscode.WorkspaceFolder[] = [];
+  private pending?: 'start' | 'stop';
+  private transition?: Promise<void>;
   private readonly errors = new Map<string, string>();
   private onWorkspaceChanged?: () => void;
   private onClientRunningCallback: (() => void) | undefined;
@@ -168,7 +235,7 @@ export class PestoClientManager implements vscode.Disposable {
 
   private keyFor(uri?: vscode.Uri): string {
     if (uri?.scheme === 'file') {
-      const folder = vscode.workspace.getWorkspaceFolder(uri);
+      const folder = workspaceFolderForUri(uri);
       if (folder) {
         return folder.uri.toString();
       }
@@ -214,7 +281,7 @@ export class PestoClientManager implements vscode.Disposable {
   }
 
   private updateWorkspace(managed: ManagedClient, update: WorkspaceStatus): void {
-    if (this.clients.get(managed.key) !== managed || managed.client.state !== State.Running ||
+    if (this.pending || this.clients.get(managed.key) !== managed || managed.client.state !== State.Running ||
         !supportsWorkspaceIndex(managed.client) || update.revision < (managed.status?.revision ?? 0)) {
       return;
     }
@@ -250,7 +317,47 @@ export class PestoClientManager implements vscode.Disposable {
     }
   }
 
-  async start(): Promise<void> {
+  get bazelFolders(): readonly vscode.WorkspaceFolder[] {
+    return this.folders;
+  }
+
+  start(): Promise<void> {
+    return this.schedule('start');
+  }
+
+  restart(): Promise<void> {
+    this.status.setRestarting();
+    return this.schedule('start');
+  }
+
+  stop(): Promise<void> {
+    return this.schedule('stop');
+  }
+
+  // Coalesce bursts of configuration and folder changes, including changes
+  // during activation. All callers wait for the latest requested state.
+  private schedule(action: 'start' | 'stop'): Promise<void> {
+    this.pending = action;
+    this.transition ??= Promise.resolve().then(() => this.reconcile());
+    return this.transition;
+  }
+
+  private async reconcile(): Promise<void> {
+    try {
+      while (this.pending) {
+        const action = this.pending;
+        this.pending = undefined;
+        await this.stopClients();
+        if (action === 'start' && !this.pending) {
+          await this.startClients();
+        }
+      }
+    } finally {
+      this.transition = undefined;
+    }
+  }
+
+  private async startClients(): Promise<void> {
     if (!vscode.workspace.isTrusted) {
       this.log.info('Workspace is untrusted; not starting Pesto language server.');
       this.status.setUntrusted();
@@ -259,6 +366,11 @@ export class PestoClientManager implements vscode.Disposable {
 
     this.status.setStarting();
     const bazelFolders = await findBazelWorkspaceFolders();
+    if (this.pending) {
+      return;
+    }
+    this.folders = bazelFolders;
+    this.onWorkspaceChanged?.();
 
     if (bazelFolders.length <= 1) {
       const folder = bazelFolders[0] ?? vscode.workspace.workspaceFolders?.[0];
@@ -266,13 +378,17 @@ export class PestoClientManager implements vscode.Disposable {
         (vscode.workspace.workspaceFolders?.length ?? 0) > 1, true);
     } else {
       for (const [index, folder] of bazelFolders.entries()) {
+        if (this.pending) {
+          return;
+        }
         await this.startClient(folder.uri.toString(), folder, true, index === 0);
       }
     }
   }
 
-  async stop(): Promise<void> {
+  private async stopClients(): Promise<void> {
     const active = Array.from(this.clients.values());
+    this.folders = [];
     this.clients.clear();
     this.errors.clear();
 
@@ -290,20 +406,6 @@ export class PestoClientManager implements vscode.Disposable {
         }
       }),
     );
-  }
-
-  async restart(): Promise<void> {
-    if (this.restarting) {
-      return;
-    }
-    this.restarting = true;
-    try {
-      this.status.setRestarting();
-      await this.stop();
-      await this.start();
-    } finally {
-      this.restarting = false;
-    }
   }
 
   async handleConfigChange(event: vscode.ConfigurationChangeEvent): Promise<void> {
@@ -392,14 +494,27 @@ export class PestoClientManager implements vscode.Disposable {
     };
 
     const patterns = await watchPatterns(root, expandedStubPaths(config.server, folder?.uri.fsPath));
+    const workspaceMode = root ? await detectWorkspaceMode(root) : undefined;
+    if (this.pending) {
+      return;
+    }
     const watchers = patterns.map((pattern) => vscode.workspace.createFileSystemWatcher(pattern));
+    // In a multi-root window the selector must include sibling packages
+    // from the same repository without claiming another folder's files.
+    let selectorRoot = folder?.uri;
+    if (scopedSelector && root && root !== folder?.uri.fsPath) {
+      const repo = vscode.Uri.file(root);
+      if (workspaceFolderForUri(repo)?.uri.toString() === key) {
+        selectorRoot = repo;
+      }
+    }
     const documentSelector: LanguageClientOptions['documentSelector'] =
-      scopedSelector && folder
+      scopedSelector && selectorRoot
         ? PESTO_LANGUAGE_IDS.map((language) => ({
             scheme: 'file',
             language,
             // Folder names can contain literal glob characters.
-            pattern: { baseUri: folder.uri.toString(), pattern: '**/*' },
+            pattern: { baseUri: selectorRoot.toString(), pattern: '**/*' },
           }))
         : PESTO_LANGUAGE_IDS.map((language) => ({ scheme: 'file', language }));
 
@@ -412,7 +527,7 @@ export class PestoClientManager implements vscode.Disposable {
     const clientOptions: LanguageClientOptions = {
       documentSelector,
       workspaceFolder: folder,
-      middleware: { provideCodeLenses },
+      middleware: scopedSelector ? scopedMiddleware(key) : { provideCodeLenses },
       outputChannel: this.log,
       traceOutputChannel: this.log,
       errorHandler: new PestoErrorHandler(this.log, (error) => {
@@ -458,8 +573,6 @@ export class PestoClientManager implements vscode.Disposable {
       getState: () => ({ kind: 'static' }),
     });
 
-    const workspaceMode = root ? await detectWorkspaceMode(root) : undefined;
-
     const disposables: vscode.Disposable[] = [...watchers];
     const managed: ManagedClient = {
       key,
@@ -479,7 +592,7 @@ export class PestoClientManager implements vscode.Disposable {
         this.updateWorkspace(managed, status);
       }),
       client.onDidChangeState((event) => {
-        if (this.clients.get(key) !== managed) {
+        if (this.pending || this.clients.get(key) !== managed) {
           return;
         }
         if (event.newState === State.Running) {
@@ -504,11 +617,20 @@ export class PestoClientManager implements vscode.Disposable {
     try {
       await client.setTrace(toLspTrace(config.traceServer));
       await client.start();
+      if (this.pending) {
+        return;
+      }
       started = true;
       await this.requestStatus(managed);
+      if (this.pending) {
+        return;
+      }
       managed.version ??= await queryBinaryVersion(resolution.path);
       this.refreshStatus();
     } catch (err) {
+      if (this.pending) {
+        return;
+      }
       const msg = `${label} failed to start: ${errorMessage(err)}`;
       this.reportStartupError(key, msg);
     }

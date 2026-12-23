@@ -3,8 +3,8 @@ import * as vscode from 'vscode';
 import type { PestoClientManager } from './client.js';
 import { errorMessage, readPestoConfig } from './util.js';
 import {
-  indexClient, IndexedTarget, isBinaryRule, isTestRule, requestPage,
-  targetInRoot, TargetsRequest, validPackage, WorkspaceStatus,
+  IndexedTarget, isBinaryRule, isTestRule, packageFolder, requestPage,
+  targetInRoot, TargetsRequest, targetWorkspaces, validPackage, WorkspaceStatus,
 } from './workspaceIndex.js';
 
 class WorkspaceItem extends vscode.TreeItem {
@@ -47,6 +47,7 @@ export class BazelPackageItem extends vscode.TreeItem {
     readonly bazelRoot: vscode.Uri,
     readonly repository: string,
     readonly packagePath: string,
+    readonly indexFolder: vscode.WorkspaceFolder,
   ) {
     const label = '//' + packagePath;
     super(label, vscode.TreeItemCollapsibleState.Collapsed);
@@ -162,25 +163,26 @@ export class BazelTargetsProvider implements vscode.TreeDataProvider<vscode.Tree
     if (!vscode.workspace.isTrusted) {
       return [];
     }
-    const folders = (vscode.workspace.workspaceFolders ?? []).filter((folder) => folder.uri.scheme === 'file');
-    if (!element && folders.length > 1) {
-      return folders.map((folder) => new WorkspaceItem(folder, this.manager.statusFor(folder)));
+    const workspaces = targetWorkspaces(this.manager);
+    if (!element && workspaces.length > 1) {
+      return workspaces.map(({ folder, status }) => new WorkspaceItem(folder, status));
     }
     if (element && !(element instanceof WorkspaceItem || element instanceof BazelPackageItem ||
         element instanceof MoreItem)) {
       return [];
     }
-    const folder = element?.workspaceFolder ?? folders[0];
-    if (!folder) {
+    const source = element instanceof BazelPackageItem ? element.indexFolder : element?.workspaceFolder;
+    const workspace = source ? workspaces.find(({ folder }) => folder.uri.toString() === source.uri.toString()) :
+      workspaces[0];
+    if (!workspace) {
       return [];
     }
-    const client = indexClient(this.manager, folder.uri);
+    const { folder, client, status, repositories } = workspace;
     if (!client) {
       return [hint('Target index unavailable', 'warning',
         { title: 'Show Output', command: 'pesto.showOutputChannel' },
         'Check the Pesto server connection and workspace index support.')];
     }
-    const status = this.manager.statusFor(folder);
     if (!status) {
       return [hint('Loading workspace…', 'loading~spin')];
     }
@@ -194,11 +196,14 @@ export class BazelTargetsProvider implements vscode.TreeDataProvider<vscode.Tree
     } else if (element instanceof BazelPackageItem) {
       request = { repository: element.repository, package: element.packagePath };
     } else {
-      if (element?.repository === undefined && status.repositories.length > 1) {
-        return status.repositories.map((repo) => new WorkspaceItem(folder, status, repo));
+      if (element?.repository === undefined && (repositories.length > 1 || Boolean(repositories[0]))) {
+        return repositories.map((repo) => new WorkspaceItem(folder, status, repo));
       }
       const repository = element?.repository ?? '';
       request = this.search ? { repository, package: '*', search: this.search } : { repository };
+    }
+    if (repositories.length && !repositories.includes(request.repository)) {
+      return [];
     }
     const generation = this.generation;
     try {
@@ -208,13 +213,14 @@ export class BazelTargetsProvider implements vscode.TreeDataProvider<vscode.Tree
         return [];
       }
       const root = vscode.Uri.parse(request.repository || status.rootUri);
+      const owner = (pkg: string) => packageFolder(this.manager, folder, root, pkg);
       const items: vscode.TreeItem[] = request.package === undefined
         ? page.packages.filter(validPackage).map((pkg) =>
-          new BazelPackageItem(folder, root, request.repository, pkg))
+          new BazelPackageItem(owner(pkg), root, request.repository, pkg, folder))
         : page.targets.filter((target) => target.repository === request.repository &&
           (request.package === '*' || target.package === request.package) &&
           targetInRoot(target, root.fsPath)).map((target) =>
-          new BazelTargetItem(folder, root, target, Boolean(this.search)));
+          new BazelTargetItem(owner(target.package), root, target, Boolean(this.search)));
       const count = request.package === undefined ? page.packages.length : page.targets.length;
       const offset = (request.offset ?? 0) + count;
       if (count && offset < page.total) {

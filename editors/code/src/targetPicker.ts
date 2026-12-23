@@ -1,7 +1,9 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { PestoClientManager } from './client.js';
-import { indexClient, IndexedTarget, requestPage, targetInRoot } from './workspaceIndex.js';
+import {
+  indexClient, IndexedTarget, packageFolder, requestPage, targetInRoot, targetWorkspaces,
+} from './workspaceIndex.js';
 
 const MAX_RESULTS = 200;
 
@@ -39,19 +41,18 @@ export async function pickTarget(manager: PestoClientManager): Promise<IndexedTa
 
   async function search(query: string, version: number) {
     const choices: Choice[] = [];
+    const seen = new Set<string>();
     const pending: Promise<void>[] = [];
     let partial = false;
     let failed = false;
     let limited = false;
-    for (const folder of vscode.workspace.workspaceFolders ?? []) {
-      const client = indexClient(manager, folder.uri);
-      const status = manager.statusFor(folder);
+    for (const { folder, client, status, repositories } of targetWorkspaces(manager)) {
       if (!client || !status || status.index === 'disabled') {
         partial = true;
         continue;
       }
       partial ||= status.index !== 'ready';
-      for (const repository of status.repositories) {
+      for (const repository of repositories) {
         const load = async () => {
           const base = vscode.Uri.parse(status.rootUri, true);
           const root = repository ? vscode.Uri.parse(repository, true) : base;
@@ -60,7 +61,6 @@ export async function pickTarget(manager: PestoClientManager): Promise<IndexedTa
               relative === '..' || relative.startsWith('..' + path.sep)) {
             return;
           }
-          const origin = relative ? folder.name + '/' + relative.split(path.sep).join('/') : folder.name;
           const page = await requestPage(client, { repository, package: '*', search: query });
           if (version !== generation) {
             return;
@@ -78,16 +78,24 @@ export async function pickTarget(manager: PestoClientManager): Promise<IndexedTa
           partial ||= page.partial;
           limited ||= page.total > page.targets.length;
           for (const target of page.targets) {
+            if (!target.location || !navigable(target, repository, root.fsPath)) {
+              continue;
+            }
+            const key = JSON.stringify([target.location.uri, target.name, target.location.range.start]);
+            if (seen.has(key)) {
+              continue;
+            }
+            seen.add(key);
             if (choices.length === MAX_RESULTS) {
               limited = true;
               break;
             }
-            if (navigable(target, repository, root.fsPath)) {
-              choices.push({
-                target, current, label: target.label, alwaysShow: true,
-                description: [target.ruleKind, origin].filter(Boolean).join(' · '),
-              });
-            }
+            const origin = relative ? folder.name + '/' + relative.split(path.sep).join('/') :
+              packageFolder(manager, folder, root, target.package).name;
+            choices.push({
+              target, current, label: target.label, alwaysShow: true,
+              description: [target.ruleKind, origin].filter(Boolean).join(' · '),
+            });
           }
           // Keep the first workspace usable even if another server is slow.
           picker.items = choices.slice();

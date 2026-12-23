@@ -6,7 +6,7 @@ import { resolveServerBinary } from './binary.js';
 import { buildDapArgs, expandPathVariables } from './config.js';
 import { StatusController } from './status.js';
 import { resolveTargetForCommand } from './tasks.js';
-import { readPestoConfig, resolveCommandOrigin, showNotification } from './util.js';
+import { readPestoConfig, resolveCommandOrigin, showNotification, workspaceFolderForUri } from './util.js';
 
 export const STARLARK_DEBUG_TYPE = 'starlark';
 
@@ -15,7 +15,7 @@ function activeEditorIn(folder: vscode.WorkspaceFolder): vscode.TextEditor | und
   if (!active || active.document.uri.scheme !== 'file') {
     return undefined;
   }
-  const owner = vscode.workspace.getWorkspaceFolder(active.document.uri);
+  const owner = workspaceFolderForUri(active.document.uri);
   return owner?.uri.toString() === folder.uri.toString() ? active : undefined;
 }
 
