@@ -16,6 +16,8 @@ function defaultServerConfig(): PestoServerConfig {
     semanticTokensEnable: true,
     codeLensEnable: true,
     workspaceIndexingEnable: true,
+    localOnly: false,
+    repositoryFetchEnable: true,
     bcrNetworkEnable: true,
     inferCtxAttributesEnable: true,
     useCodeFlowAnalysisEnable: true,
@@ -62,6 +64,8 @@ describe('buildServerArgs', () => {
       semanticTokensEnable: false,
       codeLensEnable: false,
       workspaceIndexingEnable: false,
+      localOnly: false,
+      repositoryFetchEnable: true,
       bcrNetworkEnable: false,
       inferCtxAttributesEnable: false,
       useCodeFlowAnalysisEnable: false,
@@ -139,5 +143,21 @@ describe('buildCheckArgs', () => {
       '/ws/stubs',
       '/ws/pkg',
     ]);
+  });
+});
+
+describe('workspace access controls', () => {
+  it('passes local-only mode to both the server and checker', () => {
+    const config = { ...defaultServerConfig(), localOnly: true };
+    assert.deepEqual(buildServerArgs(config), ['server', '--local_only']);
+    assert.deepEqual(buildCheckArgs(config, ['.']), ['check', '--local_only', '.']);
+  });
+
+  it('controls automatic repository fetching separately from BCR metadata', () => {
+    const config = { ...defaultServerConfig(), repositoryFetchEnable: false };
+    assert.deepEqual(buildServerArgs(config), ['server', '--no_fetch']);
+    assert.deepEqual(buildCheckArgs(config, ['.']), ['check', '--no_fetch', '.']);
+    assert.deepEqual(buildServerArgs({ ...config, bcrNetworkEnable: false }),
+      ['server', '--no_fetch', '--disable_bcr_network']);
   });
 });

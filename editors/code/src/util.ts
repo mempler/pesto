@@ -78,6 +78,8 @@ export function readPestoConfig(scope?: vscode.ConfigurationScope): PestoConfig 
       semanticTokensEnable: cfg.get<boolean>('semanticTokens.enable', true),
       codeLensEnable: cfg.get<boolean>('codeLens.enable', true),
       workspaceIndexingEnable: cfg.get<boolean>('workspaceIndexing.enable', true),
+      localOnly: cfg.get<boolean>('localOnly', false),
+      repositoryFetchEnable: cfg.get<boolean>('repositoryFetch.enable', true),
       bcrNetworkEnable: cfg.get<boolean>('bcrNetwork.enable', true),
       inferCtxAttributesEnable: cfg.get<boolean>('inferCtxAttributes.enable', true),
       useCodeFlowAnalysisEnable: cfg.get<boolean>('useCodeFlowAnalysis.enable', true),

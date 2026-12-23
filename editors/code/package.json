@@ -143,6 +143,20 @@
           "order": 15,
           "markdownDescription": "Allow network requests to the Bazel Central Registry (BCR) for `MODULE.bazel` completions, diagnostics, and hover documentation."
         },
+        "pesto.localOnly": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "order": 16,
+          "markdownDescription": "Run the language server and Pesto checks without Bazel or registry network requests. Local Buildifier and explicitly invoked Bazel tasks and debugging are unaffected."
+        },
+        "pesto.repositoryFetch.enable": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "order": 17,
+          "markdownDescription": "Ask Bazel to fetch missing repositories for analysis. Bazel metadata commands can still access the network. Use `pesto.localOnly` to skip Bazel entirely."
+        },
         "pesto.inferCtxAttributes.enable": {
           "type": "boolean",
           "default": true,

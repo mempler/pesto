@@ -110,6 +110,8 @@ Subcommands:
 | `--disable_semantic_tokens` | `false` | Disable semantic token highlighting. |
 | `--disable_code_lens` | `false` | Disable `BUILD` target CodeLens. |
 | `--disable_workspace_indexing` | `false` | Disable background indexing of workspace Starlark files. |
+| `--local_only` | `false` | Skip Bazel and registry network requests for analysis. |
+| `--no_fetch` | `false` | Skip explicit requests for missing external repositories. |
 | `--disable_bcr_network` | `false` | Disable network requests to the Bazel Central Registry. |
 | `--disable_infer_ctx_attributes` | `false` | Disable inference of rule `ctx.attr` fields (enabled by default). |
 | `--disable_code_flow_analysis` | `false` | Disable code-flow analysis and type-guard narrowing (enabled by default; `--experimental_use_code_flow_analysis` is still accepted for compatibility). |
@@ -117,6 +119,14 @@ Subcommands:
 | `--experimental_goto_definition_skip_re_exports` | `false` | Skip re-exported `load()` statements on Go to Definition. |
 | `--analysis_debounce_interval <MS>` | `250` | Wait time after an edit before re-running diagnostics. |
 | `--stub_paths <PATHS>` | none | Comma-separated Starlark/Python stub files or directories providing extra builtins. |
+
+### Workspace startup and offline analysis
+
+Local navigation starts while Bazel loads. The language server reports the workspace path and Bazel state in the client log. Save a workspace configuration file such as `MODULE.bazel` to retry failed initialization.
+
+Use `pesto server --local_only`, `pesto check --local_only .` or the VS Code setting `pesto.localOnly` to analyze local sources without starting Bazel or contacting registries. Expect limited external definitions, rule information and completions. Local Buildifier, explicit Bazel tasks and debugging are separate.
+
+Both commands support `--no_fetch` (`pesto.repositoryFetch.enable` set to false). This disables Pesto's automatic requests for missing repositories. Bazel metadata commands can still access the network. The server's `--disable_bcr_network` (`pesto.bcrNetwork.enable` set to false) controls registry network requests independently. The CLI check already uses local registry data only. Standalone nested workspaces resolve dependencies already on disk. Automatic fetching is limited to the main workspace.
 
 ### `pesto check` Example
 

@@ -45,6 +45,8 @@ Default editor indentation for `[starlark]` is set to 4 spaces.
 | `pesto.semanticTokens.enable` | `boolean` | `true` | `resource` | Enable semantic token highlighting. |
 | `pesto.codeLens.enable` | `boolean` | `true` | `resource` | Enable Build/Test/reference Code Lenses in `BUILD` files. |
 | `pesto.workspaceIndexing.enable` | `boolean` | `true` | `resource` | Enable background indexing of workspace Starlark files. |
+| `pesto.localOnly` | `boolean` | `false` | `resource` | Skip Bazel and registry network access for the server and checks. Local Buildifier, explicit Bazel tasks and debugging are independent. |
+| `pesto.repositoryFetch.enable` | `boolean` | `true` | `resource` | Fetch missing external repositories for analysis. Disabling this still allows Bazel metadata commands and their network access. |
 | `pesto.bcrNetwork.enable` | `boolean` | `true` | `resource` | Allow network requests to the Bazel Central Registry for `MODULE.bazel` features. |
 | `pesto.inferCtxAttributes.enable` | `boolean` | `true` | `resource` | Infer `ctx.attr` fields on rule implementation functions. |
 | `pesto.useCodeFlowAnalysis.enable` | `boolean` | `true` | `resource` | Enable code-flow analysis and type-guard narrowing during type checking. |

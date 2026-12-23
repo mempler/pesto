@@ -13,6 +13,8 @@ export interface PestoServerConfig {
   semanticTokensEnable: boolean;
   codeLensEnable: boolean;
   workspaceIndexingEnable: boolean;
+  localOnly: boolean;
+  repositoryFetchEnable: boolean;
   bcrNetworkEnable: boolean;
   inferCtxAttributesEnable: boolean;
   useCodeFlowAnalysisEnable: boolean;
@@ -47,6 +49,8 @@ export const SERVER_RESTART_SETTINGS: readonly string[] = [
   'pesto.semanticTokens.enable',
   'pesto.codeLens.enable',
   'pesto.workspaceIndexing.enable',
+  'pesto.localOnly',
+  'pesto.repositoryFetch.enable',
   'pesto.bcrNetwork.enable',
   'pesto.inferCtxAttributes.enable',
   'pesto.useCodeFlowAnalysis.enable',
@@ -86,6 +90,13 @@ export function normalizeDebounceInterval(value: number): number {
   return Math.round(value);
 }
 
+function workspaceAccessArgs(config: PestoServerConfig): string[] {
+  if (config.localOnly) {
+    return ['--local_only'];
+  }
+  return config.repositoryFetchEnable ? [] : ['--no_fetch'];
+}
+
 export function buildServerArgs(
   config: PestoServerConfig,
   workspaceFolder?: string,
@@ -115,7 +126,8 @@ export function buildServerArgs(
   if (!config.workspaceIndexingEnable) {
     args.push('--disable_workspace_indexing');
   }
-  if (!config.bcrNetworkEnable) {
+  args.push(...workspaceAccessArgs(config));
+  if (!config.localOnly && !config.bcrNetworkEnable) {
     args.push('--disable_bcr_network');
   }
   if (!config.inferCtxAttributesEnable) {
@@ -169,7 +181,8 @@ export function buildCheckArgs(
   workspaceFolder?: string,
   homeDir: string = os.homedir(),
 ): string[] {
-  const args = ['check', ...bazelPathArgs(config.bazelPath, workspaceFolder, homeDir)];
+  const args = ['check', ...bazelPathArgs(config.bazelPath, workspaceFolder, homeDir),
+    ...workspaceAccessArgs(config)];
 
   if (!config.inferCtxAttributesEnable) {
     args.push('--disable_infer_ctx_attributes');
