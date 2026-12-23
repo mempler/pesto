@@ -1,5 +1,6 @@
 use std::mem;
 
+use crate::NESTING_ERROR;
 use crate::Output;
 use crate::SyntaxKind;
 
@@ -31,9 +32,12 @@ pub(crate) enum StepEvent {
     Tombstone,
 }
 
-pub(super) fn postprocess_step_events(mut events: Vec<StepEvent>) -> Output {
+pub(super) fn postprocess_step_events(mut events: Vec<StepEvent>, max_depth: usize) -> Output {
     let mut steps = Vec::new();
     let mut forward_parent_kinds = Vec::new();
+    let mut depth = 0;
+    let mut boundary = None;
+    let mut reported_limit = false;
 
     for i in 0..events.len() {
         match mem::replace(&mut events[i], StepEvent::Tombstone) {
@@ -60,14 +64,47 @@ pub(super) fn postprocess_step_events(mut events: Vec<StepEvent>) -> Output {
                     }
                 }
                 for kind in forward_parent_kinds.iter().rev().copied() {
-                    steps.push(Step::Start { kind });
+                    // The true depth is known only after resolving precede().
+                    // Allow leaves at the limit. On their first child, replace
+                    // that subtree with one flat ERROR and keep all its tokens.
+                    depth += 1;
+                    if depth == max_depth {
+                        boundary = Some(steps.len());
+                    }
+                    if depth <= max_depth {
+                        steps.push(Step::Start { kind });
+                    } else if let Some(start) = boundary.take() {
+                        steps[start] = Step::Start {
+                            kind: SyntaxKind::ERROR,
+                        };
+                        // One chain can cross the boundary through both the
+                        // receiver and the arguments of successive calls.
+                        if !reported_limit {
+                            steps.push(Step::Error {
+                                message: NESTING_ERROR.into(),
+                            });
+                            reported_limit = true;
+                        }
+                    }
                 }
                 forward_parent_kinds.clear();
             }
-            StepEvent::Finish => steps.push(Step::Finish),
-            StepEvent::Token { kind } => steps.push(Step::Token { kind }),
-            StepEvent::Error { message } => steps.push(Step::Error { message }),
-            StepEvent::Tombstone => (),
+            StepEvent::Finish => {
+                if depth <= max_depth {
+                    steps.push(Step::Finish);
+                }
+                depth -= 1;
+            }
+            StepEvent::Token { kind } => {
+                if matches!(kind, SyntaxKind::NEWLINE | SyntaxKind::SEMI) {
+                    reported_limit = false;
+                }
+                steps.push(Step::Token { kind });
+            }
+            StepEvent::Error { message } if depth <= max_depth => {
+                steps.push(Step::Error { message });
+            }
+            StepEvent::Error { .. } | StepEvent::Tombstone => (),
         }
     }
 

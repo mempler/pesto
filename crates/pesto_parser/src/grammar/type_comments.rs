@@ -90,6 +90,9 @@ pub(crate) fn union_type(p: &mut Parser<'_>) {
 }
 
 pub(crate) fn type_(p: &mut Parser<'_>) -> Option<CompletedMarker> {
+    if p.at_nesting_limit() {
+        return None;
+    }
     Some(match p.current() {
         T![None] => {
             let m = p.start();

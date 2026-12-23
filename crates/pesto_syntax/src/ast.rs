@@ -1,7 +1,6 @@
 use std::fmt::Debug;
 use std::fmt::Write;
 use std::marker::PhantomData;
-use std::str::Chars;
 
 pub use rowan::Direction;
 pub use rowan::ast::AstNode;
@@ -14,6 +13,7 @@ use crate::SyntaxNode;
 use crate::SyntaxNodeChildren;
 use crate::SyntaxToken;
 use crate::T;
+use crate::TextRange;
 use crate::TextSize;
 
 #[macro_export]
@@ -1272,91 +1272,87 @@ ast_token! {
     String => STRING
 }
 
-impl String {
-    pub fn value_and_offset(&self) -> Option<(Box<str>, u32)> {
-        let mut cursor = Cursor::new(self.text());
-        let mut is_raw = false;
-        let mut is_bytes = false;
+struct StringContents<'a> {
+    text: &'a str,
+    offset: TextSize,
+    raw: bool,
+    triple_quoted: bool,
+    terminated: bool,
+}
 
-        // Determine the string's prefix.
-        // "r" -> raw string
-        // "b" -> bytes
-        // "rb", "br" -> raw bytes
-        match cursor.first() {
-            Some('r') => {
-                is_raw = true;
-                cursor.bump();
-                if cursor.first() == Some('b') {
-                    is_bytes = true;
-                    cursor.bump();
-                }
-            }
-            Some('b') => {
-                is_bytes = true;
-                cursor.bump();
-                if cursor.first() == Some('r') {
-                    is_raw = true;
-                    cursor.bump();
-                }
-            }
-            None => return None,
-            _ => {}
-        }
-
-        // Determine the opening quote, whether the string literal is triple
-        // quoted, and if it's terminated.
-        let suffix = match cursor.first() {
-            Some('\'') => {
-                cursor.bump();
-                match (cursor.first(), cursor.second()) {
-                    (Some('\''), Some('\'')) => {
-                        cursor.bump();
-                        cursor.bump();
-                        "'''"
-                    }
-                    _ => "'",
-                }
-            }
-            Some('"') => {
-                cursor.bump();
-                match (cursor.first(), cursor.second()) {
-                    (Some('"'), Some('"')) => {
-                        cursor.bump();
-                        cursor.bump();
-                        "\"\"\""
-                    }
-                    _ => "\"",
-                }
-            }
-            _ => return None,
-        };
-
-        if is_bytes || !cursor.text().ends_with(suffix) {
+impl StringContents<'_> {
+    fn decode(&self) -> Option<Box<str>> {
+        if !self.terminated {
             return None;
         }
-
-        let mut ok = true;
-        let mut s = std::string::String::new();
+        let mut valid = true;
+        let mut decoded = std::string::String::with_capacity(self.text.len());
         pesto_lexer::unescape::unescape_string(
-            &cursor.text()[..cursor.text().len() - suffix.len()],
-            is_raw,
-            suffix.len() == 3,
-            &mut |_, res| match res {
-                Ok(c) => s.push(c),
-                Err(_) => ok = false,
+            self.text,
+            self.raw,
+            self.triple_quoted,
+            &mut |_, result| match result {
+                Ok(ch) => decoded.push(ch),
+                Err(_) => valid = false,
             },
         );
+        valid.then(|| decoded.into_boxed_str())
+    }
 
-        ok.then(|| {
-            (
-                s.into_boxed_str(),
-                (self.text().len() - cursor.text().len()) as u32,
-            )
+    fn range(&self, token: &String) -> TextRange {
+        TextRange::at(
+            token.syntax().text_range().start() + self.offset,
+            TextSize::of(self.text),
+        )
+    }
+}
+
+impl String {
+    fn contents(&self) -> Option<StringContents<'_>> {
+        // Bytes literals have a separate token kind. Only raw strings have a prefix here.
+        let text = self.text();
+        let quoted = text.strip_prefix('r').unwrap_or(text);
+        let delimiter = ["'''", "\"\"\"", "'", "\""]
+            .into_iter()
+            .find(|q| quoted.starts_with(q))?;
+        let body = quoted.strip_prefix(delimiter)?;
+        // An escaped final quote belongs to an incomplete string.
+        let closed = body.strip_suffix(delimiter).filter(|s| {
+            s.as_bytes()
+                .iter()
+                .rev()
+                .take_while(|&&b| b == b'\\')
+                .count()
+                % 2
+                == 0
+        });
+        Some(StringContents {
+            text: closed.unwrap_or(body),
+            offset: TextSize::of(text) - TextSize::of(body),
+            raw: text != quoted,
+            triple_quoted: delimiter.len() == 3,
+            terminated: closed.is_some(),
         })
     }
 
+    /// The source span inside the delimiters, including unfinished input for completion.
+    pub fn content_range(&self) -> Option<TextRange> {
+        Some(self.contents()?.range(self))
+    }
+
+    /// A valid decoded value and its original source span. Escapes may change the byte length.
+    pub fn value_and_range(&self) -> Option<(Box<str>, TextRange)> {
+        let contents = self.contents()?;
+        Some((contents.decode()?, contents.range(self)))
+    }
+
+    pub fn value_and_offset(&self) -> Option<(Box<str>, u32)> {
+        let contents = self.contents()?;
+        Some((contents.decode()?, contents.offset.into()))
+    }
+
     pub fn value(&self) -> Option<Box<str>> {
-        self.value_and_offset().map(|(value, _)| value)
+        self.contents()?.decode()
     }
 }
 
@@ -1548,34 +1544,4 @@ ast_node! {
 ast_node! {
     KwargsDictParameterType => KWARGS_DICT_PARAMETER_TYPE
     child type_ -> Type;
-}
-
-struct Cursor<'a> {
-    chars: Chars<'a>,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(text: &'a str) -> Self {
-        Cursor {
-            chars: text.chars(),
-        }
-    }
-
-    fn bump(&mut self) -> Option<char> {
-        self.chars.next()
-    }
-
-    fn first(&self) -> Option<char> {
-        self.chars.clone().next()
-    }
-
-    fn second(&self) -> Option<char> {
-        let mut chars = self.chars.clone();
-        chars.next();
-        chars.next()
-    }
-
-    fn text(&self) -> &str {
-        self.chars.as_str()
-    }
 }

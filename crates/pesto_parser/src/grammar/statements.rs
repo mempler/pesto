@@ -19,9 +19,9 @@ const SUITE_START: SyntaxKindSet = SMALL_STMT_START.union(SyntaxKindSet::new(&[T
 /// Statement = DefStmt | IfStmt | ForStmt | SimpleStmt .`
 pub(crate) fn statement(p: &mut Parser<'_>) {
     match p.current() {
-        T![def] => def_stmt(p),
-        T![if] => if_stmt(p, T![if]),
-        T![for] => for_stmt(p),
+        T![def] => p.with_recovery(def_stmt, skip_compound),
+        T![if] => p.with_recovery(|p| if_stmt(p, T![if]), skip_compound),
+        T![for] => p.with_recovery(for_stmt, skip_compound),
         kind if SMALL_STMT_START.contains(kind) => simple_stmt(p),
 
         // Blank lines are valid.
@@ -32,6 +32,23 @@ pub(crate) fn statement(p: &mut Parser<'_>) {
 
         // Recover to the next newline, leaving it to be processed by the next call to `statement()`.
         _ => p.error_recover_until("Expected statement", STMT_RECOVERY),
+    }
+}
+
+// Skip a whole compound statement, leaving the enclosing suite's dedent
+// and the next statement to be parsed normally.
+fn skip_compound(p: &mut Parser<'_>) {
+    loop {
+        while !matches!(p.current(), EOF | NEWLINE | DEDENT) {
+            p.bump_any();
+        }
+        while p.eat(NEWLINE) {}
+        if p.at(INDENT) {
+            skip_block(p);
+        }
+        if !matches!(p.current(), ELIF | ELSE) {
+            break;
+        }
     }
 }
 
@@ -221,6 +238,14 @@ pub(crate) fn simple_stmt(p: &mut Parser<'_>) {
 ///
 /// Grammar: `SmallStmt = ReturnStmt | BreakStmt | ContinueStmt | PassStmt | AssignStmt | ExprStmt | LoadStmt .`
 pub(crate) fn small_stmt(p: &mut Parser<'_>) {
+    p.with_recovery(small_stmt_inner, |p| {
+        while !matches!(p.current(), EOF | NEWLINE | DEDENT | SEMI) {
+            p.bump_any();
+        }
+    });
+}
+
+fn small_stmt_inner(p: &mut Parser<'_>) {
     match p.current() {
         T![return] => return_stmt(p),
         T![break] => break_stmt(p),
@@ -421,8 +446,13 @@ fn error_block(p: &mut Parser<'_>) {
     //     z = 3
     // a = 4
     let m = p.start();
-    let mut level = 1;
     p.error("Unexpected indentation");
+    skip_block(p);
+    m.complete(p, ERROR);
+}
+
+fn skip_block(p: &mut Parser<'_>) {
+    let mut level = 1;
     p.bump(INDENT);
 
     while !p.at(EOF) {
@@ -439,6 +469,4 @@ fn error_block(p: &mut Parser<'_>) {
             _ => (),
         }
     }
-
-    m.complete(p, ERROR);
 }

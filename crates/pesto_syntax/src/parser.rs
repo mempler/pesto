@@ -155,6 +155,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decoded_strings_keep_their_source_offsets() {
+        use crate::ast::AstToken;
+        for (literal, decoded, offset) in [
+            (r#""a\x62c""#, "abc", 1),
+            (r#"r'a\x62c'"#, r"a\x62c", 2),
+            ("'''🌱\nabc'''", "🌱\nabc", 3),
+            ("r\"\"\"🌱\"\"\"", "🌱", 4),
+            ("''", "", 1),
+        ] {
+            let source = format!("value = {literal}");
+            let tree = parse_module(&source, &mut |e| panic!("{e:?}"));
+            let token = crate::ast::String::cast(tree.syntax().last_token().unwrap()).unwrap();
+            let (value, start) = token.value_and_offset().unwrap();
+            assert_eq!(value.as_ref(), decoded);
+            assert_eq!(start, offset);
+            let (decoded_value, range) = token.value_and_range().unwrap();
+            assert_eq!(decoded_value, value);
+            assert_eq!(Some(range), token.content_range());
+            let quotes = if offset >= 3 { 3 } else { 1 };
+            assert_eq!(
+                &source[range],
+                &literal[offset as usize..literal.len() - quotes]
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_strings_have_a_completion_range_but_no_value() {
+        use crate::ast::AstToken;
+        for (literal, content) in [
+            ("'", ""),
+            (r#"r":tool"#, ":tool"),
+            ("'''//pkg:foo", "//pkg:foo"),
+            (r#""a\""#, r#"a\""#),
+        ] {
+            let tree = parse_module(literal, &mut |_| {});
+            let token = crate::ast::String::cast(tree.syntax().last_token().unwrap()).unwrap();
+            assert!(token.value_and_range().is_none());
+            assert_eq!(&literal[token.content_range().unwrap()], content);
+        }
+    }
+
+    #[test]
     fn editing_prefixes_preserves_input_and_recovers_after_load() {
         for source in [
             "x = 1; load(\":lib.bzl\", \"y\")\n",

@@ -134,7 +134,9 @@ fn unary_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
     if [T![+], T![-], T![~], T![not]].contains(&p.current()) {
         let m = p.start();
         p.bump_any();
-        unary_expr(p);
+        if !p.at_nesting_limit() {
+            unary_expr(p);
+        }
         return Some(m.complete(p, UNARY_EXPR));
     }
     primary_expr(p)
@@ -142,6 +144,10 @@ fn unary_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
 
 /// Parses a function call, subscript expression, or member access.
 pub(crate) fn primary_expr(p: &mut Parser<'_>) -> Option<CompletedMarker> {
+    // Loop variables can enter here directly, bypassing test and unary_expr.
+    if p.at_nesting_limit() {
+        return Some(p.start().complete(p, ERROR));
+    }
     let mut m = operand_expr(p)?;
 
     loop {

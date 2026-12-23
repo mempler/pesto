@@ -9,7 +9,10 @@ use expect_test::expect_file;
 
 use crate::StrStep;
 use crate::StrWithTokens;
+use crate::SyntaxKind;
+use crate::grammar;
 use crate::parse;
+use crate::parse_with_limits;
 
 fn check(input: &str, expected: ExpectFile) {
     let str_with_tokens = StrWithTokens::new(input);
@@ -54,6 +57,117 @@ fn test_parse_error() {
     for test_case in collect_test_cases("test_data/err").unwrap() {
         check(&test_case.input, expect_file![test_case.expect_file]);
     }
+}
+
+// Exercise the two limits independently with small, ordinary pieces of code.
+fn check_nesting(text: &str, root: SyntaxKind, descent: usize, depth: usize, limited: bool) {
+    let tokens = if root == SyntaxKind::MODULE {
+        StrWithTokens::new(text)
+    } else {
+        StrWithTokens::new_for_type_comment(text)
+    };
+    let input = tokens.to_input();
+    let output = if root == SyntaxKind::MODULE {
+        parse_with_limits(&input, grammar::module, descent, depth)
+    } else {
+        parse_with_limits(&input, grammar::type_comment_body, descent, depth)
+    };
+
+    let mut stack = Vec::new();
+    let mut source = String::new();
+    let mut errors = Vec::new();
+    let mut recovered = false;
+    let mut saw_error_node = false;
+    tokens.build_with_trivia(output, &mut |step| match step {
+        StrStep::Start { kind } => {
+            if stack.is_empty() {
+                assert_eq!(kind, root);
+            }
+            saw_error_node |= kind == SyntaxKind::ERROR;
+            stack.push(kind);
+            assert!(stack.len() <= depth, "{text}");
+        }
+        StrStep::Finish => {
+            stack.pop().unwrap();
+        }
+        StrStep::Token { text, .. } => {
+            source.push_str(text);
+            if text == "later" {
+                recovered = stack.contains(&SyntaxKind::ASSIGN_STMT);
+            }
+        }
+        StrStep::Error { message, .. } => errors.push(message),
+    });
+    assert!(stack.is_empty());
+    assert_eq!(source, text);
+    if root == SyntaxKind::MODULE {
+        assert!(recovered, "{text}");
+    }
+    assert_eq!(errors.len(), usize::from(limited), "{text}: {errors:?}");
+    assert_eq!(saw_error_node, limited);
+    if limited {
+        assert!(errors[0].contains("nesting"), "{errors:?}");
+    }
+}
+
+#[test]
+fn recursive_grammar_recovers_at_the_next_statement() {
+    for statement in [
+        "f(g(h(1)))",
+        "not not not not not x",
+        "a if b else c if d else e if f else g if h else i",
+        "v: list[list[list[int]]] = []",
+        "if a:\n    if b:\n        if c:\n            pass",
+        "if a: pass\nelif b: pass\nelif c: pass\nelif d: pass\nelif e: pass",
+    ] {
+        let text = format!("{statement}\nlater = 1\n");
+        check_nesting(&text, SyntaxKind::MODULE, 5, 32, true);
+    }
+    check_nesting(
+        "def f():\n    f(g(h(1))); later = 1\n",
+        SyntaxKind::MODULE,
+        7,
+        32,
+        true,
+    );
+}
+
+#[test]
+fn type_comments_use_the_same_descent_limit() {
+    for text in ["list[list[list[int]]]", "(x) -> (y) -> (z) -> int"] {
+        check_nesting(text, SyntaxKind::TYPE_COMMENT_BODY, 5, 32, true);
+    }
+}
+
+#[test]
+fn forward_parents_respect_the_final_tree_depth() {
+    for expression in [
+        "a.b.c.d.e.f",
+        "a + b + c + d + e + f",
+        "x.f()[0].g().y",
+        "build(x).map(y).make(z)",
+    ] {
+        let text = format!("{expression} # kept\nlater = 1\n");
+        check_nesting(&text, SyntaxKind::MODULE, 32, 5, true);
+    }
+}
+
+#[test]
+fn nesting_limits_do_not_count_siblings() {
+    check_nesting(
+        "f(1, 2, 3, 4, 5, 6, 7, 8, 9)\nlater = 1\n",
+        SyntaxKind::MODULE,
+        6,
+        5,
+        false,
+    );
+    check_nesting(
+        "A | B | C | D | E | F | G",
+        SyntaxKind::TYPE_COMMENT_BODY,
+        5,
+        5,
+        false,
+    );
 }
 
 #[derive(Debug)]

@@ -19,6 +19,7 @@ impl Marker {
 
     pub(crate) fn complete(mut self, p: &mut Parser<'_>, kind: SyntaxKind) -> CompletedMarker {
         self.bomb.defuse();
+        p.open_nodes -= 1;
         p.events[self.pos as usize] = StepEvent::Start {
             kind,
             forward_parent: None,
@@ -29,6 +30,7 @@ impl Marker {
 
     pub(crate) fn abandon(mut self, p: &mut Parser<'_>) {
         self.bomb.defuse();
+        p.open_nodes -= 1;
 
         // Optimization: If this marker corresponds to the most recent event, we can actually
         // get rid of it altogether, saving us some space.

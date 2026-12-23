@@ -17,19 +17,44 @@ mod text;
 #[cfg(test)]
 mod tests;
 
+// Recursive descent spends stack on precedence parsing, while left-associative
+// operators and suffixes can build deep trees without recursing at all.
+const MAX_OPEN_NODES: usize = 64;
+const MAX_TREE_DEPTH: usize = 128;
+const NESTING_ERROR: &str = "Syntax nesting is too deep. Split this into smaller parts.";
+
 /// Parses a Starlark module from the given sequence of tokens. This function operates on a sequence of
 /// non-trivia tokens; use the `.to_input()` method on an instance of `StrWithTokens` to obtain an `Input`
 /// to pass to this function.
 pub fn parse(input: &Input) -> Output {
-    let mut p = Parser::new(input);
-    grammar::module(&mut p);
-    step::postprocess_step_events(p.events)
+    parse_with_limits(input, grammar::module, MAX_OPEN_NODES, MAX_TREE_DEPTH)
 }
 
 pub fn parse_type_list(input: &Input) -> Output {
-    let mut p = Parser::new(input);
-    grammar::type_comment_body(&mut p);
-    step::postprocess_step_events(p.events)
+    parse_with_limits(
+        input,
+        grammar::type_comment_body,
+        MAX_OPEN_NODES,
+        MAX_TREE_DEPTH,
+    )
+}
+
+fn parse_with_limits(
+    input: &Input,
+    entry: fn(&mut Parser<'_>),
+    descent_limit: usize,
+    tree_depth: usize,
+) -> Output {
+    let mut p = Parser {
+        input,
+        events: Vec::new(),
+        pos: 0,
+        open_nodes: 0,
+        descent_limit,
+        limited: false,
+    };
+    entry(&mut p);
+    step::postprocess_step_events(p.events, tree_depth)
 }
 
 /// The input to the parser, consisting of a list of tokens.
@@ -50,14 +75,34 @@ pub(crate) struct Parser<'a> {
     input: &'a Input,
     events: Vec<StepEvent>,
     pos: usize,
+    open_nodes: usize,
+    descent_limit: usize,
+    limited: bool,
 }
 
-impl<'a> Parser<'a> {
-    fn new(input: &'a Input) -> Self {
-        Self {
-            input,
-            events: Vec::new(),
-            pos: 0,
+impl Parser<'_> {
+    // At recursive entry points, count the currently open markers, not tokens
+    // or completed siblings. On overflow, a temporary EOF lets the grammar
+    // finish its markers normally before the nearest recovery point rewinds.
+    fn at_nesting_limit(&mut self) -> bool {
+        self.limited |= self.open_nodes >= self.descent_limit;
+        self.limited
+    }
+
+    fn with_recovery(&mut self, parse: fn(&mut Self), skip: fn(&mut Self)) {
+        let pos = self.pos;
+        let start = self.events.len();
+        if !self.at_nesting_limit() {
+            parse(self);
+        }
+        if self.limited {
+            self.limited = false;
+            self.events.truncate(start);
+            self.pos = pos;
+            self.error(NESTING_ERROR);
+            let m = self.start();
+            skip(self);
+            m.complete(self, ERROR);
         }
     }
 
@@ -67,7 +112,7 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn nth(&self, n: usize) -> SyntaxKind {
         let pos = self.pos + n;
-        if pos >= self.input.tokens.len() {
+        if self.limited || pos >= self.input.tokens.len() {
             EOF
         } else {
             self.input.tokens[pos]
@@ -108,6 +153,7 @@ impl<'a> Parser<'a> {
     /// Starts a new node in the syntax tree. All nodes and tokens consumed between the call to `start` and the
     /// corresponding invocation of `Marker::complete` belong to the same node.
     pub(crate) fn start(&mut self) -> Marker {
+        self.open_nodes += 1;
         let pos = self.events.len() as u32;
         self.push_event(StepEvent::Tombstone);
         Marker::new(pos)

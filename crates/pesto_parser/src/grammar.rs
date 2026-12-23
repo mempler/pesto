@@ -24,6 +24,15 @@ pub(crate) fn module(p: &mut Parser<'_>) {
 
 pub(crate) fn type_comment_body(p: &mut Parser<'_>) {
     let m = p.start();
+    p.with_recovery(type_comment, |p| {
+        while !p.at(EOF) {
+            p.bump_any();
+        }
+    });
+    m.complete(p, TYPE_COMMENT_BODY);
+}
+
+fn type_comment(p: &mut Parser<'_>) {
     match p.current() {
         T![ignore] => {
             let m = p.start();
@@ -41,5 +50,4 @@ pub(crate) fn type_comment_body(p: &mut Parser<'_>) {
     if !p.at(EOF) {
         p.error_recover_until("Unexpected token", SyntaxKindSet::new(&[]));
     }
-    m.complete(p, TYPE_COMMENT_BODY);
 }
