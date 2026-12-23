@@ -30,7 +30,22 @@ pub(crate) fn path_buf_from_url(uri: &lsp_types::Uri) -> anyhow::Result<PathBuf>
 }
 
 pub(crate) fn url_from_path_buf(path: impl AsRef<Path>) -> Option<lsp_types::Uri> {
-    url::Url::from_file_path(path).ok()?.as_str().parse().ok()
+    let url = url::Url::from_file_path(path).ok()?;
+    // File URLs can contain literal brackets and pipes that LSP URIs reject.
+    // Escape only the path, preserving the authority and existing escapes.
+    if !url.path().contains(['[', ']', '|']) {
+        return url.as_str().parse().ok();
+    }
+    let mut uri = url[..url::Position::BeforePath].to_owned();
+    for ch in url.path().chars() {
+        match ch {
+            '[' => uri.push_str("%5B"),
+            ']' => uri.push_str("%5D"),
+            '|' => uri.push_str("%7C"),
+            other => uri.push(other),
+        }
+    }
+    uri.parse().ok()
 }
 
 pub(crate) fn virtual_url_from_path(virtual_path: &str) -> Option<lsp_types::Uri> {
@@ -332,5 +347,19 @@ mod semantic_token_tests {
             .map(|t| (t.delta_line, t.delta_start, t.length))
             .collect();
         assert_eq!(positions, [(0, 7, 3), (0, 4, 3), (1, 2, 5)]);
+    }
+}
+
+#[cfg(test)]
+mod file_uri_tests {
+    use super::*;
+
+    #[test]
+    fn editor_locations_round_trip_through_literal_workspace_names() {
+        for name in ["plain", "café #1", "literal%5B", "project [ab]", "a|b"] {
+            let path = std::env::temp_dir().join(name).join("BUILD.bazel");
+            let uri = url_from_path_buf(&path).unwrap_or_else(|| panic!("no URI for {path:?}"));
+            assert_eq!(path_buf_from_url(&uri).unwrap(), path);
+        }
     }
 }
