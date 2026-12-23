@@ -19,6 +19,7 @@ pub mod client;
 pub mod debug_client;
 pub mod env;
 pub mod label;
+pub mod process;
 
 #[cfg(bazel)]
 pub mod builtin {

@@ -536,29 +536,6 @@ fn is_file_fresh(path: &Path, ttl: Duration) -> bool {
         .is_some_and(|age| age < ttl)
 }
 
-fn fetch_url_curl(url: &str, connect_timeout_secs: u64, max_time_secs: u64) -> Option<String> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return None;
-    }
-    let output = Command::new("curl")
-        .args([
-            "-fsSL",
-            "-A",
-            "pesto",
-            "--connect-timeout",
-            &connect_timeout_secs.to_string(),
-            "--max-time",
-            &max_time_secs.to_string(),
-            url,
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout).ok()
-}
-
 fn parse_bazelrc_registries(contents: &str) -> Vec<String> {
     let mut registries = Vec::new();
     let mut seen = HashSet::new();
@@ -600,6 +577,8 @@ struct ModuleIndexState {
 }
 
 pub struct BcrClient {
+    curl: Mutex<()>,
+    stopped: std::sync::atomic::AtomicBool,
     workspace: PathBuf,
     cache_dir: PathBuf,
     network_enabled: bool,
@@ -617,6 +596,8 @@ impl BcrClient {
 
     pub fn with_cache_dir(workspace: PathBuf, cache_dir: PathBuf, network_enabled: bool) -> Self {
         let client = Self {
+            curl: Mutex::new(()),
+            stopped: std::sync::atomic::AtomicBool::new(false),
             workspace,
             cache_dir,
             network_enabled,
@@ -629,6 +610,50 @@ impl BcrClient {
         client.reload_lockfile();
         client.load_disk_index();
         client
+    }
+
+    fn fetch_url_curl(
+        &self,
+        url: &str,
+        connect_timeout_secs: u64,
+        max_time_secs: u64,
+    ) -> Option<String> {
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return None;
+        }
+        let _guard = self.curl.lock();
+        let output = crate::process::run(
+            Command::new("curl").args([
+                "-fsSL",
+                "-A",
+                "pesto",
+                "--connect-timeout",
+                &connect_timeout_secs.to_string(),
+                "--max-time",
+                &max_time_secs.to_string(),
+                url,
+            ]),
+            None,
+            Duration::from_secs(max_time_secs + 1),
+            32 * 1024 * 1024,
+            || self.stopped.load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8(output.stdout).ok()
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    pub fn shutdown(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // Wait for the process runner to reap the current curl, if any.
+        drop(self.curl.lock());
     }
 
     pub fn network_enabled(&self) -> bool {
@@ -767,7 +792,7 @@ impl BcrClient {
 
             if !loaded_fresh_disk {
                 last_attempt_at = Some(Instant::now());
-                if let Some(body) = fetch_url_curl(BCR_GITHUB_TREE_URL, 3, 10)
+                if let Some(body) = self.fetch_url_curl(BCR_GITHUB_TREE_URL, 3, 10)
                     && let Ok(val) = serde_json::from_str::<serde_json::Value>(&body)
                     && let Some(tree) = val.get("tree").and_then(|v| v.as_array())
                 {
@@ -812,7 +837,11 @@ impl BcrClient {
         if should_fetch {
             self.refresh_module_index();
         }
+        self.cached_modules()
+    }
 
+    /// Safe to use on the interactive path. Never opens a file or starts curl.
+    pub fn cached_modules(&self) -> Vec<String> {
         let mut names = HashSet::new();
         for &m in POPULAR_BCR_MODULES {
             names.insert(m.to_string());
@@ -881,24 +910,32 @@ impl BcrClient {
         meta
     }
 
-    pub fn module_metadata(&self, name: &str, allow_network: bool) -> Option<ModuleMetadata> {
+    /// Return the best in-memory data (including lockfile fallback) and
+    /// whether a background lookup is needed. A recent miss also counts as fresh.
+    pub fn cached_module_metadata(&self, name: &str) -> (Option<ModuleMetadata>, bool) {
         if !is_valid_module_name(name) {
-            return None;
+            return (None, false);
         }
-
-        // Check in-memory cache first.
-        if let Some((ts, cached)) = self.metadata_cache.read().get(name) {
-            let ttl = if cached.is_some() {
+        let cached = self.metadata_cache.read().get(name).cloned();
+        let stale = cached.as_ref().is_none_or(|(ts, value)| {
+            let ttl = if value.is_some() {
                 METADATA_MEM_OK_TTL
             } else {
                 METADATA_MEM_MISS_TTL
             };
-            if ts.elapsed() < ttl {
-                return cached
-                    .clone()
-                    .map(|meta| self.merge_lockfile_yanked(name, meta))
-                    .or_else(|| self.lockfile_fallback_metadata(name));
-            }
+            ts.elapsed() >= ttl
+        });
+        let value = cached
+            .and_then(|(_, data)| data)
+            .map(|meta| self.merge_lockfile_yanked(name, meta))
+            .or_else(|| self.lockfile_fallback_metadata(name));
+        (value, stale)
+    }
+
+    pub fn module_metadata(&self, name: &str, allow_network: bool) -> Option<ModuleMetadata> {
+        let (value, stale) = self.cached_module_metadata(name);
+        if !stale {
+            return value;
         }
 
         // Check disk cache next.
@@ -938,7 +975,7 @@ impl BcrClient {
                     continue;
                 }
                 let url = format!("{}/modules/{name}/metadata.json", reg.trim_end_matches('/'));
-                if let Some(body) = fetch_url_curl(&url, 2, 4)
+                if let Some(body) = self.fetch_url_curl(&url, 2, 4)
                     && let Ok(meta) = parse_bcr_metadata_json(name, &body)
                 {
                     self.write_disk_metadata(&meta);
@@ -948,7 +985,10 @@ impl BcrClient {
                     return Some(self.merge_lockfile_yanked(name, meta));
                 }
             }
-            // Negative-cache only when network fetch was actually attempted.
+        }
+        // A full lookup (including local-only mode) should suppress repeated
+        // misses. A disk-only probe must not block a later network lookup.
+        if allow_network {
             self.metadata_cache
                 .write()
                 .insert(name.to_string(), (Instant::now(), None));

@@ -4,9 +4,15 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::str;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use anyhow::anyhow;
 use anyhow::bail;
+use parking_lot::Mutex;
 use parking_lot::RwLock;
 use serde_json::Deserializer;
 
@@ -59,6 +65,15 @@ pub trait BazelClient: Send + Sync + 'static {
     fn flags_as_proto(&self) -> anyhow::Result<Vec<u8>> {
         Ok(Vec::new())
     }
+    fn shutdown(&self) {}
+
+    fn for_workspace(&self, root: &Path) -> Option<Arc<dyn BazelClient>> {
+        Some(Arc::new(BazelCLI::with_working_dir(
+            self.executable()?,
+            root,
+        )))
+    }
+
     fn executable(&self) -> Option<&Path> {
         None
     }
@@ -81,7 +96,19 @@ fn parse_repo_mappings_stream(
     Ok(result)
 }
 
+/// One admission lane per server, shared by its nested workspaces. This
+/// also serializes roots which happen to use the same Bazel output base.
+#[derive(Default)]
+struct CommandLane {
+    active: Mutex<()>,
+    cancelled: AtomicBool,
+}
+
 pub struct BazelCLI {
+    lane: Arc<CommandLane>,
+    mapping_epoch: AtomicU64,
+    mapping_read: Mutex<()>,
+    local_only: bool,
     executable: PathBuf,
     working_dir: Option<PathBuf>,
     repo_mappings: RwLock<HashMap<String, HashMap<String, String>>>,
@@ -99,8 +126,33 @@ impl BazelCLI {
         Self {
             executable: executable.as_ref().to_path_buf(),
             working_dir: Some(working_dir.as_ref().to_path_buf()),
-            repo_mappings: Default::default(),
+            ..Self::default()
         }
+    }
+
+    pub fn local_only() -> Self {
+        Self {
+            local_only: true,
+            ..Self::default()
+        }
+    }
+
+    fn read_repo_mappings(
+        &self,
+        repos: &[&str],
+    ) -> anyhow::Result<HashMap<String, HashMap<String, String>>> {
+        let args = ["mod", "dump_repo_mapping"]
+            .into_iter()
+            .chain(repos.iter().copied());
+        let output = self.run_command(args)?;
+        parse_repo_mappings_stream(repos, str::from_utf8(&output)?)
+    }
+
+    fn check_mapping_epoch(&self, epoch: u64) -> anyhow::Result<()> {
+        if self.mapping_epoch.load(Ordering::Acquire) != epoch {
+            bail!("Bazel configuration changed while resolving repository mappings");
+        }
+        Ok(())
     }
 
     fn run_command<I, S>(&self, args: I) -> anyhow::Result<Vec<u8>>
@@ -108,11 +160,24 @@ impl BazelCLI {
         I: IntoIterator<Item = S>,
         S: AsRef<std::ffi::OsStr>,
     {
+        if self.local_only {
+            bail!("Bazel is disabled in local-only mode");
+        }
+        let _admitted = self.lane.active.lock();
+        if self.lane.cancelled.load(Ordering::Acquire) {
+            bail!("Bazel workspace closed");
+        }
         let mut cmd = Command::new(&self.executable);
         if let Some(dir) = &self.working_dir {
             cmd.current_dir(dir);
         }
-        let output = cmd.args(args).output()?;
+        let output = crate::process::run(
+            cmd.args(args),
+            None,
+            Duration::from_secs(120),
+            64 * 1024 * 1024,
+            || self.lane.cancelled.load(Ordering::Acquire),
+        )?;
         if !output.status.success() {
             bail!(
                 "failed to run Bazel command with exit status {}, stderr={:?}",
@@ -202,19 +267,23 @@ impl BazelClient for BazelCLI {
         apparent_repo: &str,
         from_repo: &str,
     ) -> anyhow::Result<Option<String>> {
+        let epoch = self.mapping_epoch.load(Ordering::Acquire);
         if let Ok(mapping) = self.dump_repo_mapping(from_repo) {
             Ok(mapping.get(apparent_repo).cloned())
         } else {
             // Cache empty mapping so repeated lookups for an unresolvable repo do not re-spawn Bazel.
-            self.repo_mappings
-                .write()
-                .insert(from_repo.to_string(), HashMap::new());
+            let mut mappings = self.repo_mappings.write();
+            if epoch == self.mapping_epoch.load(Ordering::Acquire) {
+                mappings.entry(from_repo.to_owned()).or_default();
+            }
             Ok(None)
         }
     }
 
     fn clear_repo_mappings(&self) {
-        self.repo_mappings.write().clear();
+        let mut mappings = self.repo_mappings.write();
+        self.mapping_epoch.fetch_add(1, Ordering::AcqRel);
+        mappings.clear();
     }
 
     fn null_query_external_repo_targets(&self, repo: &str) -> anyhow::Result<()> {
@@ -223,13 +292,15 @@ impl BazelClient for BazelCLI {
     }
 
     fn repo_mapping_keys(&self, from_repo: &str) -> anyhow::Result<Vec<String>> {
+        let epoch = self.mapping_epoch.load(Ordering::Acquire);
         if let Ok(mapping) = self.dump_repo_mapping(from_repo) {
             Ok(mapping.keys().cloned().collect())
         } else {
             // Cache empty mapping so repeated lookups for an unresolvable repo do not re-spawn Bazel.
-            self.repo_mappings
-                .write()
-                .insert(from_repo.to_string(), HashMap::new());
+            let mut mappings = self.repo_mappings.write();
+            if epoch == self.mapping_epoch.load(Ordering::Acquire) {
+                mappings.entry(from_repo.to_owned()).or_default();
+            }
             Ok(Vec::new())
         }
     }
@@ -279,19 +350,9 @@ impl BazelClient for BazelCLI {
     }
 
     fn dump_repo_mapping(&self, repo: &str) -> anyhow::Result<HashMap<String, String>> {
-        if let Some(cached) = self.repo_mappings.read().get(repo).cloned() {
-            return Ok(cached);
-        }
-        let output = self.run_command(["mod", "dump_repo_mapping", repo])?;
-        let json = String::from_utf8(output)?;
-        let mut parsed = parse_repo_mappings_stream(&[repo], &json)?;
-        let mapping = parsed
+        self.dump_repo_mappings(&[repo])?
             .remove(repo)
-            .ok_or_else(|| anyhow!("missing repo mapping for repository: {repo:?}"))?;
-        self.repo_mappings
-            .write()
-            .insert(repo.to_string(), mapping.clone());
-        Ok(mapping)
+            .ok_or_else(|| anyhow!("missing repo mapping for repository: {repo:?}"))
     }
 
     fn dump_repo_mappings(
@@ -299,6 +360,8 @@ impl BazelClient for BazelCLI {
         repos: &[&str],
     ) -> anyhow::Result<HashMap<String, HashMap<String, String>>> {
         let mut results = HashMap::with_capacity(repos.len());
+        let _reader = self.mapping_read.lock();
+        let epoch = self.mapping_epoch.load(Ordering::Acquire);
         let mut seen = HashSet::with_capacity(repos.len());
         let mut uncached = Vec::new();
         {
@@ -319,30 +382,37 @@ impl BazelClient for BazelCLI {
             return Ok(results);
         }
 
-        let mut args = Vec::with_capacity(2 + uncached.len());
-        args.push("mod");
-        args.push("dump_repo_mapping");
-        args.extend(uncached.iter().copied());
-
-        if let Ok(parsed) = self
-            .run_command(&args)
-            .and_then(|output| Ok(String::from_utf8(output)?))
-            .and_then(|json| parse_repo_mappings_stream(&uncached, &json))
-        {
-            let mut mappings = self.repo_mappings.write();
-            for (repo, mapping) in parsed {
-                mappings.insert(repo.clone(), mapping.clone());
-                results.insert(repo, mapping);
+        let parsed = match self.read_repo_mappings(&uncached) {
+            Ok(parsed) => parsed,
+            Err(error) if uncached.len() == 1 => {
+                // Retrying one miss would issue the exact same command.
+                self.check_mapping_epoch(epoch)?;
+                return if results.is_empty() {
+                    Err(error)
+                } else {
+                    Ok(results)
+                };
             }
-            Ok(results)
-        } else {
-            for repo in uncached {
-                if let Ok(mapping) = self.dump_repo_mapping(repo) {
-                    results.insert(repo.to_string(), mapping);
+            Err(_) => {
+                // One missing repository can fail the entire batch. Keep
+                // successful lookups, but never retry obsolete requests.
+                let mut partial = HashMap::new();
+                for repo in uncached {
+                    self.check_mapping_epoch(epoch)?;
+                    if let Ok(mapping) = self.read_repo_mappings(&[repo]) {
+                        partial.extend(mapping);
+                    }
                 }
+                partial
             }
-            Ok(results)
+        };
+        let mut mappings = self.repo_mappings.write();
+        self.check_mapping_epoch(epoch)?;
+        for (repo, mapping) in parsed {
+            mappings.insert(repo.clone(), mapping.clone());
+            results.insert(repo, mapping);
         }
+        Ok(results)
     }
 
     fn prefetch_repo_mappings(&self, repos: &[String]) {
@@ -368,14 +438,31 @@ impl BazelClient for BazelCLI {
         self.run_command(["help", "flags-as-proto"])
     }
 
+    fn for_workspace(&self, root: &Path) -> Option<Arc<dyn BazelClient>> {
+        Some(Arc::new(Self {
+            lane: Arc::clone(&self.lane),
+            ..Self::with_working_dir(self.executable()?, root)
+        }))
+    }
+
+    fn shutdown(&self) {
+        self.lane.cancelled.store(true, Ordering::Release);
+        // Wait for the process owner to reap the active child before exit.
+        drop(self.lane.active.lock());
+    }
+
     fn executable(&self) -> Option<&Path> {
-        Some(&self.executable)
+        (!self.local_only).then_some(&self.executable)
     }
 }
 
 impl Default for BazelCLI {
     fn default() -> Self {
         Self {
+            lane: Arc::default(),
+            mapping_epoch: AtomicU64::default(),
+            mapping_read: Mutex::default(),
+            local_only: false,
             executable: "bazel".into(),
             working_dir: None,
             repo_mappings: Default::default(),
@@ -386,6 +473,99 @@ impl Default for BazelCLI {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn mapping_fixture(name: &str, body: &str) -> (PathBuf, BazelCLI) {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::var_os("TEST_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        let root = base.join(format!("pesto-mapping-{name}-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let tool = root.join("bazel");
+        fs::write(&tool, format!("#!/bin/sh\necho \"$*\" >> calls\n{body}\n")).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let cli = BazelCLI::with_working_dir(&tool, &root);
+        (root, cli)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_single_mapping_miss_only_runs_once() {
+        use std::fs;
+
+        let (root, cli) = mapping_fixture("one-miss", "exit 1");
+        cli.repo_mappings
+            .write()
+            .insert("hit".into(), HashMap::new());
+        let maps = cli.dump_repo_mappings(&["hit", "miss", "miss"]).unwrap();
+        let calls = fs::read_to_string(root.join("calls")).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(maps.contains_key("hit"));
+        assert!(!maps.contains_key("miss"));
+        assert_eq!(calls, "mod dump_repo_mapping miss\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_batch_fallback_reuses_successful_mappings() {
+        use std::fs;
+
+        let (root, cli) = mapping_fixture(
+            "partial",
+            r#"
+if [ "$#" -gt 3 ] || [ "$3" = broken ]; then exit 1; fi
+echo '{"dep":"dep+"}'
+"#,
+        );
+        let maps = cli.dump_repo_mappings(&["ok", "broken"]).unwrap();
+        assert_eq!(maps.len(), 1);
+        assert_eq!(maps["ok"]["dep"], "dep+");
+        assert_eq!(cli.dump_repo_mapping("ok").unwrap(), maps["ok"]);
+        let calls = fs::read_to_string(root.join("calls")).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(calls.lines().count(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalidation_rejects_stale_mapping_and_stops_batch_fallback() {
+        use std::fs;
+        use std::thread;
+        use std::time::Instant;
+
+        for case in ["single", "batch"] {
+            let (root, cli) = mapping_fixture(
+                case,
+                r#"
+while [ ! -f release ]; do sleep 0.01; done
+if [ "$#" -gt 3 ]; then exit 1; fi
+echo '{"dep":"old+"}'
+"#,
+            );
+            let rejected = thread::scope(|scope| {
+                let job = scope.spawn(|| match case {
+                    "single" => cli.dump_repo_mapping("a").is_err(),
+                    _ => cli.dump_repo_mappings(&["a", "b"]).is_err(),
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !root.join("calls").exists() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                cli.clear_repo_mappings();
+                fs::write(root.join("release"), "").unwrap();
+                job.join().unwrap()
+            });
+            let calls = fs::read_to_string(root.join("calls")).unwrap();
+            fs::remove_dir_all(root).unwrap();
+            assert!(
+                rejected,
+                "{case} leaked results from a previous configuration"
+            );
+            assert_eq!(calls.lines().count(), 1, "{case} ran obsolete commands");
+            assert!(cli.repo_mappings.read().is_empty());
+        }
+    }
 
     #[test]
     fn test_parse_repo_mappings_stream_single() {
