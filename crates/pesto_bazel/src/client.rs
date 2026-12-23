@@ -39,6 +39,9 @@ pub trait BazelClient: Send + Sync + 'static {
     fn null_query_external_repo_targets(&self, repo: &str) -> anyhow::Result<()>;
     fn repo_mapping_keys(&self, from_repo: &str) -> anyhow::Result<Vec<String>>;
     fn query_all_workspace_targets(&self) -> anyhow::Result<Vec<String>>;
+    fn query_package_targets(&self, _packages: &[String]) -> anyhow::Result<Vec<String>> {
+        bail!("package queries unavailable")
+    }
     fn fetch_repo(&self, repo: &str) -> anyhow::Result<()>;
     fn fetch_repos(&self, repos: &[String]) -> Vec<String> {
         let mut failed = Vec::new();
@@ -105,6 +108,7 @@ struct CommandLane {
 }
 
 pub struct BazelCLI {
+    startup_args: Vec<String>,
     lane: Arc<CommandLane>,
     mapping_epoch: AtomicU64,
     mapping_read: Mutex<()>,
@@ -128,6 +132,12 @@ impl BazelCLI {
             working_dir: Some(working_dir.as_ref().to_path_buf()),
             ..Self::default()
         }
+    }
+
+    #[must_use]
+    pub fn with_startup_args(mut self, args: &[String]) -> Self {
+        args.clone_into(&mut self.startup_args);
+        self
     }
 
     pub fn local_only() -> Self {
@@ -172,7 +182,7 @@ impl BazelCLI {
             cmd.current_dir(dir);
         }
         let output = crate::process::run(
-            cmd.args(args),
+            cmd.args(&self.startup_args).args(args),
             None,
             Duration::from_secs(120),
             64 * 1024 * 1024,
@@ -303,6 +313,27 @@ impl BazelClient for BazelCLI {
             }
             Ok(Vec::new())
         }
+    }
+
+    fn query_package_targets(&self, packages: &[String]) -> anyhow::Result<Vec<String>> {
+        // Package paths come from the filesystem. Quote each target pattern as
+        // a single query word and reject characters that could end that word.
+        let mut targets = Vec::new();
+        for batch in packages.chunks(64) {
+            let mut patterns = Vec::new();
+            for pkg in batch {
+                if pkg.contains(['"', '\\', ':', '*', '\n', '\r'])
+                    || pkg.split('/').any(|p| matches!(p, ".." | "..."))
+                {
+                    bail!("invalid package name {pkg:?}");
+                }
+                patterns.push(format!("\"//{pkg}:*\""));
+            }
+            let expr = format!("kind('.* rule', set({}))", patterns.join(" "));
+            let output = self.run_command(["query", &expr])?;
+            targets.extend(str::from_utf8(&output)?.lines().map(ToOwned::to_owned));
+        }
+        Ok(targets)
     }
 
     fn query_all_workspace_targets(&self) -> anyhow::Result<Vec<String>> {
@@ -441,6 +472,7 @@ impl BazelClient for BazelCLI {
     fn for_workspace(&self, root: &Path) -> Option<Arc<dyn BazelClient>> {
         Some(Arc::new(Self {
             lane: Arc::clone(&self.lane),
+            startup_args: self.startup_args.clone(),
             ..Self::with_working_dir(self.executable()?, root)
         }))
     }
@@ -460,6 +492,7 @@ impl Default for BazelCLI {
     fn default() -> Self {
         Self {
             lane: Arc::default(),
+            startup_args: Vec::new(),
             mapping_epoch: AtomicU64::default(),
             mapping_read: Mutex::default(),
             local_only: false,
