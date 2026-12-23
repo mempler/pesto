@@ -619,13 +619,8 @@ pub(crate) fn semantic_tokens(
     let parsed = parse(file.contents(db));
     let mut tokens = Vec::new();
     let mut push = |span: Span, token_type: SemanticTokenType, modifiers: u32| {
-        if span.is_empty() {
-            return;
-        }
         let r = to_text_range(span);
-        if let Some(filter) = range
-            && (r.end() < filter.start() || r.start() > filter.end())
-        {
+        if !crate::semantic_tokens::in_range(r, range) {
             return;
         }
         tokens.push(SemanticToken {
@@ -956,5 +951,21 @@ BAZELISK_FORMAT_URL=https://mirror.example.com/%
         let start: usize = target_selection_range.start().into();
         let end: usize = target_selection_range.end().into();
         assert_eq!(&content[start..end], "USE_BAZEL_VERSION");
+    }
+
+    #[test]
+    fn semantic_tokens_exclude_the_assignment_operator() {
+        let (analysis, id) = make_file("USE_BAZEL_VERSION=8.0.0\r\n");
+        let snapshot = analysis.snapshot();
+        let full = snapshot.semantic_tokens(id, None).unwrap().unwrap();
+        assert_eq!(full.len(), 2);
+        let operator = TextRange::new(full[0].range.end(), full[1].range.start());
+        assert!(
+            snapshot
+                .semantic_tokens(id, Some(operator))
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
     }
 }

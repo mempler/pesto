@@ -4,6 +4,7 @@ use pesto_hir::Name;
 use pesto_hir::ScopeDef;
 use pesto_hir::Semantics;
 use pesto_hir::Type;
+use pesto_syntax::SyntaxNode;
 use pesto_syntax::TextRange;
 use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
@@ -34,6 +35,23 @@ pub struct SemanticToken {
     pub range: TextRange,
     pub token_type: SemanticTokenType,
     pub modifiers: u32,
+}
+
+// LSP range requests return whole tokens with a nonempty intersection.
+// TextRange::intersect also returns Some for touching endpoints.
+pub(crate) fn in_range(token: TextRange, filter: Option<TextRange>) -> bool {
+    !token.is_empty()
+        && filter.is_none_or(|range| token.intersect(range).is_some_and(|r| !r.is_empty()))
+}
+
+fn is_declaration(node: &SyntaxNode) -> bool {
+    if !crate::find_references::is_write_target(node) {
+        return false;
+    }
+    // Augmented assignment updates an existing binding.
+    node.parent()
+        .and_then(ast::AssignStmt::cast)
+        .is_none_or(|assign| matches!(assign.assign_op_info(), Some((_, ast::AssignOp::Normal))))
 }
 
 fn is_screaming_snake(name: &str) -> bool {
@@ -98,10 +116,7 @@ pub(crate) fn semantic_tokens(
     let mut tokens = Vec::new();
 
     for node in root.descendants() {
-        let node_range = node.text_range();
-        if let Some(filter) = range
-            && (node_range.end() < filter.start() || node_range.start() > filter.end())
-        {
+        if !in_range(node.text_range(), range) {
             continue;
         }
 
@@ -114,11 +129,6 @@ pub(crate) fn semantic_tokens(
             };
             let name_str = name_tok.text();
             let tok_range = name.syntax().text_range();
-            if let Some(filter) = range
-                && (tok_range.end() < filter.start() || tok_range.start() > filter.end())
-            {
-                continue;
-            }
 
             if ast::DefStmt::can_cast(parent.kind()) {
                 tokens.push(SemanticToken {
@@ -177,11 +187,6 @@ pub(crate) fn semantic_tokens(
             }
         } else if let Some(name_ref) = ast::NameRef::cast(node) {
             let tok_range = name_ref.syntax().text_range();
-            if let Some(filter) = range
-                && (tok_range.end() < filter.start() || tok_range.start() > filter.end())
-            {
-                continue;
-            }
             let Some(name_tok) = name_ref.name() else {
                 continue;
             };
@@ -195,7 +200,10 @@ pub(crate) fn semantic_tokens(
                 continue;
             };
             let ty = sema.type_of_expr(file, &expr).unwrap_or_else(|| def.ty(db));
-            let (token_type, modifiers) = classify_type_and_def(name_str, &def, &ty);
+            let (token_type, mut modifiers) = classify_type_and_def(name_str, &def, &ty);
+            if is_declaration(expr.syntax()) {
+                modifiers |= semantic_token_modifier::DECLARATION;
+            }
             tokens.push(SemanticToken {
                 range: tok_range,
                 token_type,
@@ -224,6 +232,24 @@ mod tests {
     use super::SemanticTokenType;
     use super::semantic_token_modifier;
     use crate::Analysis;
+
+    #[test]
+    fn semantic_tokens_augmented_assignment_is_not_a_declaration() {
+        let code = "def f():\n    total = 0\n    total += 1\n    return total\n";
+        let (analysis, fixture) = Analysis::from_single_file_fixture(code);
+        let id = *fixture.path_to_file_id.values().next().unwrap();
+        let tokens = analysis
+            .snapshot()
+            .semantic_tokens(id, None)
+            .unwrap()
+            .unwrap();
+        let declarations: Vec<_> = tokens
+            .iter()
+            .filter(|t| &code[std::ops::Range::<usize>::from(t.range)] == "total")
+            .map(|t| t.modifiers & semantic_token_modifier::DECLARATION != 0)
+            .collect();
+        assert_eq!(declarations, [true, false, false]);
+    }
 
     #[test]
     fn test_semantic_tokens_basic() {
@@ -274,6 +300,83 @@ helper(param = 1)
         assert_ne!(
             found_len.modifiers & semantic_token_modifier::DEFAULT_LIBRARY,
             0
+        );
+    }
+
+    #[test]
+    fn semantic_tokens_ranges_are_half_open() {
+        let code = "x = \"😀\" + len(\"a\")\r\ny = len(x)\r\n";
+        let (analysis, fixture) = Analysis::from_single_file_fixture(code);
+        let id = *fixture.path_to_file_id.values().next().unwrap();
+        let snapshot = analysis.snapshot();
+        let full = snapshot.semantic_tokens(id, None).unwrap().unwrap();
+        assert!(
+            full.windows(2)
+                .all(|pair| pair[0].range.end() <= pair[1].range.start())
+        );
+        let start = code.rfind("len").unwrap() as u32;
+        let query = |a: u32, b: u32| {
+            let range = pesto_syntax::TextRange::new(a.into(), b.into());
+            snapshot.semantic_tokens(id, Some(range)).unwrap().unwrap()
+        };
+        let builtin = full
+            .iter()
+            .find(|t| t.range.start() == start.into())
+            .unwrap();
+        assert_eq!(query(start + 1, start + 2), std::slice::from_ref(builtin));
+        assert!(query(start + 1, start + 1).is_empty());
+        // The parentheses touch both the function and its argument.
+        assert!(query(start + 3, start + 4).is_empty());
+    }
+
+    #[test]
+    fn semantic_tokens_bazel_declarations_and_references() {
+        use super::SemanticTokenType::*;
+        use super::semantic_token_modifier::DECLARATION;
+        use super::semantic_token_modifier::DEFAULT_LIBRARY;
+        let code = r#"FooInfo = provider(fields = ["field"])
+obj = FooInfo(field = 1)
+def _impl(ctx):
+    return len(ctx.field)
+my_macro = macro(implementation = _impl, attrs = {})
+my_macro(name = "example")
+obj.field
+"#;
+        let (mut analysis, fixture) = Analysis::from_single_file_fixture(code);
+        analysis.set_builtin_defs(
+            pesto_test_util::make_test_builtins(
+                vec!["provider", "macro"],
+                Vec::<(&str, &str)>::new(),
+                Vec::new(),
+            ),
+            pesto_bazel::Builtins::default(),
+        );
+        let id = *fixture.path_to_file_id.values().next().unwrap();
+        let tokens = analysis
+            .snapshot()
+            .semantic_tokens(id, None)
+            .unwrap()
+            .unwrap();
+        let classifications = |name: &str| {
+            tokens
+                .iter()
+                .filter(|t| &code[std::ops::Range::<usize>::from(t.range)] == name)
+                .map(|t| (t.token_type, t.modifiers))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            classifications("ctx"),
+            [(Parameter, DECLARATION), (Parameter, 0)]
+        );
+        assert_eq!(classifications("len"), [(Function, DEFAULT_LIBRARY)]);
+        assert_eq!(
+            classifications("field"),
+            [(Parameter, 0), (Property, 0), (Property, 0)]
+        );
+        assert_eq!(classifications("FooInfo"), [(Type, DECLARATION), (Type, 0)]);
+        assert_eq!(
+            classifications("my_macro"),
+            [(Macro, DECLARATION), (Macro, 0)]
         );
     }
 }

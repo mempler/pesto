@@ -1807,13 +1807,8 @@ pub(crate) fn semantic_tokens(
     let mut tokens = Vec::new();
 
     let mut push = |span: Span, token_type: SemanticTokenType, modifiers: u32| {
-        if span.is_empty() {
-            return;
-        }
         let r = to_text_range(span);
-        if let Some(filter) = range
-            && (r.end() < filter.start() || r.start() > filter.end())
-        {
+        if !crate::semantic_tokens::in_range(r, range) {
             return;
         }
         tokens.push(SemanticToken {
@@ -2587,6 +2582,35 @@ build --config='ci' --config "ci"
             src.replace("build:ci", "build:release")
                 .replace("'ci'", "'release'")
                 .replace("\"ci\"", "\"release\"")
+        );
+    }
+
+    #[test]
+    fn semantic_tokens_for_deprecated_flags_and_config_ranges() {
+        let mut flags = test_flag_catalog().all_flags().to_vec();
+        flags
+            .iter_mut()
+            .find(|f| f.name == "keep_going")
+            .unwrap()
+            .old_name = Some("old_keep".into());
+        let src = "build:ci --old_keep --config=ci\r\n";
+        let (mut analysis, ids) = make_analysis(&[(".bazelrc", src)]);
+        analysis.set_flag_catalog(FlagCatalog::from_flags(flags));
+        let snapshot = analysis.snapshot();
+        let full = snapshot.semantic_tokens(ids[0], None).unwrap().unwrap();
+        let deprecated: Vec<_> = full
+            .iter()
+            .filter(|t| t.modifiers & super::semantic_token_modifier::DEPRECATED != 0)
+            .map(|t| &src[std::ops::Range::<usize>::from(t.range)])
+            .collect();
+        assert_eq!(deprecated, ["--old_keep"]);
+        let colon = pesto_syntax::TextRange::new(5.into(), 6.into());
+        assert!(
+            snapshot
+                .semantic_tokens(ids[0], Some(colon))
+                .unwrap()
+                .unwrap()
+                .is_empty()
         );
     }
 }
