@@ -154,6 +154,10 @@ Other LSP clients can opt in with `initializationOptions.workspaceIndex = true`.
 pesto check .
 ```
 
+Use `pesto check --output_base "/path/to/bazel cache" .` to select a Bazel output base.
+You can also pass it through `--bazel_startup_arg`. Supplying both forms together
+is an error. With `--local_only`, Pesto skips Bazel and ignores its startup options.
+
 ### Inspecting inferred types
 
 Use **Pesto: Show Inferred Type** in VS Code to inspect the type at the cursor, the declaration and available inference evidence. Older servers continue to return the type alone. For stricter checks enable `pesto.previewDiagnostics.enable` or run `pesto check --preview_diagnostics .`. A guard such as `if x == None: return` can make later use of a local value safe. Narrowing is more limited for repeated attribute lookups.

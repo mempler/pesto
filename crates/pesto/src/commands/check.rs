@@ -52,7 +52,7 @@ pub(crate) struct CheckCommand {
     #[clap(long = "local_only")]
     pub(crate) local_only: bool,
 
-    /// Path to the Bazel output base.
+    /// Set Bazel's output base. Ignored in local-only mode.
     #[clap(long = "output_base")]
     pub(crate) output_base: Option<String>,
 
@@ -73,7 +73,19 @@ impl CheckCommand {
         let bazel_client: Arc<dyn BazelClient> = Arc::new(if self.local_only {
             BazelCLI::local_only()
         } else {
-            BazelCLI::new(self.bazel_path).with_startup_args(&self.bazel_startup_args)
+            let mut startup_args = self.bazel_startup_args;
+            if let Some(base) = self.output_base {
+                if startup_args
+                    .iter()
+                    .any(|arg| arg == "--output_base" || arg.starts_with("--output_base="))
+                {
+                    anyhow::bail!(
+                        "Specify --output_base only once. Remove it from --bazel_startup_arg or omit the direct option."
+                    );
+                }
+                startup_args.push(format!("--output_base={base}"));
+            }
+            BazelCLI::new(self.bazel_path).with_startup_args(&startup_args)
         });
         let bazel_cx = if self.local_only {
             BazelContext::local(std::env::current_dir()?)?

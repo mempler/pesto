@@ -681,6 +681,62 @@ fn bazel_startup_args_precede_commands_in_check_and_server() {
 }
 
 #[test]
+fn check_output_base_is_a_single_bazel_startup_argument() {
+    let ws = Workspace::new("check_output_base");
+    let args = [
+        "--bazel_startup_arg=--batch",
+        "--output_base",
+        "/tmp/test path",
+    ];
+    assert!(
+        ws.command("check")
+            .args(args)
+            .args(["--local_only", "."])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!ws.0.join("calls").exists());
+    let result = ws.command("check").args(args).arg(".").output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let calls = fs::read_to_string(ws.0.join("calls")).unwrap();
+    assert!(calls.contains("info execution_root"), "{calls}");
+    assert!(
+        calls
+            .lines()
+            .all(|call| call.contains("--batch --output_base=/tmp/test path ")),
+        "{calls}"
+    );
+}
+
+#[test]
+fn check_output_base_rejects_duplicate_startup_options_before_running_bazel() {
+    let ws = Workspace::new("check_output_base_duplicate");
+    for extra in [
+        &["--bazel_startup_arg=--output_base=/tmp/other"][..],
+        &[
+            "--bazel_startup_arg=--output_base",
+            "--bazel_startup_arg=/tmp/other",
+        ],
+    ] {
+        let result = ws
+            .command("check")
+            .args(["--output_base", "/tmp/test path"])
+            .args(extra)
+            .arg(".")
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let message = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            message.contains("--output_base") && message.contains("--bazel_startup_arg"),
+            "{message}"
+        );
+        assert!(!ws.0.join("calls").exists());
+    }
+}
+
+#[test]
 fn retry_and_report_missing_or_unresolved_repositories() {
     let ws = Workspace::new("retry_status");
     fs::write(ws.0.join("fail"), "").unwrap();
