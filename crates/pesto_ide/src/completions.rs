@@ -1167,10 +1167,20 @@ fn add_auto_import_completions(db: &Database, file_id: FileId, items: &mut Vec<C
             else {
                 continue;
             };
-            let kind = match &def {
-                ScopeDef::Callable(_) => CompletionItemKind::Function,
-                _ if def.ty(db).is_callable() => CompletionItemKind::Function,
-                _ => CompletionItemKind::Variable,
+            // Generated repositories can re-export hundreds of packages.
+            // Listing a candidate should not resolve every transitive load.
+            let (kind, documentation) = match &def {
+                ScopeDef::Callable(c) => (CompletionItemKind::Function, format_doc(c.doc(db))),
+                _ if other_file.is_external(db) => (CompletionItemKind::Variable, None),
+                _ => {
+                    let ty = def.ty(db);
+                    let kind = if ty.is_callable() {
+                        CompletionItemKind::Function
+                    } else {
+                        CompletionItemKind::Variable
+                    };
+                    (kind, format_doc(ty.doc(db)))
+                }
             };
             items.push(CompletionItem {
                 label: sym.to_string(),
@@ -1178,10 +1188,7 @@ fn add_auto_import_completions(db: &Database, file_id: FileId, items: &mut Vec<C
                 mode: None,
                 filter_text: None,
                 detail: Some(format!("Auto-import from {label}")),
-                documentation: match &def {
-                    ScopeDef::Callable(c) => format_doc(c.doc(db)),
-                    _ => format_doc(def.ty(db).doc(db)),
-                },
+                documentation,
                 is_snippet: false,
                 additional_text_edits: vec![edit],
                 relevance: CompletionRelevance::AutoImport,
@@ -2646,6 +2653,52 @@ def f(a: $0):
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_imports_do_not_load_transitive_repositories() {
+        let (mut analysis, loader) = Analysis::new_for_test();
+        let mut fixture = crate::Fixture::new(&mut analysis.db);
+        let info = pesto_common::FileInfo {
+            api_context: pesto_bazel::APIContext::Bzl,
+            is_external: false,
+        };
+        let file_id =
+            fixture.add_file_with_options(&mut analysis.db, "//:main.bzl", "my_$0", info.clone());
+        let (_, pos) = fixture.cursor_pos.unwrap();
+        fixture.add_file_with_options(
+            &mut analysis.db,
+            "@npm//:defs.bzl",
+            "load(\"@generated//:defs.bzl\", \"impl\")\nmy_alias = impl\n",
+            pesto_common::FileInfo {
+                is_external: true,
+                ..info.clone()
+            },
+        );
+        loader.add_files_from_fixture(&analysis.db, &fixture);
+        let transitive = pesto_common::FileId(999);
+        loader.0.insert(
+            "@generated//:defs.bzl".into(),
+            crate::LoadFileResult {
+                file_id: transitive,
+                info,
+                contents: Some("def impl(): pass\n".into()),
+            },
+        );
+        let snapshot = analysis.snapshot();
+        let items = snapshot
+            .completions(FilePosition { file_id, pos }, None, false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            items
+                .iter()
+                .any(|item| item.label == "my_alias" && !item.additional_text_edits.is_empty())
+        );
+        assert!(
+            snapshot.file_contents(transitive).unwrap().is_none(),
+            "eager inference read a transitive repository just to offer an import"
+        );
     }
 
     #[test]

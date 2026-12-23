@@ -184,6 +184,11 @@ impl Proof<'_, '_> {
                 let key = FileLoadStmt::new(item.file, *load_stmt);
                 let loaded = match self.tcx.cx.resolved_load_stmts.get(&key) {
                     Some(file) => (*file)?,
+                    // External macros (for example generated package linkers)
+                    // can call into hundreds of other repositories. A speculative
+                    // control-flow proof must not load that graph. Normal analysis
+                    // still resolves imports when a symbol is actually requested.
+                    None if item.file.is_external(db) => return None,
                     None => db
                         .load_file(load_stmt.module(db), item.file.id(db))
                         .ok()??,

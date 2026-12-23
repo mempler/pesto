@@ -4088,7 +4088,14 @@ impl TyContext<'_> {
             match &module[*stmt_id] {
                 Stmt::Return { .. } => return true,
                 Stmt::Expr { expr } if matches!(module[*expr], Expr::Call { .. }) => {
-                    if matches!(self.infer_expr(file, *expr).kind(), TyKind::Never) {
+                    // Return inference also visits imported macros. Use the same
+                    // bounded proof as flow analysis for their statement calls.
+                    let never = if file.is_external(self.db) {
+                        self.call_expr_returns_never(file, *expr)
+                    } else {
+                        matches!(self.infer_expr(file, *expr).kind(), TyKind::Never)
+                    };
+                    if never {
                         return true;
                     }
                 }
