@@ -185,12 +185,7 @@ pub(crate) fn find_references(
         let Some(range) = convert::lsp_range_from_text_range(location.range, line_index) else {
             continue;
         };
-        let Some(uri) = convert::url_from_path_buf(
-            snapshot
-                .document_manager
-                .read()
-                .lookup_by_file_id(location.file_id),
-        ) else {
+        let Some(uri) = snapshot.document_manager.read().uri(location.file_id) else {
             continue;
         };
         resp.push(lsp_types::Location { uri, range });
@@ -817,9 +812,9 @@ pub(crate) fn document_links(
                 .filter_map(|link| {
                     let target = match link.target {
                         DocumentLinkTarget::Path(path) => convert::url_from_path_buf(path)?,
-                        DocumentLinkTarget::FileId(id) => convert::url_from_path_buf(
-                            snapshot.document_manager.read().lookup_by_file_id(id),
-                        )?,
+                        DocumentLinkTarget::FileId(id) => {
+                            snapshot.document_manager.read().uri(id)?
+                        }
                     };
                     Some(lsp_types::DocumentLink {
                         range: convert::lsp_range_from_text_range(link.range, line_index)?,
@@ -937,12 +932,7 @@ pub(crate) fn workspace_symbols(
         let Some(range) = convert::lsp_range_from_text_range(sym.location.range, line_index) else {
             continue;
         };
-        let Some(uri) = convert::url_from_path_buf(
-            snapshot
-                .document_manager
-                .read()
-                .lookup_by_file_id(sym.location.file_id),
-        ) else {
+        let Some(uri) = snapshot.document_manager.read().uri(sym.location.file_id) else {
             continue;
         };
         lsp_symbols.push(lsp_types::WorkspaceSymbol {
@@ -1011,12 +1001,7 @@ fn lsp_call_hierarchy_item_from_native(
     else {
         return Ok(None);
     };
-    let Some(uri) = convert::url_from_path_buf(
-        snapshot
-            .document_manager
-            .read()
-            .lookup_by_file_id(item.file_id),
-    ) else {
+    let Some(uri) = snapshot.document_manager.read().uri(item.file_id) else {
         return Ok(None);
     };
     Ok(Some(lsp_types::CallHierarchyItem {

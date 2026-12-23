@@ -86,6 +86,7 @@ pub(crate) fn is_bzlmod_enabled(release: &str, starlark_semantics: &str) -> bool
 impl BazelContext {
     /// Initial workspace identity available before the first Bazel process.
     pub(crate) fn local(start: std::path::PathBuf) -> anyhow::Result<Self> {
+        let start = start.canonicalize().unwrap_or(start);
         let workspace = pesto_bazel::resolve_workspace(&start)?.map_or(start, |(root, _)| root);
         Ok(Self {
             info: BazelInfo {

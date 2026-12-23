@@ -199,8 +199,11 @@ pub(crate) fn lsp_workspace_edit_from_native(
             .analysis_snapshot
             .line_index(file_id)?
             .ok_or_else(|| anyhow!("Missing document for workspace edit"))?;
-        let path = snapshot.document_manager.read().lookup_by_file_id(file_id);
-        let uri = url_from_path_buf(path).ok_or_else(|| anyhow!("Invalid document URI"))?;
+        let uri = snapshot
+            .document_manager
+            .read()
+            .uri(file_id)
+            .ok_or_else(|| anyhow!("Invalid document URI"))?;
         let mut lsp_edits = Vec::with_capacity(file_edits.len());
         for edit in file_edits {
             let range = lsp_range_from_text_range(edit.range, line_index)
@@ -302,4 +305,32 @@ pub(crate) fn lsp_document_symbol_from_native(
         }),
         deprecated: None,
     })
+}
+
+#[cfg(test)]
+mod semantic_token_tests {
+    use pesto_ide::SemanticTokenType;
+
+    use super::*;
+
+    #[test]
+    fn semantic_tokens_utf16_deltas_after_astral_character_and_crlf() {
+        let text = "\"😀\" + len(ctx)\r\n  value";
+        let index = LineIndex::new(text);
+        let token = |name: &str| {
+            let start = text.find(name).unwrap();
+            SemanticToken {
+                range: TextRange::new((start as u32).into(), ((start + name.len()) as u32).into()),
+                token_type: SemanticTokenType::Variable,
+                modifiers: 0,
+            }
+        };
+        let tokens = vec![token("len"), token("ctx"), token("value")];
+        let wire = lsp_semantic_tokens_from_native(tokens, &index);
+        let positions: Vec<_> = wire
+            .iter()
+            .map(|t| (t.delta_line, t.delta_start, t.length))
+            .collect();
+        assert_eq!(positions, [(0, 7, 3), (0, 4, 3), (1, 2, 5)]);
+    }
 }

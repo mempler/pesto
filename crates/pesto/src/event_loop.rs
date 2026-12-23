@@ -54,6 +54,7 @@ pub(crate) enum RefreshAllWorkspaceTargetsProgress {
 
 #[derive(Debug)]
 pub(crate) enum Task {
+    IndexStatus(u64, Option<(Vec<String>, bool)>),
     MappingRequested,
     MappingsLoaded(crate::document::MappingBatch),
     /// Release the diagnostic slot on every completion, even after cancellation.
@@ -113,6 +114,12 @@ pub(crate) fn process_connection(
             }
         });
     let config = ServerConfig {
+        supports_workspace_index: initialize_params
+            .initialization_options
+            .as_ref()
+            .and_then(|opts| opts.get("workspaceIndex"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
         root,
         args,
         caps: initialize_params.capabilities,
@@ -197,6 +204,7 @@ impl Server {
         self.force_analysis_for_files.clear();
         self.admit_requests();
         self.update_diagnostics();
+        self.schedule_index_status();
     }
 
     fn update_diagnostics(&mut self) {
@@ -229,7 +237,38 @@ impl Server {
     }
 
     pub(crate) fn handle_request(&mut self, req: lsp_server::Request, retried: bool) {
-        RequestDispatcher::new(req, self, retried)
+        let enabled = self.config.supports_workspace_index;
+        if enabled
+            && matches!(
+                req.method.as_str(),
+                "pesto/workspaceStatus" | "pesto/retryWorkspace"
+            )
+        {
+            let response = if !req.params.is_null() && !req.params.is_object() {
+                lsp_server::Response::new_err(
+                    req.id,
+                    lsp_server::ErrorCode::InvalidParams as i32,
+                    "Expected an object".into(),
+                )
+            } else if req.method == "pesto/workspaceStatus" {
+                lsp_server::Response::new_ok(req.id, self.index_status())
+            } else {
+                self.retry_workspace();
+                lsp_server::Response::new_ok(req.id, ())
+            };
+            self.send(response.into());
+            return;
+        }
+        let mut dispatcher = RequestDispatcher::new(req, self, retried);
+        if enabled {
+            use crate::handlers::workspace;
+            dispatcher
+                .on::<extensions::Targets>(workspace::targets)
+                .on::<extensions::TargetAtCursor>(workspace::target_at_cursor)
+                .on::<extensions::ResolveLabel>(workspace::resolve_label)
+                .on::<extensions::InferredType>(workspace::inferred_type);
+        }
+        dispatcher
             .on::<extensions::ShowSyntaxTree>(requests::show_syntax_tree)
             .on::<extensions::ShowHir>(requests::show_hir)
             .on::<extensions::VirtualDocument>(requests::virtual_document)
@@ -294,6 +333,7 @@ impl Server {
 
     fn handle_task(&mut self, task: Task) {
         match task {
+            Task::IndexStatus(rev, summary) => self.publish_index_status(rev, summary),
             Task::MappingRequested => {
                 if let Some(job) = self.loader.take_mapping_job() {
                     self.bg_task_pool
@@ -303,6 +343,8 @@ impl Server {
             Task::MappingsLoaded(batch) => {
                 if self.loader.apply_mappings(batch) {
                     self.loader.prefetch_direct_dependencies();
+                    self.analysis.invalidate_workspace_index();
+                    self.workspace.changed();
                     self.start_external_indexing();
                     self.analysis.invalidate_type_inference();
                     self.force_analysis_for_files
@@ -416,7 +458,7 @@ impl Server {
                         }
 
                         lsp_types::WorkDoneProgress::Begin(lsp_types::WorkDoneProgressBegin {
-                            title: "Refreshing all workspace targets".to_string(),
+                            title: "Refreshing Bazel targets".to_string(),
                             ..Default::default()
                         })
                     }
@@ -426,17 +468,8 @@ impl Server {
                         if self.last_targets_refresh.is_some() {
                             self.last_targets_refresh = Some(Instant::now());
                         }
-                        if self.targets_refresh_pending {
-                            // A newer save supersedes this result.
-                            self.targets_refresh_pending = false;
-                            should_rerun = true;
-                        } else if let Some(targets) = targets {
-                            self.analysis.set_all_workspace_targets(targets);
-                            self.force_analysis_for_files
-                                .extend(self.document_manager.read().open_file_ids());
-                        } else {
-                            self.workspace_status("partial", "Target query failed. Completions may be stale until the next save.");
-                        }
+                        self.finish_targets(targets);
+                        should_rerun = std::mem::take(&mut self.targets_refresh_pending);
 
                         lsp_types::WorkDoneProgress::End(lsp_types::WorkDoneProgressEnd {
                             message: None,
@@ -488,6 +521,8 @@ impl Server {
                             self.bzlmod_enabled = bazel_cx.bzlmod_enabled;
                             let workspace = bazel_cx.info.workspace.clone();
                             let external_output_base = bazel_cx.info.output_base.join("external");
+                            self.workspace.root.clone_from(&workspace);
+                            self.analysis.invalidate_workspace_index();
                             self.loader.update_workspace_info(
                                 workspace.clone(),
                                 bazel_cx.info.workspace_name,

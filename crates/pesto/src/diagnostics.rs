@@ -78,8 +78,7 @@ impl Diagnostics {
             }
         }
 
-        let path = server.document_manager.read().lookup_by_file_id(file);
-        if let Some(uri) = convert::url_from_path_buf(path) {
+        if let Some(uri) = server.document_manager.read().uri(file) {
             server.send_notification::<lsp_types::notification::PublishDiagnostics>(
                 lsp_types::PublishDiagnosticsParams {
                     uri,

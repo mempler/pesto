@@ -111,6 +111,10 @@ impl RequestWork {
                 | "textDocument/documentHighlight"
                 | "textDocument/signatureHelp"
                 | "workspace/symbol"
+                | "pesto/targets"
+                | "pesto/targetAtCursor"
+                | "pesto/resolveLabel"
+                | "pesto/inferredType"
         );
         read && !self.retried && self.origin == Self::origin(server, &self.request)
     }

@@ -65,6 +65,13 @@ pub(super) struct Cache {
 }
 
 impl Cache {
+    pub(super) fn cached_repository(&self, from: &str, apparent: &str) -> Option<String> {
+        let Entry::Repo(mapping) = self.ready.get(&Key::Repo(from.to_owned()))? else {
+            return None;
+        };
+        mapping.get(apparent).cloned()
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.generation += 1;
         self.ready.clear();

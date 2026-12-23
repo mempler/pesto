@@ -23,6 +23,7 @@ mod server;
 mod stubs;
 mod task_pool;
 mod utils;
+mod workspace;
 
 #[derive(Parser)]
 struct Cli {

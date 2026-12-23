@@ -30,11 +30,10 @@ pub(crate) fn did_open_text_document(
         let names = extract_module_names_from_text(&params.text_document.text);
         server.registry.request(names, false);
     }
-    server.document_manager.write().open(
-        path,
-        params.text_document.version,
-        params.text_document.text,
-    );
+    server
+        .document_manager
+        .write()
+        .open_editor(path, params.text_document);
     Ok(())
 }
 
@@ -46,7 +45,16 @@ pub(crate) fn did_close_text_document(
         return Ok(());
     }
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
-    server.document_manager.write().close(&path);
+    let mut documents = server.document_manager.write();
+    let draft = documents
+        .lookup_by_path_buf(&path)
+        .filter(|id| documents.has_draft(*id))
+        .map(|id| documents.lookup_by_file_id(id));
+    documents.close(&path);
+    drop(documents);
+    if let Some(path) = draft {
+        server.refresh_package(&path);
+    }
     server.send_notification::<lsp_types::notification::PublishDiagnostics>(
         lsp_types::PublishDiagnosticsParams {
             uri: params.text_document.uri,
@@ -86,13 +94,9 @@ pub(crate) fn did_save_text_document(
         return Ok(());
     }
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
-    let tracked = server
-        .document_manager
-        .read()
-        .lookup_by_path_buf(&path)
-        .is_some();
-    if tracked {
-        configuration_saved(server, &path);
+    let saved = server.document_manager.write().saved(&path);
+    if let Some(saved) = saved {
+        configuration_saved(server, &saved);
     }
     Ok(())
 }
@@ -101,7 +105,7 @@ pub(crate) fn did_save_text_document(
 fn configuration_saved(server: &mut Server, path: &std::path::PathBuf) {
     match path.file_name().and_then(|name| name.to_str()) {
         Some(name) if pesto_bazel::is_build_file_name(name) => {
-            server.refresh_all_workspace_targets();
+            server.refresh_package(path);
             return;
         }
         Some(name) if name == ".bazelversion" || pesto_bazel::is_bazeliskrc_file_name(name) => {
@@ -119,6 +123,7 @@ fn configuration_saved(server: &mut Server, path: &std::path::PathBuf) {
         _ if is_module_bazel_path(path) => {}
         _ => return,
     }
+    server.reset_targets();
     server.bazel_client.clear_repo_mappings();
     server.loader.clear_repo_map_cache();
     server.analysis.invalidate_type_inference();
@@ -152,6 +157,20 @@ pub(crate) fn did_change_watched_files(
         let Ok(path) = convert::path_buf_from_url(&event.uri) else {
             continue;
         };
+        if path.file_name().is_some_and(|name| name == ".bazelignore") {
+            server.rescan_workspace();
+            server.reset_targets();
+            server.refresh_all_workspace_targets();
+            continue;
+        }
+        if server
+            .document_manager
+            .read()
+            .ignored
+            .ignored_event(&server.workspace.root, &path)
+        {
+            continue;
+        }
         match event.typ {
             lsp_types::FileChangeType::CREATED | lsp_types::FileChangeType::CHANGED => {
                 if let Ok(contents) = std::fs::read_to_string(&path) {

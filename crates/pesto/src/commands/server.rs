@@ -67,6 +67,10 @@ pub(crate) struct ServerCommand {
     #[clap(long = "bazel_path")]
     pub(crate) bazel_path: Option<String>,
 
+    /// Bazel startup argument, before the command. Repeat once per argument.
+    #[clap(long = "bazel_startup_arg", allow_hyphen_values = true)]
+    pub(crate) bazel_startup_args: Vec<String>,
+
     /// Path to the buildifier binary for document formatting.
     #[clap(long = "buildifier_path")]
     pub(crate) buildifier_path: Option<String>,
@@ -137,6 +141,7 @@ impl ServerCommand {
         let (connection, io_threads) = Connection::stdio();
 
         let server_capabilities = serde_json::to_value(ServerCapabilities {
+            experimental: Some(serde_json::json!({"pestoWorkspaceIndex":true})),
             call_hierarchy_provider: Some(CallHierarchyServerCapability::Simple(true)),
             code_action_provider: Some(CodeActionProviderCapability::Options(CodeActionOptions {
                 code_action_kinds: Some(vec![

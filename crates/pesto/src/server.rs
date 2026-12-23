@@ -10,7 +10,6 @@ use std::time::Instant;
 
 use log::debug;
 use log::error;
-use log::info;
 use lsp_server::Connection;
 use lsp_server::Outgoing;
 use lsp_server::RequestId;
@@ -23,7 +22,6 @@ use pesto_bazel::client::BazelCLI;
 use pesto_bazel::client::BazelClient;
 use pesto_bazel::decode_builtins;
 use pesto_common::FileId;
-use pesto_common::FileInfo;
 use pesto_ide::Analysis;
 use pesto_ide::AnalysisSnapshot;
 use pesto_ide::Change;
@@ -48,6 +46,7 @@ use crate::task_pool::TaskPoolHandle;
 pub(crate) const TARGETS_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
 
 mod index;
+mod targets;
 pub(crate) use index::IndexedFiles;
 
 mod registry;
@@ -86,6 +85,8 @@ pub(crate) struct Server {
     pub(crate) pending: FxHashMap<RequestId, Arc<AtomicBool>>,
     pub(crate) generation: u64,
     index: index::Index,
+    target_queries: targets::TargetQueries,
+    pub(crate) workspace: index::WorkspaceState,
     pub(crate) task_pool_handle: TaskPoolHandle<Task>,
     pub(crate) bg_task_pool: TaskPool<Task>,
     pub(crate) buildifier: crate::buildifier::BuildifierSupervisor,
@@ -119,6 +120,9 @@ impl Drop for Server {
 }
 
 pub(crate) struct ServerSnapshot {
+    pub(crate) root: PathBuf,
+    pub(crate) revision: u64,
+    pub(crate) loader: Arc<DefaultFileLoader>,
     pub(crate) workspace_index_pending: bool,
     pub(crate) open_versions: FxHashMap<FileId, i32>,
     pub(crate) config: Arc<ServerConfig>,
@@ -196,6 +200,7 @@ impl Server {
                 config.args.bazel_path.as_deref().unwrap_or("bazel"),
                 &local.info.workspace,
             )
+            .with_startup_args(&config.args.bazel_startup_args)
         };
         let mut server =
             Self::new_with_bazel_context(connection, config, Arc::new(client), local, true)?;
@@ -210,7 +215,10 @@ impl Server {
         Ok(server)
     }
 
-    pub(crate) fn workspace_status(&self, state: &str, detail: &str) {
+    pub(crate) fn workspace_status(&mut self, state: &str, detail: &str) {
+        state.clone_into(&mut self.workspace.bazel);
+        detail.clone_into(&mut self.workspace.message);
+        self.workspace.changed();
         let root = self.registry.client.workspace();
         self.send_notification::<lsp_types::notification::LogMessage>(
             lsp_types::LogMessageParams {
@@ -268,23 +276,7 @@ impl Server {
         analysis.set_builtin_defs(builtins, bazel_cx.rules);
         analysis.set_flag_catalog(bazel_cx.flag_catalog);
 
-        // Check for a prelude file. We skip verifying that `//tools/build_tools` is actually a package (i.e.
-        // that it actually contains a `BUILD.bazel`) file for simplicity.
-        if let Ok((prelude, contents)) = load_bazel_prelude(&bazel_cx.info.workspace) {
-            info!("found prelude file at {}", prelude.display());
-            let file_id = path_interner.intern_path(prelude);
-            let mut change = Change::default();
-            change.create_file(
-                file_id,
-                FileInfo {
-                    api_context: APIContext::Bzl,
-                    is_external: false,
-                },
-                contents,
-            );
-            analysis.apply_change(change);
-            analysis.set_bazel_prelude_file(file_id);
-        }
+        crate::workspace::install_prelude(&mut analysis, &path_interner, &bazel_cx.info.workspace);
 
         let workspace = bazel_cx.info.workspace.clone();
         let bcr_client = Arc::new(match config.bcr_cache_dir.clone() {
@@ -319,6 +311,8 @@ impl Server {
             pending: Default::default(),
             generation: 0,
             index: index::Index::default(),
+            target_queries: Default::default(),
+            workspace: index::WorkspaceState::new(workspace.clone()),
             task_pool_handle,
             bg_task_pool,
             buildifier: crate::buildifier::BuildifierSupervisor::new(
@@ -369,6 +363,9 @@ impl Server {
 
     pub(crate) fn snapshot(&self) -> ServerSnapshot {
         ServerSnapshot {
+            root: self.workspace.root.clone(),
+            revision: self.workspace.revision,
+            loader: Arc::clone(&self.loader),
             workspace_index_pending: !self.index.local_complete,
             open_versions: self.document_manager.read().open_versions(),
             config: Arc::clone(&self.config),
@@ -387,12 +384,25 @@ impl Server {
             return None;
         }
 
-        // Without reverse load edges any open document can depend on the input
-        // that just changed. Reject older work, then schedule all open importers.
+        // Imports are only part of the dependency graph. Prelude, mapping and
+        // rule schema changes can affect other open files as well.
         self.generation += 1;
         let files = document_manager.open_file_ids();
         let mut prelude_file = None;
         for (file_id, change_kind) in &changes {
+            // A new draft can arrive before the first local scan. Existing
+            // files have their query evidence invalidated by Analysis.
+            if self.config.args.enable_label_completions
+                && matches!(change_kind, DocumentChangeKind::Create)
+                && document_manager.has_draft(*file_id)
+                && let Some(package) = targets::main_package(
+                    &self.workspace.root,
+                    &document_manager.lookup_by_file_id(*file_id),
+                )
+            {
+                self.analysis
+                    .replace_package_targets(&[package], Vec::new());
+            }
             if matches!(change_kind, DocumentChangeKind::Remove) {
                 change.remove_file(*file_id);
                 continue;
@@ -414,6 +424,7 @@ impl Server {
         if !changes.is_empty() {
             // Apply the change to our analyzer. This will cancel any affected active Salsa operations.
             self.analysis.apply_change(change);
+            self.workspace.changed();
             if let Some(prelude_file) = prelude_file {
                 self.analysis.set_bazel_prelude_file(prelude_file);
             }
@@ -564,16 +575,22 @@ impl Server {
     fn spawn_target_query(&mut self) {
         let bazel_client = Arc::clone(&self.bazel_client);
 
+        let packages = self.target_queries.start();
         self.is_refreshing_all_workspace_targets = true;
         self.bg_task_pool.spawn_with_sender(move |sender| {
             let _ = sender.send(Task::RefreshAllWorkspaceTargets(
                 RefreshAllWorkspaceTargetsProgress::Begin,
             ));
 
-            let targets = match bazel_client.query_all_workspace_targets() {
+            let result = if packages.is_empty() {
+                bazel_client.query_all_workspace_targets()
+            } else {
+                bazel_client.query_package_targets(&packages)
+            };
+            let targets = match result {
                 Ok(targets) => Some(targets),
                 Err(err) => {
-                    error!("failed to query all workspace targets: {err}");
+                    error!("failed to query Bazel targets: {err}");
                     None
                 }
             };
@@ -664,12 +681,6 @@ pub(crate) fn load_bazel_builtins() -> Builtins {
 pub(crate) fn load_bazel_build_language(client: &dyn BazelClient) -> anyhow::Result<Builtins> {
     let build_language_output = client.build_language()?;
     decode_rules(&build_language_output)
-}
-
-fn load_bazel_prelude(workspace: impl AsRef<Path>) -> anyhow::Result<(PathBuf, String)> {
-    let prelude = workspace.as_ref().join("tools/build_rules/prelude_bazel");
-    let contents = fs::read_to_string(&prelude)?;
-    Ok((prelude, contents))
 }
 
 #[cfg(test)]

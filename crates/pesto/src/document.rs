@@ -44,6 +44,10 @@ use rustc_hash::FxHasher;
 
 use crate::event_loop::FetchExternalRepoRequest;
 use crate::event_loop::Task;
+use crate::workspace::api_context_for_workspace_path;
+use crate::workspace::classify;
+use crate::workspace::is_inside_dir;
+use crate::workspace::is_strictly_inside_workspace;
 
 /// Effective contents, including any open editor overlay.
 pub(crate) struct Document {
@@ -66,6 +70,7 @@ pub(crate) struct DocumentStamp {
 }
 
 struct OpenSession {
+    uri: Option<lsp_types::Uri>,
     id: u64,
     version: i32,
     // Preserve the last known disk state independently of the editor overlay.
@@ -74,6 +79,7 @@ struct OpenSession {
 
 /// A collection of documents.
 pub(crate) struct DocumentManager {
+    pub(crate) ignored: crate::workspace::IgnoreRules,
     documents: HashMap<FileId, Document>,
     sessions: FxHashMap<FileId, OpenSession>,
     next_session: u64,
@@ -92,6 +98,7 @@ impl DocumentManager {
     ) -> Self {
         Self {
             documents: Default::default(),
+            ignored: Default::default(),
             sessions: Default::default(),
             next_session: 0,
             has_closed_or_opened_documents: false,
@@ -105,6 +112,47 @@ impl DocumentManager {
     pub(crate) fn update_workspace(&mut self, workspace: PathBuf, external_output_base: PathBuf) {
         self.workspace = workspace;
         self.external_output_base = external_output_base;
+    }
+
+    pub(crate) fn open_editor(&mut self, path: PathBuf, document: lsp_types::TextDocumentItem) {
+        let path = self.path_interner.editor_path(path, &self.workspace);
+        self.open(path.clone(), document.version, document.text);
+        if let Some(id) = self.lookup_by_path_buf(&path)
+            && let Some(session) = self.sessions.get_mut(&id)
+        {
+            session.uri = Some(document.uri);
+            // didOpen can win the race with discovery or arrive with indexing
+            // disabled. A matching BUILD buffer can use Bazel's disk evidence.
+            if session.disk.is_none() && self.documents[&id].info.api_context == APIContext::Build {
+                session.disk = fs::read_to_string(&path).ok();
+            }
+        }
+    }
+
+    pub(crate) fn has_draft(&self, id: FileId) -> bool {
+        self.sessions.get(&id).is_some_and(|session| {
+            self.documents
+                .get(&id)
+                .is_some_and(|doc| session.disk.as_deref() != Some(doc.contents.as_str()))
+        })
+    }
+
+    pub(crate) fn saved(&mut self, path: &PathBuf) -> Option<PathBuf> {
+        let id = self.lookup_by_path_buf(path)?;
+        if let Some(session) = self.sessions.get_mut(&id)
+            && let Some(document) = self.documents.get(&id)
+            && document.info.api_context == APIContext::Build
+        {
+            session.disk = Some(document.contents.clone());
+        }
+        Some(self.lookup_by_file_id(id))
+    }
+
+    pub(crate) fn uri(&self, id: FileId) -> Option<lsp_types::Uri> {
+        self.sessions
+            .get(&id)
+            .and_then(|s| s.uri.clone())
+            .or_else(|| crate::convert::url_from_path_buf(self.lookup_by_file_id(id)))
     }
 
     pub(crate) fn open(&mut self, path: PathBuf, version: i32, contents: String) {
@@ -140,6 +188,7 @@ impl DocumentManager {
             file_id,
             OpenSession {
                 id: self.next_session,
+                uri: None,
                 version,
                 disk,
             },
@@ -147,16 +196,7 @@ impl DocumentManager {
     }
 
     fn workspace_for_path(&self, path: &Path) -> (PathBuf, bool) {
-        if let Ok(Some((root, _))) = pesto_bazel::resolve_workspace(path) {
-            let is_external = is_inside_dir(path, &self.external_output_base)
-                || (!self.workspace.as_os_str().is_empty()
-                    && !is_inside_dir(path, &self.workspace));
-            return (root, is_external);
-        }
-        if is_inside_dir(path, &self.workspace) {
-            return (self.workspace.clone(), false);
-        }
-        (self.workspace.clone(), true)
+        classify(path, &self.workspace, &self.external_output_base)
     }
 
     pub(crate) fn indexed_build_files(&self) -> Vec<(FileId, PathBuf, String)> {
@@ -209,6 +249,12 @@ impl DocumentManager {
         };
         self.has_closed_or_opened_documents = true;
 
+        let original = self.lookup_by_file_id(file_id);
+        let path = &original;
+        if self.ignored.ignored_event(&self.workspace, path) {
+            self.unindex(file_id);
+            return;
+        }
         // A save or external write may not have produced a watcher notification yet.
         let disk = match fs::read_to_string(path) {
             Ok(text) => Some(text),
@@ -263,6 +309,26 @@ impl DocumentManager {
             .parent()
             .map_or_default(|p| p.to_string_lossy().replace(MAIN_SEPARATOR, "/"));
         Some(format!("//{dir}:{file_name}"))
+    }
+
+    fn unindex(&mut self, id: FileId) {
+        self.documents.remove(&id);
+        self.changed_file_ids.push((id, DocumentChangeKind::Remove));
+    }
+
+    pub(crate) fn apply_ignore_rules(&mut self, rules: crate::workspace::IgnoreRules) {
+        let removed: Vec<_> = self
+            .documents
+            .keys()
+            .copied()
+            .filter(|id| {
+                !self.sessions.contains_key(id) && rules.contains(&self.lookup_by_file_id(*id))
+            })
+            .collect();
+        for id in removed {
+            self.unindex(id);
+        }
+        self.ignored = rules;
     }
 
     pub(crate) fn load_indexed_file(&mut self, path: PathBuf, contents: String) {
@@ -323,6 +389,7 @@ impl DocumentManager {
 
 #[derive(Default, Debug)]
 pub(crate) struct PathInterner {
+    aliases: RwLock<FxHashMap<PathBuf, PathBuf>>,
     // IDs remain stable across deletion/recreation. A deleted ID no longer implies
     // that the analysis database has a corresponding input.
     missing: RwLock<FxHashSet<FileId>>,
@@ -330,6 +397,19 @@ pub(crate) struct PathInterner {
 }
 
 impl PathInterner {
+    // Share an overlay with the indexed file when a folder was opened through a symlink.
+    // Keep paths under Bazel's external tree distinct from local overrides.
+    fn editor_path(&self, path: PathBuf, workspace: &Path) -> PathBuf {
+        if let Ok(real) = path.canonicalize()
+            && real != path
+            && real.starts_with(workspace)
+            && !workspace.as_os_str().is_empty()
+        {
+            self.aliases.write().insert(path, real.clone());
+            return real;
+        }
+        path
+    }
     pub(crate) fn intern_path(&self, path: PathBuf) -> FileId {
         let index = self.map.write().insert_full(path).0;
         let id = FileId(index as u32);
@@ -338,9 +418,10 @@ impl PathInterner {
     }
 
     pub(crate) fn lookup_by_path_buf(&self, path: &PathBuf) -> Option<FileId> {
+        let aliases = self.aliases.read();
         self.map
             .read()
-            .get_index_of(path)
+            .get_index_of(aliases.get(path).unwrap_or(path))
             .map(|index| FileId(index as u32))
     }
 
@@ -606,15 +687,16 @@ impl DefaultFileLoader {
     }
 }
 
-struct ResolvedLabel {
-    resolved_path: PathBuf,
+pub(crate) struct ResolvedLabel {
+    pub(crate) root: PathBuf,
+    pub(crate) resolved_path: PathBuf,
     // Eligible for a fetch from the main workspace. Standalone nested roots
     // resolve already materialized dependencies using their own output base.
     canonical_repo: Option<String>,
 }
 
 impl DefaultFileLoader {
-    fn resolve_label(
+    pub(crate) fn resolve_label(
         &self,
         label: &Label<'_>,
         from: FileId,
@@ -735,6 +817,7 @@ impl DefaultFileLoader {
         };
 
         Ok(Some(ResolvedLabel {
+            root,
             resolved_path,
             canonical_repo: canonical_repo_res,
         }))
@@ -802,6 +885,27 @@ impl DefaultFileLoader {
 }
 
 impl FileLoader for DefaultFileLoader {
+    fn canonical_repository_id(&self, from_repository: &str, apparent: &str) -> Option<String> {
+        self.mappings
+            .lock()
+            .cached_repository(from_repository, apparent)
+    }
+
+    fn repository_id(&self, file_id: FileId) -> String {
+        let path = self.interner.lookup_by_file_id(file_id);
+        if let Some(repo) = self.repo_for_path(&path).filter(|repo| !repo.is_empty()) {
+            return repo;
+        }
+        let workspace = self.info.read().workspace.clone();
+        let root = crate::workspace::root_for(&path, &workspace);
+        if root == workspace {
+            String::new()
+        } else {
+            crate::convert::url_from_path_buf(&root)
+                .map_or_else(|| root.display().to_string(), |u| u.as_str().to_owned())
+        }
+    }
+
     fn resolve_path(&self, path: &str, from: FileId) -> anyhow::Result<Option<ResolvedPath>> {
         // Parse the load path as a Bazel label.
         let label =
@@ -1141,7 +1245,7 @@ impl FileLoader for DefaultFileLoader {
             path.strip_prefix(&workspace).ok()?.to_path_buf()
         };
         if pesto_bazel::is_build_file_name(&rel.file_name()?.to_string_lossy()) {
-            Some(rel.parent()?.to_string_lossy().to_string())
+            Some(rel.parent()?.to_string_lossy().replace(MAIN_SEPARATOR, "/"))
         } else {
             None
         }
@@ -1222,33 +1326,6 @@ impl FileLoader for DefaultFileLoader {
     fn file_path(&self, file_id: FileId) -> Option<PathBuf> {
         Some(self.interner.lookup_by_file_id(file_id))
     }
-}
-
-fn is_inside_dir(path: &Path, dir: &Path) -> bool {
-    if dir.as_os_str().is_empty() {
-        return false;
-    }
-    if path.starts_with(dir) {
-        return true;
-    }
-    if let Ok(canon_path) = path.canonicalize()
-        && let Ok(canon_dir) = dir.canonicalize()
-    {
-        return canon_path.starts_with(&canon_dir);
-    }
-    false
-}
-
-fn is_strictly_inside_workspace(root: &Path, workspace: &Path) -> bool {
-    if workspace.as_os_str().is_empty() {
-        return false;
-    }
-    if let Ok(canon_root) = root.canonicalize()
-        && let Ok(canon_ws) = workspace.canonicalize()
-    {
-        return canon_root != canon_ws && canon_root.starts_with(&canon_ws);
-    }
-    root != workspace && root.starts_with(workspace)
 }
 
 fn read_dir_packages_and_targets(
@@ -1349,35 +1426,6 @@ fn strip_slashes_or_pop_dir(input: &str) -> Option<(PathBuf, bool)> {
         }
         (target_dir, false)
     })
-}
-
-pub(crate) fn api_context_for_workspace_path(
-    workspace: impl AsRef<Path>,
-    path: impl AsRef<Path>,
-) -> Option<APIContext> {
-    let path = path.as_ref();
-    let basename = path.file_name().and_then(|name| name.to_str())?;
-    match basename {
-        "REPO.bazel" => Some(APIContext::Repo),
-        "VENDOR.bazel" => Some(APIContext::Vendor),
-        "MODULE.bazel" => Some(APIContext::Module),
-        path if path.ends_with(".MODULE.bazel") => Some(APIContext::Module),
-        "WORKSPACE" | "WORKSPACE.bazel" | "WORKSPACE.bzlmod" => Some(APIContext::Workspace),
-        path if pesto_bazel::is_build_file_name(path) => Some(APIContext::Build),
-        path if pesto_bazel::is_bazelrc_file_name(path) => Some(APIContext::Bazelrc),
-        path if pesto_bazel::is_bazeliskrc_file_name(path) => Some(APIContext::Bazeliskrc),
-        path if path.ends_with(".cquery") || path.ends_with(".query.bzl") => {
-            Some(APIContext::Cquery)
-        }
-        _ => match path.extension().and_then(|ext| ext.to_str()) {
-            Some("bzl") => Some(APIContext::Bzl),
-            Some("scl") => Some(APIContext::Scl),
-            _ if path == workspace.as_ref().join("tools/build_rules/prelude_bazel") => {
-                Some(APIContext::Prelude)
-            }
-            _ => None,
-        },
-    }
 }
 
 #[cfg(test)]

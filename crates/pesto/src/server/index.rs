@@ -12,8 +12,9 @@ use log::info;
 use rustc_hash::FxHashSet;
 
 use super::Server;
-use crate::document::api_context_for_workspace_path;
 use crate::event_loop::Task;
+use crate::workspace::IgnoreRules;
+use crate::workspace::api_context_for_workspace_path;
 
 type RepoMap = HashMap<String, String>;
 
@@ -21,6 +22,7 @@ type RepoMap = HashMap<String, String>;
 pub(super) struct Index {
     local: Option<Scan>,
     pub(super) local_complete: bool,
+    finished: bool,
     external_output_base: Option<PathBuf>,
     external: Option<(Scan, Arc<RepoMap>)>,
 }
@@ -43,7 +45,7 @@ pub(crate) struct IndexedFiles {
     files: Vec<(PathBuf, String)>,
     cancelled: Arc<AtomicBool>,
     // Only the local scan can unblock target renames.
-    local_complete: Option<bool>,
+    local_complete: Option<(bool, IgnoreRules)>,
 }
 
 impl Server {
@@ -67,17 +69,28 @@ impl Server {
                 ..Default::default()
             };
             self.bg_task_pool.spawn(move || {
-                let (files, complete) = collect_workspace_starlark_files(&workspace, &cancelled);
+                let mut rules = IgnoreRules::default();
+                let (files, complete) =
+                    collect_workspace_starlark_files(&workspace, &cancelled, &mut rules);
                 Task::WorkspaceFilesIndexed(IndexedFiles {
                     files,
                     cancelled,
-                    local_complete: Some(complete),
+                    local_complete: Some((complete, rules)),
                 })
             });
         }
         self.index.external_output_base =
             (self.bzlmod_enabled && !self.config.args.local_only).then_some(external_output_base);
         self.start_external_indexing();
+    }
+
+    pub(crate) fn rescan_workspace(&mut self) {
+        let Some(local) = self.index.local.take() else {
+            return;
+        };
+        let base = self.index.external_output_base.clone().unwrap_or_default();
+        self.workspace.changed();
+        self.spawn_workspace_indexing(local.root.clone(), base);
     }
 
     pub(crate) fn start_external_indexing(&mut self) {
@@ -127,8 +140,11 @@ impl Server {
             return;
         }
         let count = result.files.len();
-        if let Some(complete) = result.local_complete {
+        if let Some((complete, rules)) = result.local_complete {
+            self.document_manager.write().apply_ignore_rules(rules);
             self.index.local_complete = complete;
+            self.index.finished = true;
+            self.workspace.changed();
             info!("indexed {count} workspace Starlark files");
         } else {
             info!("indexed {count} external .bzl/.scl files");
@@ -144,52 +160,14 @@ const MAX_EXTERNAL_INDEXED_FILES: usize = 300;
 const MAX_INDEXED_FILES: usize = 5_000;
 const MAX_INDEXED_FILE_BYTES: u64 = 1_048_576;
 
-fn load_bazelignore(workspace: &Path) -> Vec<PathBuf> {
-    let Ok(contents) = fs::read_to_string(workspace.join(".bazelignore")) else {
-        return Vec::new();
-    };
-    contents
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(|line| PathBuf::from(line.trim_end_matches('/')))
-        .collect()
-}
-
-fn should_skip_dir(workspace: &Path, ignored: &[PathBuf], entry: &walkdir::DirEntry) -> bool {
-    if entry.depth() == 0 || !entry.file_type().is_dir() {
-        return false;
-    }
-    let name = entry.file_name().to_string_lossy();
-    if name.starts_with('.')
-        || name.starts_with("bazel-")
-        || name == "target"
-        || name == "node_modules"
-    {
-        return true;
-    }
-    if let Ok(rel) = entry.path().strip_prefix(workspace)
-        && ignored.iter().any(|prefix| rel.starts_with(prefix))
-    {
-        return true;
-    }
-    false
-}
-
 fn collect_workspace_starlark_files(
     workspace: &Path,
     cancelled: &AtomicBool,
+    rules: &mut IgnoreRules,
 ) -> (Vec<(PathBuf, String)>, bool) {
     let mut complete = true;
-    let ignored = load_bazelignore(workspace);
     let mut files = Vec::new();
-
-    let walker = walkdir::WalkDir::new(workspace)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| !should_skip_dir(workspace, &ignored, entry));
-
-    for entry in walker {
+    for entry in rules.discover(workspace, workspace, &[]) {
         if cancelled.load(Ordering::Relaxed) {
             return (Vec::new(), false);
         }
@@ -309,4 +287,96 @@ fn collect_external_repo_bzl_files(
     }
 
     files
+}
+
+/// Revisions are scoped to this server, not the editor's multi-root window.
+/// Only the worker builds the lazy index. A burst of changes needs at most one
+/// in-flight summary and one follow-up for the newest revision.
+#[derive(Default)]
+pub(crate) struct WorkspaceState {
+    pub(crate) root: PathBuf,
+    pub(super) bazel: String,
+    pub(super) message: String,
+    pub(crate) revision: u64,
+    published: u64,
+    summarizing: bool,
+    repositories: Vec<String>,
+    incomplete: bool,
+}
+
+impl WorkspaceState {
+    pub(super) fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            bazel: "waiting".into(),
+            repositories: vec![String::new()],
+            revision: 1,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn changed(&mut self) {
+        self.revision += 1;
+    }
+}
+
+impl Server {
+    pub(crate) fn index_status(&self) -> serde_json::Value {
+        let w = &self.workspace;
+        let index = if self.config.args.disable_workspace_indexing {
+            "disabled"
+        } else if !self.index.finished || w.published != w.revision {
+            "loading"
+        } else if !self.index.local_complete || w.incomplete {
+            "partial"
+        } else {
+            "ready"
+        };
+        serde_json::json!({"rootUri":crate::convert::url_from_path_buf(&w.root),
+            "bazel":w.bazel,"message":w.message,"index":index,"revision":w.revision,
+            "repositories":w.repositories})
+    }
+
+    pub(crate) fn schedule_index_status(&mut self) {
+        let w = &mut self.workspace;
+        if !self.config.supports_workspace_index || w.summarizing || w.published == w.revision {
+            return;
+        }
+        w.summarizing = true;
+        let revision = w.revision;
+        let snapshot = self.analysis.snapshot();
+        self.task_pool_handle.spawn(move || {
+            let summary = snapshot.target_repositories().and_then(|repos| {
+                snapshot
+                    .target_index_incomplete()
+                    .map(|partial| (repos, partial))
+            });
+            Task::IndexStatus(revision, summary.ok())
+        });
+    }
+
+    pub(crate) fn publish_index_status(
+        &mut self,
+        revision: u64,
+        summary: Option<(Vec<String>, bool)>,
+    ) {
+        let w = &mut self.workspace;
+        w.summarizing = false;
+        if revision != w.revision {
+            return;
+        }
+        let Some((repos, incomplete)) = summary else {
+            return;
+        };
+        w.repositories = repos
+            .into_iter()
+            .filter(|r| r.is_empty() || r.starts_with("file:"))
+            .collect();
+        w.incomplete = incomplete;
+        w.published = revision;
+        self.send(
+            lsp_server::Notification::new("pesto/workspaceChanged".into(), self.index_status())
+                .into(),
+        );
+    }
 }

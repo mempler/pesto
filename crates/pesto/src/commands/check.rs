@@ -22,17 +22,15 @@ use pesto_common::FileInfo;
 use pesto_common::Severity;
 use pesto_ide::Analysis;
 use pesto_ide::Change;
-use walkdir::DirEntry;
-use walkdir::WalkDir;
 
 use crate::bazel::BazelContext;
 use crate::commands::InferenceOptions;
-use crate::document;
 use crate::document::DefaultFileLoader;
 use crate::document::PathInterner;
 use crate::event_loop::Task;
 use crate::server::BcrModuleRegistry;
 use crate::server::load_bazel_builtins;
+use crate::workspace;
 
 #[derive(Args, Default)]
 pub(crate) struct CheckCommand {
@@ -42,6 +40,10 @@ pub(crate) struct CheckCommand {
     /// Path to the Bazel binary.
     #[clap(long = "bazel_path", default_value = "bazel")]
     pub(crate) bazel_path: PathBuf,
+
+    /// Bazel startup argument, before the command. Repeat once per argument.
+    #[clap(long = "bazel_startup_arg", allow_hyphen_values = true)]
+    pub(crate) bazel_startup_args: Vec<String>,
 
     /// Disable automatic fetching of missing external repositories.
     #[clap(long = "no_fetch", default_value_t = false)]
@@ -72,7 +74,7 @@ impl CheckCommand {
         let bazel_client: Arc<dyn BazelClient> = Arc::new(if self.local_only {
             BazelCLI::local_only()
         } else {
-            BazelCLI::new(self.bazel_path)
+            BazelCLI::new(self.bazel_path).with_startup_args(&self.bazel_startup_args)
         });
         let bazel_cx = if self.local_only {
             BazelContext::local(std::env::current_dir()?)?
@@ -169,16 +171,6 @@ fn diagnostic_to_message<'a>(diagnostic: &'a Diagnostic, metadata: &'a FileMetad
     )
 }
 
-fn is_hidden(entry: &DirEntry) -> bool {
-    entry.file_name().to_str().is_some_and(|s| {
-        if pesto_bazel::is_bazelrc_file_name(s) || pesto_bazel::is_bazeliskrc_file_name(s) {
-            return false;
-        }
-        // Don't consider lone "." as a hidden entry.
-        s.starts_with('.') && s != "."
-    })
-}
-
 impl Checker {
     #[expect(clippy::too_many_arguments)]
     fn new(
@@ -208,21 +200,23 @@ impl Checker {
         let mut change = Change::default();
 
         for path in paths {
-            for entry in WalkDir::new(&path).into_iter().filter_entry(|e| {
-                !is_hidden(e)
-                    && !ignore_patterns
-                        .iter()
-                        .any(|pat| e.file_name().to_str().is_some_and(|s| s == pat))
-            }) {
+            let start = Path::new(&path).canonicalize()?;
+            let root = workspace::root_for(&start, &checker.bazel_info.workspace);
+            for entry in workspace::IgnoreRules::default().discover(&root, &start, &ignore_patterns)
+            {
                 let entry = entry?;
                 if entry.file_type().is_file() {
-                    let is_explicit = entry.path().as_os_str().to_str() == Some(path.as_str());
-                    checker.load_file(&mut change, entry.path(), is_explicit)?;
+                    checker.load_file(&mut change, entry.path(), entry.depth() == 0)?;
                 }
             }
         }
 
         checker.analysis.apply_change(change);
+        workspace::install_prelude(
+            &mut checker.analysis,
+            &checker.interner,
+            &checker.bazel_info.workspace,
+        );
         Ok(checker)
     }
 
@@ -237,11 +231,13 @@ impl Checker {
             return Ok(());
         }
 
-        let ws_root = pesto_bazel::resolve_workspace(&canonical_path)
-            .ok()
-            .flatten()
-            .map_or_else(|| self.bazel_info.workspace.clone(), |(root, _)| root);
-        let Some(api_context) = document::api_context_for_workspace_path(&ws_root, &canonical_path)
+        let (ws_root, is_external) = workspace::classify(
+            &canonical_path,
+            &self.bazel_info.workspace,
+            &self.bazel_info.output_base.join("external"),
+        );
+        let Some(api_context) =
+            workspace::api_context_for_workspace_path(&ws_root, &canonical_path)
         else {
             if is_explicit {
                 self.ignored_files.insert(path.to_path_buf());
@@ -253,7 +249,7 @@ impl Checker {
 
         let info = FileInfo {
             api_context,
-            is_external: canonical_path.starts_with(&self.bazel_info.output_base),
+            is_external,
         };
 
         let file_id = self.interner.intern_path(canonical_path);
