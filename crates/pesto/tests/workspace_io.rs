@@ -1349,6 +1349,10 @@ mod build_labels;
 mod explain;
 #[path = "workspace_io/file_rules.rs"]
 mod file_rules;
+#[path = "workspace_io/lifecycle.rs"]
+mod lifecycle;
+#[path = "workspace_io/request_handlers.rs"]
+mod request_handlers;
 #[path = "workspace_io/stubs.rs"]
 mod stubs;
 
