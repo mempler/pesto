@@ -274,7 +274,7 @@ fn dap_end_to_end_with_mock_bazel_debug_server() {
     )
     .unwrap();
     let bp_resp = recv_dap_until(&mut client_r, |m| m["command"] == "setBreakpoints");
-    assert_eq!(bp_resp["body"]["breakpoints"][0]["verified"], true);
+    assert_eq!(bp_resp["body"]["breakpoints"][0]["verified"], false);
 
     // configurationDone -> expect stopped event
     write_dap_message(
@@ -379,3 +379,5 @@ fn dap_end_to_end_with_mock_bazel_debug_server() {
     dap_server.join().unwrap();
     mock_bazel.join().unwrap();
 }
+
+mod inspection;

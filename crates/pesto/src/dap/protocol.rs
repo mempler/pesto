@@ -163,6 +163,8 @@ pub(crate) struct LaunchArgs {
     pub(crate) nobuild: bool,
     #[serde(default = "default_launch_timeout_ms")]
     pub(crate) connect_timeout_ms: u64,
+    #[serde(default)]
+    pub(crate) path_mappings: Vec<PathMapping>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,4 +176,13 @@ pub(crate) struct AttachArgs {
     pub(crate) port: u16,
     #[serde(default = "default_attach_timeout_ms")]
     pub(crate) connect_timeout_ms: u64,
+    #[serde(default)]
+    pub(crate) path_mappings: Vec<PathMapping>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PathMapping {
+    pub(crate) local_root: std::path::PathBuf,
+    pub(crate) remote_root: String,
 }
