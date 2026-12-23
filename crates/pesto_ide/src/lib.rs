@@ -30,6 +30,8 @@ use pesto_syntax::TextRange;
 use pesto_syntax::TextSize;
 use salsa::ParallelDatabase;
 
+pub use crate::build_targets::index::TargetPage;
+pub use crate::build_targets::index::WorkspaceTarget;
 pub use crate::call_hierarchy::CallHierarchyIncomingCall;
 pub use crate::call_hierarchy::CallHierarchyItem;
 pub use crate::call_hierarchy::CallHierarchyOutgoingCall;
@@ -105,11 +107,11 @@ pub(crate) struct Database {
     builtin_defs: Option<BuiltinDefs>,
     storage: salsa::Storage<Self>,
     files: Arc<DashMap<FileId, File>>,
+    workspace_index: Arc<build_targets::index::WorkspaceIndex>,
     loader: Arc<dyn FileLoader>,
     gcx: Arc<GlobalContext>,
     prelude_file: Option<FileId>,
-    #[expect(clippy::rc_buffer)]
-    all_workspace_targets: Arc<Vec<String>>,
+    all_workspace_targets: Arc<build_targets::index::QueryTargets>,
     module_registry: Arc<dyn ModuleRegistry>,
     flag_catalog: Arc<FlagCatalog>,
 }
@@ -118,7 +120,17 @@ impl Database {
     fn apply_file_changes(&mut self, changes: Vec<(FileId, FileChange)>) {
         let gcx = Arc::clone(&self.gcx);
         let _guard = gcx.cancel();
+        let mut stale_packages = std::collections::BTreeSet::new();
         for (file_id, change) in changes {
+            if !self.all_workspace_targets.labels.is_empty()
+                && let Some(file) = self.get_file(file_id)
+                && file.api_context(self) == APIContext::Build
+                && !file.is_external(self)
+                && self.loader.repository_id(file_id).is_empty()
+                && let Some(package) = self.resolve_build_file(file_id)
+            {
+                stale_packages.insert(package);
+            }
             match change {
                 FileChange::Create { info, contents } => {
                     self.create_file(file_id, info, contents);
@@ -136,6 +148,9 @@ impl Database {
                 }
             }
         }
+        if !stale_packages.is_empty() {
+            Arc::make_mut(&mut self.all_workspace_targets).invalidate(&stale_packages);
+        }
     }
 }
 
@@ -146,6 +161,7 @@ impl ParallelDatabase for Database {
         salsa::Snapshot::new(Self {
             builtin_defs: self.builtin_defs,
             files: Arc::clone(&self.files),
+            workspace_index: Arc::clone(&self.workspace_index),
             gcx: Arc::clone(&self.gcx),
             loader: Arc::clone(&self.loader),
             storage: self.storage.snapshot(),
@@ -161,12 +177,14 @@ impl Db for Database {
     fn create_file(&mut self, file_id: FileId, info: FileInfo, contents: String) -> File {
         let file = File::new(self, file_id, info, contents);
         self.files.insert(file_id, file);
+        self.workspace_index.mark_dirty(file_id);
         file
     }
 
     fn update_file(&mut self, file_id: FileId, contents: String) {
         if let Some(file) = self.files.get(&file_id).map(|file_id| *file_id) {
             file.set_contents(self).to(contents);
+            self.workspace_index.mark_dirty(file_id);
         }
     }
 
@@ -176,12 +194,17 @@ impl Db for Database {
         };
         Ok(Some(match self.files.entry(res.file_id) {
             Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => *entry.insert(File::new(
-                self,
-                res.file_id,
-                res.info,
-                res.contents.unwrap_or_default(),
-            )),
+            Entry::Vacant(entry) => {
+                let file = File::new(
+                    self,
+                    res.file_id,
+                    res.info,
+                    res.contents.unwrap_or_default(),
+                );
+                entry.insert(file);
+                self.workspace_index.mark_dirty(res.file_id);
+                file
+            }
         }))
     }
 
@@ -209,15 +232,21 @@ impl Db for Database {
         } = &mut resolved_path
             && let Entry::Vacant(entry) = self.files.entry(*build_file)
         {
+            let is_external = self
+                .loader
+                .workspace_root()
+                .zip(self.loader.file_path(*build_file))
+                .is_some_and(|(workspace, path)| !path.starts_with(workspace));
             entry.insert(File::new(
                 self,
                 *build_file,
                 FileInfo {
                     api_context: APIContext::Build,
-                    is_external: false,
+                    is_external,
                 },
                 contents.take().unwrap_or_default(),
             ));
+            self.workspace_index.mark_dirty(*build_file);
         }
 
         Ok(Some(resolved_path))
@@ -238,6 +267,7 @@ impl Db for Database {
 
 impl pesto_hir::Db for Database {
     fn set_builtin_defs(&mut self, builtins: Builtins, rules: Builtins) {
+        self.workspace_index.invalidate_proofs();
         if let Some(defs) = self.builtin_defs {
             defs.set_builtins(self).to(builtins);
             defs.set_rules(self).to(rules);
@@ -252,6 +282,7 @@ impl pesto_hir::Db for Database {
     }
 
     fn set_bazel_prelude_file(&mut self, file_id: FileId) {
+        self.workspace_index.invalidate_proofs();
         self.prelude_file = Some(file_id);
     }
 
@@ -260,11 +291,11 @@ impl pesto_hir::Db for Database {
     }
 
     fn set_all_workspace_targets(&mut self, targets: Vec<String>) {
-        self.all_workspace_targets = Arc::new(targets);
+        self.all_workspace_targets = Arc::new(targets.into());
     }
 
     fn get_all_workspace_targets(&self) -> Arc<Vec<String>> {
-        Arc::clone(&self.all_workspace_targets)
+        Arc::clone(&self.all_workspace_targets.labels)
     }
 
     fn gcx(&self) -> &GlobalContext {
@@ -317,6 +348,7 @@ impl Analysis {
                 storage: Default::default(),
                 loader,
                 prelude_file: None,
+                workspace_index: Arc::default(),
                 all_workspace_targets: Arc::default(),
                 module_registry: Arc::new(NoopModuleRegistry),
                 flag_catalog: Arc::new(FlagCatalog::empty()),
@@ -356,6 +388,7 @@ impl Analysis {
 
     pub fn invalidate_type_inference(&mut self) {
         let _guard = self.db.gcx.cancel();
+        self.db.workspace_index.invalidate_proofs();
     }
 
     pub fn audit_builtin_type_refs(&self) -> Vec<String> {
@@ -502,6 +535,10 @@ impl AnalysisSnapshot {
         self.query(|db| builtin_stubs::virtual_document_symbols(db, virtual_path))
     }
 
+    pub fn inferred_type(&self, pos: FilePosition) -> Cancellable<Option<String>> {
+        self.query(|db| hover::inferred_type(db, pos))
+    }
+
     pub fn hover(&self, pos: FilePosition) -> Cancellable<Option<Hover>> {
         self.query(|db| hover::hover(db, pos))
     }
@@ -630,6 +667,16 @@ pub struct LoadFileResult {
 
 /// A trait for loading a path and listing its exported symbols.
 pub trait FileLoader: Send + Sync + 'static {
+    /// Canonical repository identity. The empty string denotes the main repository.
+    fn repository_id(&self, _file_id: FileId) -> String {
+        String::new()
+    }
+
+    /// Return a cached mapping for an apparent repository name without the @ sign.
+    fn canonical_repository_id(&self, _from_repository: &str, _apparent: &str) -> Option<String> {
+        None
+    }
+
     fn resolve_path(&self, path: &str, from: FileId) -> anyhow::Result<Option<ResolvedPath>>;
 
     /// Open the Bazel Starlark file corresponding to the given `path`.
@@ -759,6 +806,12 @@ impl SimpleFileLoader {
 
 #[cfg(test)]
 impl FileLoader for SimpleFileLoader {
+    fn repository_id(&self, file_id: FileId) -> String {
+        self.resolve_file_label(file_id)
+            .and_then(|label| Some(label.split_once("//")?.0.trim_start_matches('@').to_owned()))
+            .unwrap_or_default()
+    }
+
     fn resolve_path(&self, path: &str, _from: FileId) -> anyhow::Result<Option<ResolvedPath>> {
         Ok(self.0.get(path).map(|_| ResolvedPath::Source {
             path: PathBuf::from(path),
@@ -784,7 +837,7 @@ impl FileLoader for SimpleFileLoader {
             }
             let key = entry.key();
             if key.ends_with(":BUILD") || key.ends_with(":BUILD.bazel") {
-                let pkg = key.strip_prefix("//")?.split(':').next()?;
+                let pkg = key.split_once("//")?.1.split(':').next()?;
                 Some(pkg.to_string())
             } else {
                 None

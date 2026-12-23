@@ -199,7 +199,7 @@ impl FindReferencesHandler<'_> {
     }
 }
 
-fn is_write_target(node: &SyntaxNode) -> bool {
+pub(crate) fn is_write_target(node: &SyntaxNode) -> bool {
     let mut cur = node.clone();
     loop {
         let Some(parent) = cur.parent() else {
@@ -249,9 +249,10 @@ fn collect_cross_file_occurrences(
     out: &mut Vec<SymbolOccurrence>,
 ) {
     let def_file_id = def_file.id(db);
-    let file_ids: Vec<FileId> = db.files.iter().map(|entry| *entry.key()).collect();
-
-    for other_id in file_ids {
+    let mut file_ids = db.workspace_index.importers(db, def_file_id);
+    file_ids.dedup_by_key(|location| location.file_id);
+    for location in file_ids {
+        let other_id = location.file_id;
         if other_id == def_file_id {
             continue;
         }
@@ -503,7 +504,7 @@ pub(crate) fn find_references(
     }
 
     let (pkg, name, _) = build_targets::target_at_position(db, pos)?;
-    let refs = build_targets::find_target_references(db, &pkg, &name);
+    let refs = build_targets::find_target_references(db, pos.file_id, &pkg, &name);
     Some(
         refs.into_iter()
             .filter(|r| {

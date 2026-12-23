@@ -125,8 +125,12 @@ pub(crate) fn build_diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnosti
                     && let Some((target_pkg, target_name)) =
                         build_targets::parse_workspace_label(&value, &current_pkg)
                     && target_pkg != current_pkg
-                    && let Some((_, vis)) =
-                        build_targets::find_target_in_workspace(db, &target_pkg, &target_name)
+                    && let Some((_, vis)) = build_targets::find_target_in_workspace(
+                        db,
+                        file_id,
+                        &target_pkg,
+                        &target_name,
+                    )
                     && !build_targets::is_visible_to(&target_pkg, &vis, &current_pkg)
                 {
                     diags.push(Diagnostic {

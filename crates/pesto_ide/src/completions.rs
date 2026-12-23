@@ -26,7 +26,6 @@ use rustc_hash::FxHashMap;
 
 use crate::Database;
 use crate::FilePosition;
-use crate::build_targets;
 use crate::bzlmod;
 use crate::util::unindent_doc;
 
@@ -1324,12 +1323,7 @@ fn add_label_completions(
     let has_target = text.contains(':');
     let mut seen_packages = HashSet::<&str>::new();
 
-    let mut all_targets: HashSet<String> = db.get_all_workspace_targets().iter().cloned().collect();
-    for target in build_targets::all_indexed_targets(db) {
-        all_targets.insert(format!("//{}:{}", target.package, target.name));
-    }
-    let mut sorted_targets: Vec<String> = all_targets.into_iter().collect();
-    sorted_targets.sort();
+    let sorted_targets = db.workspace_index.labels(db, file_id);
 
     for target in &sorted_targets {
         let Some(remaining) = (if is_relative {

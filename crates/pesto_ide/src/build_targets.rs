@@ -1,6 +1,9 @@
+use std::sync::Arc;
+
 use pesto_bazel::APIContext;
 use pesto_common::Db as _;
 use pesto_common::FileId;
+#[cfg(test)]
 use pesto_common::FileInfo;
 use pesto_common::parse;
 use pesto_syntax::T;
@@ -14,6 +17,8 @@ use crate::Database;
 use crate::FilePosition;
 use crate::util::pick_best_token;
 
+pub(crate) mod index;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BuildTargetInfo {
     pub(crate) file_id: FileId,
@@ -21,6 +26,7 @@ pub(crate) struct BuildTargetInfo {
     pub(crate) name: String,
     pub(crate) rule_kind: String,
     pub(crate) call_range: TextRange,
+    pub(crate) callee_range: TextRange,
     pub(crate) name_range: TextRange,
     pub(crate) name_literal_range: TextRange,
     pub(crate) visibility: Option<Vec<String>>,
@@ -111,18 +117,20 @@ fn leading_comment_doc(source: &str, stmt_start: TextSize) -> Option<String> {
     }
 }
 
-pub(crate) fn targets_in_build_file(db: &Database, file_id: FileId) -> Option<BuildFileTargets> {
-    let file = db.get_file(file_id)?;
-    if file.info(db)
-        != (FileInfo {
-            api_context: APIContext::Build,
-            is_external: false,
-        })
-    {
-        return None;
-    }
+pub(crate) fn targets_in_build_file(
+    db: &Database,
+    file_id: FileId,
+) -> Option<Arc<BuildFileTargets>> {
+    db.workspace_index.build(db, file_id)
+}
 
-    let package = db.resolve_build_file(file_id).unwrap_or_default();
+fn parse_targets(
+    db: &Database,
+    file_id: FileId,
+    package: &str,
+    incomplete: &mut bool,
+) -> Option<BuildFileTargets> {
+    let file = db.get_file(file_id)?;
     let source = file.contents(db);
     let root = parse(db, file).syntax(db);
     let module = ast::Module::cast(root)?;
@@ -204,10 +212,11 @@ pub(crate) fn targets_in_build_file(db: &Database, file_id: FileId) -> Option<Bu
                     {
                         result.targets.push(BuildTargetInfo {
                             file_id,
-                            package: package.clone(),
+                            package: package.to_owned(),
                             name: val.to_string(),
                             rule_kind: "exports_files".to_string(),
                             call_range: call.syntax().text_range(),
+                            callee_range: callee.syntax().text_range(),
                             name_range: inner_string_range(&s, offset),
                             name_literal_range: s.syntax().text_range(),
                             visibility: visibility.clone(),
@@ -215,8 +224,12 @@ pub(crate) fn targets_in_build_file(db: &Database, file_id: FileId) -> Option<Bu
                             srcs_count: None,
                             deps_count: None,
                         });
+                    } else {
+                        *incomplete = true;
                     }
                 }
+            } else {
+                *incomplete = true;
             }
             continue;
         }
@@ -247,6 +260,8 @@ pub(crate) fn targets_in_build_file(db: &Database, file_id: FileId) -> Option<Bu
                             inner_string_range(&s, offset),
                             s.syntax().text_range(),
                         ));
+                    } else {
+                        *incomplete = true;
                     }
                 }
                 "visibility" => {
@@ -266,10 +281,11 @@ pub(crate) fn targets_in_build_file(db: &Database, file_id: FileId) -> Option<Bu
             let leading_doc = leading_comment_doc(source, call.syntax().text_range().start());
             result.targets.push(BuildTargetInfo {
                 file_id,
-                package: package.clone(),
+                package: package.to_owned(),
                 name,
                 rule_kind: rule_kind.to_string(),
                 call_range: call.syntax().text_range(),
+                callee_range: callee.syntax().text_range(),
                 name_range,
                 name_literal_range,
                 visibility,
@@ -360,45 +376,11 @@ pub(crate) fn is_visible_to(target_pkg: &str, visibility: &[String], consumer_pk
 
 pub(crate) fn find_target_in_workspace(
     db: &Database,
+    from: FileId,
     pkg: &str,
     name: &str,
 ) -> Option<(BuildTargetInfo, Vec<String>)> {
-    let file_ids: Vec<FileId> = db.files.iter().map(|entry| *entry.key()).collect();
-    for fid in file_ids {
-        let Some(file) = db.get_file(fid) else {
-            continue;
-        };
-        if file.info(db)
-            != (FileInfo {
-                api_context: APIContext::Build,
-                is_external: false,
-            })
-        {
-            continue;
-        }
-        if db.resolve_build_file(fid).as_deref() != Some(pkg) {
-            continue;
-        }
-        let Some(bf) = targets_in_build_file(db, fid) else {
-            continue;
-        };
-        if let Some(target) = bf.targets.iter().find(|t| t.name == name) {
-            let vis = effective_visibility(target, &bf.default_visibility).to_vec();
-            return Some((target.clone(), vis));
-        }
-    }
-    None
-}
-
-pub(crate) fn all_indexed_targets(db: &Database) -> Vec<BuildTargetInfo> {
-    let file_ids: Vec<FileId> = db.files.iter().map(|entry| *entry.key()).collect();
-    let mut out = Vec::new();
-    for fid in file_ids {
-        if let Some(bf) = targets_in_build_file(db, fid) {
-            out.extend(bf.targets);
-        }
-    }
-    out
+    db.workspace_index.find(db, from, pkg, name)
 }
 
 #[derive(PartialEq, Eq)]
@@ -491,24 +473,17 @@ fn label_position(
 
 // These labels cannot be replaced by editing the entire string. Refuse an
 // incomplete rename until we can map the embedded label back to raw bytes.
-fn contains_indirect_reference(value: &str, package: &str, pkg: &str, name: &str) -> bool {
-    let matches_target = |label: &str| {
-        let local = label
-            .strip_prefix("@@")
-            .or_else(|| label.strip_prefix('@'))
-            .filter(|s| s.starts_with("//"))
-            .unwrap_or(label);
-        label_in_build(local, package).is_some_and(|(p, n)| p == pkg && n == name)
-    };
-    if value.starts_with('@') && matches_target(value) {
-        return true;
+fn indirect_references(value: &str) -> Vec<&str> {
+    let mut references = Vec::new();
+    if value.starts_with('@') {
+        references.push(value);
     }
-    value.split("$(").skip(1).any(|part| {
+    for part in value.split("$(").skip(1) {
         let Some((args, _)) = part.split_once(')') else {
-            return false;
+            continue;
         };
         let mut words = args.split_whitespace();
-        matches!(
+        if matches!(
             words.next(),
             Some(
                 "location"
@@ -520,8 +495,11 @@ fn contains_indirect_reference(value: &str, package: &str, pkg: &str, name: &str
                     | "rlocationpath"
                     | "rlocationpaths"
             )
-        ) && words.any(matches_target)
-    })
+        ) {
+            references.extend(words);
+        }
+    }
+    references
 }
 
 fn label_in_build(value: &str, package: &str) -> Option<(String, String)> {
@@ -532,6 +510,17 @@ fn label_in_build(value: &str, package: &str) -> Option<(String, String)> {
 }
 
 pub(crate) fn target_at_position(
+    db: &Database,
+    pos: FilePosition,
+) -> Option<(String, String, TextRange)> {
+    let (pkg, name, range) = label_at_position(db, pos)?;
+    // Editing always requires a source declaration. A query-only macro output
+    // can still be selected for a Build, Test or Debug action.
+    let (target, _) = find_target_in_workspace(db, pos.file_id, &pkg, &name)?;
+    (target.rule_kind != "exports_files").then_some((pkg, name, range))
+}
+
+fn label_at_position(
     db: &Database,
     FilePosition { file_id, pos }: FilePosition,
 ) -> Option<(String, String, TextRange)> {
@@ -569,11 +558,10 @@ pub(crate) fn target_at_position(
         return None;
     }
     let (pkg, name) = label_in_build(&value, &current_pkg)?;
-    let (target, _) = find_target_in_workspace(db, &pkg, &name)?;
-    (target.rule_kind != "exports_files").then_some((pkg, name, inner_range))
+    Some((pkg, name, inner_range))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ReferenceScan {
     known: Vec<TargetReference>,
     ambiguous: bool,
@@ -581,22 +569,26 @@ struct ReferenceScan {
 
 pub(crate) fn find_target_references(
     db: &Database,
+    from: FileId,
     target_pkg: &str,
     target_name: &str,
 ) -> Vec<TargetReference> {
-    scan_target_references(db, target_pkg, target_name).known
+    db.workspace_index
+        .references(db, from, target_pkg, target_name)
+        .known
 }
 
 pub(crate) fn references_for_rename(
     db: &Database,
+    from: FileId,
     pkg: &str,
     name: &str,
     new_name: &str,
 ) -> Result<Vec<TargetReference>, String> {
-    if name != new_name && find_target_in_workspace(db, pkg, new_name).is_some() {
+    if name != new_name && db.workspace_index.contains(db, from, pkg, new_name) {
         return Err(format!("Target //{pkg}:{new_name} already exists"));
     }
-    let scan = scan_target_references(db, pkg, name);
+    let scan = db.workspace_index.references(db, from, pkg, name);
     if scan
         .known
         .iter()
@@ -614,111 +606,36 @@ pub(crate) fn references_for_rename(
     Ok(scan.known)
 }
 
-fn scan_target_references(db: &Database, target_pkg: &str, target_name: &str) -> ReferenceScan {
-    let file_ids: Vec<FileId> = db.files.iter().map(|entry| *entry.key()).collect();
-    let mut result = ReferenceScan::default();
-    let refs = &mut result.known;
-
-    for fid in file_ids {
-        let Some(file) = db.get_file(fid) else {
-            continue;
+impl ReferenceScan {
+    fn classify(&mut self, db: &Database, reference: TargetReference) {
+        let Some(file) = db.get_file(reference.file_id) else {
+            self.ambiguous = true;
+            return;
         };
-        let FileInfo {
-            api_context,
-            is_external: false,
-        } = file.info(db)
-        else {
-            continue;
-        };
-        let is_build = api_context == APIContext::Build;
-        if !is_build && !matches!(api_context, APIContext::Bzl | APIContext::Scl) {
-            continue;
-        }
-        let current_pkg = if is_build {
-            db.resolve_build_file(fid).unwrap_or_default()
-        } else {
-            String::new()
-        };
-
-        if is_build
-            && current_pkg == target_pkg
-            && let Some(bf) = targets_in_build_file(db, fid)
-        {
-            for t in bf.targets {
-                if t.name == target_name {
-                    result.ambiguous |= t.rule_kind == "exports_files";
-                    refs.push(TargetReference {
-                        file_id: fid,
-                        range: t.name_range,
-                        kind: TargetRefKind::DeclarationName,
-                    });
-                }
-            }
-        }
-
         let root = parse(db, file).syntax(db);
-        for node in root.descendants() {
-            let Some(lit) = ast::LiteralExpr::cast(node) else {
-                continue;
-            };
-            let ast::LiteralKind::String(str_tok) = lit.kind() else {
-                continue;
-            };
-            let Some((val, offset)) = str_tok.value_and_offset() else {
-                continue;
-            };
-            if val.contains(target_name)
-                && contains_indirect_reference(&val, &current_pkg, target_pkg, target_name)
-            {
-                result.ambiguous = true;
-                continue;
+        let Some(lit) = root
+            .token_at_offset(reference.range.start())
+            .right_biased()
+            .and_then(|token| ast::LiteralExpr::cast(token.parent()?))
+        else {
+            self.ambiguous = true;
+            return;
+        };
+        match label_position(db, file, &lit) {
+            LabelPosition::NonLabel => {}
+            LabelPosition::Label if file.api_context(db) == APIContext::Build => {
+                self.known.push(reference);
             }
-            let bare = !val.starts_with([':', '/', '@']);
-            if bare && (!is_build || current_pkg != target_pkg || &*val != target_name) {
-                continue;
+            _ => {
+                // Plain text in a docstring is not evidence of a reference.
+                self.ambiguous |= reference.kind != TargetRefKind::BareRelative
+                    || lit
+                        .syntax()
+                        .ancestors()
+                        .any(|n| ast::KeywordArgument::can_cast(n.kind()));
             }
-            if !is_build && !val.starts_with("//") {
-                continue;
-            }
-            let Some((pkg, name)) = label_in_build(&val, &current_pkg) else {
-                continue;
-            };
-            if pkg != target_pkg || name != target_name {
-                continue;
-            }
-            match label_position(db, file, &lit) {
-                LabelPosition::NonLabel => continue,
-                LabelPosition::Label if is_build => {}
-                _ => {
-                    // Plain text in a docstring is not evidence of a reference.
-                    result.ambiguous |= !bare
-                        || lit
-                            .syntax()
-                            .ancestors()
-                            .any(|n| ast::KeywordArgument::can_cast(n.kind()));
-                    continue;
-                }
-            }
-            let kind = if bare {
-                TargetRefKind::BareRelative
-            } else if val.starts_with(':') {
-                TargetRefKind::ColonRelative
-            } else if val.contains(':') {
-                TargetRefKind::ExplicitPackage { pkg }
-            } else {
-                TargetRefKind::ImplicitPackage { pkg }
-            };
-            refs.push(TargetReference {
-                file_id: fid,
-                range: inner_string_range(&str_tok, offset),
-                kind,
-            });
         }
     }
-
-    refs.sort_by_key(|r| (r.file_id, r.range.start(), r.range.end()));
-    refs.dedup_by(|a, b| a.file_id == b.file_id && a.range == b.range);
-    result
 }
 
 #[cfg(test)]
@@ -828,7 +745,7 @@ rust_binary(
         assert_eq!(t.srcs_count, Some(2));
         assert_eq!(t.deps_count, Some(1));
 
-        let refs = find_target_references(&analysis.db, "lib", "lib");
+        let refs = find_target_references(&analysis.db, lib_id, "lib", "lib");
         assert_eq!(refs.len(), 3);
         assert!(
             refs.iter()
@@ -876,3 +793,6 @@ filegroup(name = "ordinary")
         }
     }
 }
+
+#[cfg(test)]
+mod index_tests;

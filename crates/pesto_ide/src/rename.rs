@@ -104,7 +104,7 @@ pub(crate) fn rename(
         if !is_valid_bazel_target_name(new_name) {
             return Err(format!("\"{new_name}\" is not a valid Bazel target name"));
         }
-        let refs = build_targets::references_for_rename(db, &pkg, &name, new_name)?;
+        let refs = build_targets::references_for_rename(db, pos.file_id, &pkg, &name, new_name)?;
         let mut by_file: BTreeMap<FileId, Vec<TextEdit>> = BTreeMap::new();
         for r in refs {
             let new_text = match r.kind {

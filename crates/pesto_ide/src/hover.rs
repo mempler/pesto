@@ -45,6 +45,39 @@ impl From<String> for Hover {
     }
 }
 
+pub(crate) fn inferred_type(
+    db: &Database,
+    FilePosition { file_id, pos }: FilePosition,
+) -> Option<String> {
+    let file = db.get_file(file_id)?;
+    if !file.api_context(db).is_starlark() {
+        return None;
+    }
+    let sema = Semantics::new(db);
+    let root = sema.parse(file).syntax(db);
+    let token = pick_best_token(root.token_at_offset(pos), |kind| match kind {
+        T![ident] => 2,
+        kind if kind.is_trivia_token() => 0,
+        _ => 1,
+    })?;
+    let node = token.parent()?;
+    let ty = if let Some(name) = ast::Name::cast(node.clone())
+        && let Some(parent) = name.syntax().parent()
+    {
+        if let Some(param) = ast::Parameter::cast(parent.clone()) {
+            sema.resolve_param(file, &param)?.1
+        } else if let Some(stmt) = ast::DefStmt::cast(parent.clone()) {
+            sema.callable_for_def(file, stmt)?.ty(db)
+        } else {
+            sema.type_of_expr(file, &ast::Expression::cast(parent)?)?
+        }
+    } else {
+        let expr = node.ancestors().find_map(ast::Expression::cast)?;
+        sema.type_of_expr(file, &expr)?
+    };
+    Some(ty.display(db).to_string())
+}
+
 pub(crate) fn hover(db: &Database, FilePosition { file_id, pos }: FilePosition) -> Option<Hover> {
     let file = db.get_file(file_id)?;
     match file.api_context(db) {
@@ -325,7 +358,8 @@ pub(crate) fn hover(db: &Database, FilePosition { file_id, pos }: FilePosition) 
         let value = str_tok.value()?;
         let current_pkg = db.resolve_build_file(file_id).unwrap_or_default();
         let (pkg, target_name) = build_targets::parse_workspace_label(&value, &current_pkg)?;
-        let (target, visibility) = build_targets::find_target_in_workspace(db, &pkg, &target_name)?;
+        let (target, visibility) =
+            build_targets::find_target_in_workspace(db, file_id, &pkg, &target_name)?;
         let mut text = format!(
             "```python\n(target) //{}:{}\n{}(name = \"{}\")\n```\n",
             pkg, target.name, target.rule_kind, target.name

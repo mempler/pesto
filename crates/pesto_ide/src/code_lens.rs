@@ -2,10 +2,7 @@ use pesto_bazel::APIContext;
 use pesto_common::Db as _;
 use pesto_common::FileId;
 use pesto_common::FileInfo;
-use pesto_common::parse;
 use pesto_syntax::TextRange;
-use pesto_syntax::ast;
-use pesto_syntax::ast::AstNode;
 
 use crate::Database;
 use crate::build_targets;
@@ -29,49 +26,20 @@ pub(crate) fn code_lens(db: &Database, file_id: FileId) -> Option<Vec<CodeLens>>
         return Some(Vec::new());
     }
 
-    let package = db.resolve_build_file(file_id).unwrap_or_default();
-    let root = parse(db, file).syntax(db);
-    let module = ast::Module::cast(root)?;
     let mut lenses = Vec::new();
-
-    for stmt in module.statements() {
-        let ast::Statement::Expr(ast::Expression::Call(call)) = stmt else {
+    let build = build_targets::targets_in_build_file(db, file_id)?;
+    for target in &build.targets {
+        let rule_name = &target.rule_kind;
+        if rule_name == "exports_files" {
             continue;
-        };
-        let Some(ast::Expression::Name(callee)) = call.callee() else {
-            continue;
-        };
-        let Some(rule_name_tok) = callee.name() else {
-            continue;
-        };
-        let rule_name = rule_name_tok.text();
-        let Some(args) = call.arguments() else {
-            continue;
-        };
-        let target_name = args.arguments().find_map(|arg| {
-            let ast::Argument::Keyword(kw) = arg else {
-                return None;
-            };
-            if kw.name()?.name()?.text() != "name" {
-                return None;
-            }
-            let Some(ast::Expression::Literal(lit)) = kw.expr() else {
-                return None;
-            };
-            match lit.kind() {
-                ast::LiteralKind::String(s) => s.value().map(|v| v.to_string()),
-                _ => None,
-            }
-        });
-        let Some(target_name) = target_name else {
-            continue;
-        };
-        let label = format!("//{package}:{target_name}");
-        let range = callee.syntax().text_range();
-        let ref_count = build_targets::find_target_references(db, &package, &target_name)
-            .into_iter()
-            .filter(|r| r.kind != build_targets::TargetRefKind::DeclarationName)
-            .count();
+        }
+        let label = format!("//{}:{}", target.package, target.name);
+        let range = target.callee_range;
+        let ref_count =
+            build_targets::find_target_references(db, file_id, &target.package, &target.name)
+                .into_iter()
+                .filter(|r| r.kind != build_targets::TargetRefKind::DeclarationName)
+                .count();
         lenses.push(CodeLens {
             range,
             title: format!("Build {label}"),
