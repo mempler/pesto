@@ -37,7 +37,6 @@ use crate::document::DefaultFileLoader;
 use crate::document::DocumentChangeKind;
 use crate::document::DocumentManager;
 use crate::document::PathInterner;
-use crate::event_loop::FetchExternalReposProgress;
 use crate::event_loop::RefreshAllWorkspaceTargetsProgress;
 use crate::event_loop::Task;
 use crate::task_pool::TaskPool;
@@ -46,6 +45,7 @@ use crate::task_pool::TaskPoolHandle;
 pub(crate) const TARGETS_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
 
 mod index;
+mod repositories;
 mod targets;
 pub(crate) use index::IndexedFiles;
 
@@ -97,11 +97,8 @@ pub(crate) struct Server {
     pub(crate) bazel_client: Arc<dyn BazelClient>,
     pub(crate) registry: Arc<BcrModuleRegistry>,
     pub(crate) loader: Arc<DefaultFileLoader>,
-    pub(crate) pending_repos: FxHashSet<String>,
-    pub(crate) pending_files: FxHashSet<FileId>,
+    repos: repositories::Fetches,
     pub(crate) force_analysis_for_files: FxHashSet<FileId>,
-    pub(crate) fetched_repos: FxHashSet<String>,
-    pub(crate) is_fetching_repos: bool,
     pub(crate) is_refreshing_all_workspace_targets: bool,
     pub(crate) last_targets_refresh: Option<Instant>,
     pub(crate) targets_refresh_pending: bool,
@@ -327,11 +324,8 @@ impl Server {
             bazel_client,
             registry,
             loader,
-            pending_repos: Default::default(),
-            pending_files: Default::default(),
+            repos: Default::default(),
             force_analysis_for_files: Default::default(),
-            fetched_repos: Default::default(),
-            is_fetching_repos: false,
             is_refreshing_all_workspace_targets: false,
             last_targets_refresh: None,
             targets_refresh_pending: false,
@@ -454,59 +448,37 @@ impl Server {
         let _ = self.connection.sender.send(message);
     }
 
-    pub(crate) fn send_error_message(&self, message: &str) {
-        self.send_notification::<lsp_types::notification::ShowMessage>(
-            lsp_types::ShowMessageParams {
-                message: message.to_string(),
-                typ: lsp_types::MessageType::ERROR,
-            },
-        );
-    }
-
-    pub(crate) fn fetch_bazel_external_repos(&mut self) {
-        let repos = mem::take(&mut self.pending_repos);
-        let files = mem::take(&mut self.pending_files);
-        let bazel_client = Arc::clone(&self.bazel_client);
-        let bzlmod_enabled = self.bzlmod_enabled;
-
-        self.is_fetching_repos = true;
-        self.fetched_repos.extend(repos.clone());
-        self.bg_task_pool.spawn_with_sender(move |sender| {
-            let _ = sender.send(Task::FetchExternalRepos(FetchExternalReposProgress::Begin(
-                repos.clone(),
-            )));
-
-            let failed_repos = if bzlmod_enabled {
-                let repo_list: Vec<String> = repos.iter().cloned().collect();
-                debug!("fetching external repositories: {repo_list:?}");
-                let failed = bazel_client.fetch_repos(&repo_list);
-                for repo in &failed {
-                    error!("failed to fetch external repository \"@@{repo}\"");
-                }
-                failed
-            } else {
-                let mut failed = Vec::new();
-                for repo in &repos {
-                    debug!("fetching external repository \"@@{repo}\"");
-                    if let Err(err) = bazel_client.null_query_external_repo_targets(repo) {
-                        failed.push(repo.clone());
-                        error!("failed to fetch external repository \"@@{repo}\": {err}");
-                    }
-                }
-                failed
-            };
-
-            let _ = sender.send(Task::FetchExternalRepos(FetchExternalReposProgress::End(
-                files,
-                failed_repos,
-            )));
-        });
-    }
-
     pub(crate) fn spawn_repo_mapping_prefetch(&self) {
         if self.bzlmod_enabled && !self.config.args.local_only {
             self.loader.request_root_mapping();
         }
+    }
+
+    // A Bazel selector or rc edit can change the output base, semantics,
+    // repository names and builtin rules together. Keep the local index and
+    // unsaved documents alive while the normal initialization path runs.
+    pub(crate) fn reload_bazel_configuration(&mut self) {
+        if self.config.args.local_only {
+            return;
+        }
+        self.bazel_ready = false;
+        self.bzlmod_enabled = false;
+        self.targets_refresh_pending = false;
+        self.last_targets_refresh = None;
+        self.reset_targets();
+        self.reset_fetches();
+        self.loader.enable_background_mappings(true);
+        self.start_external_indexing();
+        self.bazel_client.clear_repo_mappings();
+        if matches!(self.refreshing_flags, Refresh::Running) {
+            self.refreshing_flags = Refresh::Dirty;
+        }
+        self.analysis
+            .set_flag_catalog(pesto_bazel::bazel_flags::FlagCatalog::empty());
+        self.analysis.set_rule_defs(Builtins::default());
+        self.force_analysis_for_files
+            .extend(self.document_manager.read().open_file_ids());
+        self.retry_bazel_init();
     }
 
     pub(crate) fn retry_bazel_init(&mut self) {
@@ -568,6 +540,10 @@ impl Server {
     pub(crate) fn start_initial_target_query(&mut self) {
         if self.config.args.enable_label_completions {
             self.last_targets_refresh = None;
+            if self.is_refreshing_all_workspace_targets {
+                self.targets_refresh_pending = true;
+                return;
+            }
             self.spawn_target_query();
         }
     }

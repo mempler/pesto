@@ -206,17 +206,14 @@ impl Contribution {
             if let Some(stmt) = ast::LoadStmt::cast(node.clone())
                 && let Some(token) = stmt.module().and_then(|module| module.name())
                 && let Some(string) = ast::String::cast(token)
-                && let Some((path, offset)) = string.value_and_offset()
+                && let Some((path, range)) = string.value_and_range()
             {
-                result.loads.push((
-                    module_name(&path).to_owned(),
-                    super::inner_string_range(&string, offset),
-                ));
+                result.loads.push((module_name(&path).to_owned(), range));
             }
             if labels
                 && let Some(lit) = ast::LiteralExpr::cast(node)
                 && let ast::LiteralKind::String(token) = lit.kind()
-                && let Some((value, offset)) = token.value_and_offset()
+                && let Some((value, range)) = token.value_and_range()
             {
                 for label in super::indirect_references(&value) {
                     if let Some((key, unmapped)) = Key::indirect(db, &repository, &package, label) {
@@ -245,7 +242,7 @@ impl Contribution {
                 };
                 let reference = TargetReference {
                     file_id: id,
-                    range: super::inner_string_range(&token, offset),
+                    range,
                     kind,
                 };
                 result.candidates.push((
@@ -450,14 +447,14 @@ impl WorkspaceIndex {
         from: FileId,
         package: &str,
         name: &str,
-    ) -> Option<(BuildTargetInfo, Vec<String>)> {
+    ) -> Option<(BuildTargetInfo, super::Visibility)> {
         let state = self.read(db);
         let key = state.key(from, package, name)?;
         let target = state.declaration(&key)?;
         let build = state.build(target.file_id)?;
         Some((
             target.clone(),
-            super::effective_visibility(target, &build.default_visibility).to_vec(),
+            super::effective_visibility(target, &build.default_visibility).clone(),
         ))
     }
 
@@ -468,12 +465,36 @@ impl WorkspaceIndex {
         })
     }
 
-    pub(crate) fn labels(&self, db: &Database, from: FileId) -> Vec<String> {
+    /// Visit each completion candidate once without copying every workspace
+    /// label. The visitor runs under the index lock and must not query Salsa.
+    pub(crate) fn for_each_label(
+        &self,
+        db: &Database,
+        from: FileId,
+        package: Option<&str>,
+        mut visit: impl FnMut(&str, &str, Option<&BuildTargetInfo>),
+    ) {
         let repository = db.loader.repository_id(from);
-        self.read(db)
-            .keys(db, &repository)
-            .map(|key| format!("//{}:{}", key.package, key.name))
-            .collect()
+        let state = self.read(db);
+        // Keys sort by repository, package, then target. A colon limits the
+        // search to one contiguous run, even in a very large workspace.
+        let first = Key::new(&repository, package.unwrap_or_default(), "");
+        let matches =
+            |key: &&Key| key.repository == repository && package.is_none_or(|p| p == key.package);
+        for key in state.declared.range(&first..).take_while(matches) {
+            let info = package.and_then(|_| state.declaration(key));
+            visit(&key.package, &key.name, info);
+        }
+        for key in db
+            .all_workspace_targets
+            .keys
+            .range(&first..)
+            .take_while(matches)
+        {
+            if !state.declared.contains(key) {
+                visit(&key.package, &key.name, None);
+            }
+        }
     }
 
     pub(super) fn references(
@@ -607,6 +628,72 @@ impl Analysis {
 }
 
 impl AnalysisSnapshot {
+    /// Return the callee once per rule, even when several attributes use
+    /// the same file. Resolve custom schemas only for matching literals.
+    pub fn rules_for_file(
+        &self,
+        repository: &str,
+        package: &str,
+        name: &str,
+    ) -> Cancellable<Vec<Location>> {
+        self.query(|db| {
+            let key = Key::new(repository, package, name);
+            let candidates = {
+                let state = db.workspace_index.read(db);
+                let Some(entry) = state.entries.get(&key) else {
+                    return Vec::new();
+                };
+                entry.candidates.clone()
+            };
+            let mut locations: Vec<_> = candidates
+                .into_iter()
+                .filter_map(|candidate| {
+                    let Candidate::Literal(reference) = candidate else {
+                        return None;
+                    };
+                    let file_id = reference.file_id;
+                    let file = db.get_file(file_id)?;
+                    if file.api_context(db) != APIContext::Build {
+                        return None;
+                    }
+                    let lit = parse(db, file)
+                        .syntax(db)
+                        .token_at_offset(reference.range.start())
+                        .right_biased()
+                        .and_then(|token| ast::LiteralExpr::cast(token.parent()?))?;
+                    let range = super::attributes::file_rule_range(Some((db, file)), &lit)?;
+                    Some(Location { file_id, range })
+                })
+                .collect();
+            locations.sort_unstable_by_key(|loc| (loc.file_id, loc.range.start()));
+            locations.dedup();
+            locations
+        })
+    }
+
+    /// With indexing disabled or still loading, check just the owning BUILD
+    /// file. Only conventional rule attributes are known without a database.
+    pub fn unindexed_file_rule_ranges(text: &str, package: &str, name: &str) -> Vec<TextRange> {
+        let module = pesto_syntax::parse_module(text, &mut |_| {});
+        let mut ranges: Vec<_> = module
+            .syntax()
+            .descendants()
+            .filter_map(ast::LiteralExpr::cast)
+            .filter_map(|lit| {
+                let ast::LiteralKind::String(token) = lit.kind() else {
+                    return None;
+                };
+                let (pkg, path) = super::label_in_build(&token.value()?, package)?;
+                if pkg != package || path != name {
+                    return None;
+                }
+                super::attributes::file_rule_range(None, &lit)
+            })
+            .collect();
+        ranges.dedup();
+        ranges
+    }
+
     /// None lists packages. "*" searches targets across every package of a
     /// single repository. A literal empty package denotes the root package.
     pub fn target_page(
@@ -690,7 +777,7 @@ impl AnalysisSnapshot {
     pub fn target_at_cursor(&self, pos: FilePosition) -> Cancellable<Option<WorkspaceTarget>> {
         self.query(|db| {
             let repository = db.loader.repository_id(pos.file_id);
-            let at_label = super::label_at_position(db, pos);
+            let at_label = super::navigation::label_at_position(db, pos, super::LabelUse::Navigate);
             let state = db.workspace_index.read(db);
             let key = if let Some((package, name, _)) = at_label {
                 Key {

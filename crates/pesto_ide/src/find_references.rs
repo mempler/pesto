@@ -24,8 +24,7 @@ use crate::util::pick_best_token;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OccurrenceKind {
     Ident,
-    DirectLoadItem { original_name: Name },
-    AliasedLoadItemString { original_name: Name },
+    LoadString { name_range: TextRange },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +34,23 @@ pub(crate) struct SymbolOccurrence {
     pub(crate) is_write: bool,
     pub(crate) is_declaration: bool,
     pub(crate) kind: OccurrenceKind,
+}
+
+impl SymbolOccurrence {
+    fn load_string(file_id: FileId, item: &ast::LoadItem) -> Option<Self> {
+        let token = ast::String::cast(match item {
+            ast::LoadItem::Direct(item) => item.name()?,
+            ast::LoadItem::Aliased(item) => item.name()?,
+        })?;
+        let (_, name_range) = token.value_and_range()?;
+        Some(Self {
+            file_id,
+            range: token.syntax().text_range(),
+            is_write: matches!(item, ast::LoadItem::Direct(_)),
+            is_declaration: true,
+            kind: OccurrenceKind::LoadString { name_range },
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +74,21 @@ impl FindReferencesHandler<'_> {
         let name = self.name.clone();
         let finder = Finder::new(name.as_str());
         let syntax = self.sema.parse(self.file).syntax(self.sema.db);
+        // The imported name can be escaped in the source. Follow the binding
+        // to its declaration and reserve the byte search for identifiers.
+        for def in &self.defs {
+            if matches!(def, ScopeDef::LoadItem(_))
+                && let Some(ptr) = def.syntax_node_ptr(self.sema.db)
+                && ptr.file == self.file
+                && let Some(item @ ast::LoadItem::Direct(_)) =
+                    ptr.value.try_to_node(&syntax).and_then(ast::LoadItem::cast)
+            {
+                self.occurrences.extend(SymbolOccurrence::load_string(
+                    self.file.id(self.sema.db),
+                    &item,
+                ));
+            }
+        }
         let offsets = finder
             .find_iter(self.file.contents(self.sema.db).as_bytes())
             .map(|index| {
@@ -66,17 +97,10 @@ impl FindReferencesHandler<'_> {
             });
 
         for offset in offsets {
-            let Some(token) = syntax.token_at_offset(offset).find(|token| {
-                if token.text() == self.name.as_str() {
-                    return true;
-                }
-                if token.kind() == pesto_syntax::SyntaxKind::STRING {
-                    return ast::String::cast(token.clone())
-                        .and_then(|s| s.value())
-                        .is_some_and(|v| v.as_ref() == self.name.as_str());
-                }
-                false
-            }) else {
+            let Some(token) = syntax
+                .token_at_offset(offset)
+                .find(|token| token.kind() == T![ident] && token.text() == self.name.as_str())
+            else {
                 continue;
             };
             let Some(parent) = token.parent() else {
@@ -87,7 +111,6 @@ impl FindReferencesHandler<'_> {
                 match parent {
                     ast::Name(name) => self.check_matches_name(name),
                     ast::NameRef(name_ref) => self.check_matches_name_ref(name_ref),
-                    ast::DirectLoadItem(direct) => self.check_matches_direct_load_item(direct),
                     _ => ()
                 }
             };
@@ -149,24 +172,6 @@ impl FindReferencesHandler<'_> {
                     kind: OccurrenceKind::Ident,
                 });
             }
-        }
-    }
-
-    fn check_matches_direct_load_item(&mut self, direct: ast::DirectLoadItem) {
-        let load_item = ast::LoadItem::Direct(direct.clone());
-        let Some(resolved) = self.sema.resolve_load_item(self.file, &load_item) else {
-            return;
-        };
-        if self.defs.contains(&ScopeDef::LoadItem(resolved)) {
-            self.occurrences.push(SymbolOccurrence {
-                file_id: self.file.id(self.sema.db),
-                range: direct.syntax().text_range(),
-                is_write: true,
-                is_declaration: true,
-                kind: OccurrenceKind::DirectLoadItem {
-                    original_name: self.name.clone(),
-                },
-            });
         }
     }
 
@@ -277,56 +282,30 @@ fn collect_cross_file_occurrences(
                 if resolved.name(db) != *symbol_name {
                     continue;
                 }
-                match item {
-                    ast::LoadItem::Direct(direct) => {
-                        let local_occs = FindReferencesHandler {
-                            sema,
-                            file: other_file,
-                            name: symbol_name.clone(),
-                            defs: vec![ScopeDef::LoadItem(resolved)],
-                            occurrences: vec![],
-                        }
-                        .handle();
-                        if local_occs.is_empty() {
-                            out.push(SymbolOccurrence {
-                                file_id: other_id,
-                                range: direct.syntax().text_range(),
-                                is_write: true,
-                                is_declaration: true,
-                                kind: OccurrenceKind::DirectLoadItem {
-                                    original_name: symbol_name.clone(),
-                                },
-                            });
-                        } else {
-                            out.extend(local_occs);
-                        }
-                    }
+                let local_name = match &item {
+                    ast::LoadItem::Direct(_) => symbol_name.clone(),
                     ast::LoadItem::Aliased(aliased) => {
-                        if let Some(str_tok) = aliased.name() {
-                            out.push(SymbolOccurrence {
-                                file_id: other_id,
-                                range: str_tok.text_range(),
-                                is_write: false,
-                                is_declaration: true,
-                                kind: OccurrenceKind::AliasedLoadItemString {
-                                    original_name: symbol_name.clone(),
-                                },
-                            });
+                        out.extend(SymbolOccurrence::load_string(other_id, &item));
+                        // References follow the local alias. Renaming the
+                        // exported symbol leaves that binding unchanged.
+                        if !include_aliased_local_refs {
+                            continue;
                         }
-                        if include_aliased_local_refs && let Some(alias_node) = aliased.alias() {
-                            let alias_name = Name::from_ast_name(alias_node);
-                            let local_occs = FindReferencesHandler {
-                                sema,
-                                file: other_file,
-                                name: alias_name,
-                                defs: vec![ScopeDef::LoadItem(resolved)],
-                                occurrences: vec![],
-                            }
-                            .handle();
-                            out.extend(local_occs);
-                        }
+                        let Some(alias) = aliased.alias() else {
+                            continue;
+                        };
+                        Name::from_ast_name(alias)
                     }
+                };
+                let local_occs = FindReferencesHandler {
+                    sema,
+                    file: other_file,
+                    name: local_name,
+                    defs: vec![ScopeDef::LoadItem(resolved)],
+                    occurrences: vec![],
                 }
+                .handle();
+                out.extend(local_occs);
             }
         }
     }
@@ -367,18 +346,11 @@ pub(crate) fn find_symbol_occurrences(
         (name, node.syntax().text_range(), defs, is_load)
     } else if let Some(direct) = ast::DirectLoadItem::cast(node.clone()) {
         let name_tok = ast::String::cast(direct.name()?)?;
-        let (value, offset) = name_tok.value_and_offset()?;
-        let start = name_tok.syntax().text_range().start() + TextSize::from(offset);
-        let end = start + TextSize::from(value.len() as u32);
+        let (_, range) = name_tok.value_and_range()?;
         let load_item = ast::LoadItem::Direct(direct);
         let resolved = sema.resolve_load_item(file, &load_item)?;
         let name = resolved.name(db);
-        (
-            name,
-            TextRange::new(start, end),
-            vec![ScopeDef::LoadItem(resolved)],
-            true,
-        )
+        (name, range, vec![ScopeDef::LoadItem(resolved)], true)
     } else {
         let name_node = ast::Name::cast(node)?;
         let parent = name_node.syntax().parent()?;
@@ -633,6 +605,52 @@ load("//:defs.bzl", "f$0oo")
 foo()
 #^^
 "#,
+        );
+    }
+
+    #[test]
+    fn escaped_load_references_include_direct_and_aliased_bindings_once() {
+        let (mut analysis, loader) = Analysis::new_for_test();
+        let mut fixture = Fixture::new(&mut analysis.db);
+        let defs = fixture.add_file(&mut analysis.db, "//:defs.bzl", "def foo():\n    pass\n");
+        let direct = fixture.add_file(
+            &mut analysis.db,
+            "//:direct.bzl",
+            "load('//:defs.bzl', 'f$0\\x6fo')\nfoo()\ndef f(foo):\n    return foo\n",
+        );
+        let alias = fixture.add_file(
+            &mut analysis.db,
+            "//:alias.bzl",
+            "load('//:defs.bzl', local = 'f\\x6fo')\nlocal()\n",
+        );
+        loader.add_files_from_fixture(&analysis.db, &fixture);
+        let (file_id, pos) = fixture.cursor_pos.unwrap();
+        let snapshot = analysis.snapshot();
+        let references = |include_declaration| {
+            let mut locations = snapshot
+                .find_references(FilePosition { file_id, pos }, include_declaration)
+                .unwrap()
+                .unwrap();
+            locations.sort_by_key(|loc| (loc.file_id, loc.range.start()));
+            locations
+                .into_iter()
+                .map(|loc| {
+                    let src = snapshot.file_contents(loc.file_id).unwrap().unwrap();
+                    (loc.file_id, &src[std::ops::Range::<usize>::from(loc.range)])
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(references(false), [(direct, "foo"), (alias, "local")]);
+        assert_eq!(
+            references(true),
+            [
+                (defs, "foo"),
+                (direct, r"'f\x6fo'"),
+                (direct, "foo"),
+                (alias, "local"),
+                (alias, r"'f\x6fo'"),
+                (alias, "local"),
+            ]
         );
     }
 

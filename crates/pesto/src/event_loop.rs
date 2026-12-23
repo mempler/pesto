@@ -42,6 +42,7 @@ pub(crate) enum FetchExternalReposProgress {
 
 #[derive(Debug)]
 pub(crate) struct FetchExternalRepoRequest {
+    pub(crate) generation: u64,
     pub(crate) file_id: FileId,
     pub(crate) repo: String,
 }
@@ -56,6 +57,7 @@ pub(crate) enum RefreshAllWorkspaceTargetsProgress {
 pub(crate) enum Task {
     IndexStatus(u64, Option<(Vec<String>, bool)>),
     MappingRequested,
+    MappingFailed(u64),
     MappingsLoaded(crate::document::MappingBatch),
     /// Release the diagnostic slot on every completion, even after cancellation.
     DiagnosticsReady(Option<Diagnostics>),
@@ -190,9 +192,7 @@ impl Server {
             }
         }
 
-        if !self.pending_repos.is_empty() && !self.is_fetching_repos {
-            self.fetch_bazel_external_repos();
-        }
+        self.start_pending_fetches();
 
         if let Some(files) = self.process_changes() {
             self.buildifier.invalidate(self.generation);
@@ -342,8 +342,16 @@ impl Server {
                         .spawn(move || Task::MappingsLoaded(job.run()));
                 }
             }
+            Task::MappingFailed(generation) => {
+                if generation == self.loader.mapping_generation()
+                    && self.loader.has_mapping_failures()
+                {
+                    self.update_bazel_status();
+                }
+            }
             Task::MappingsLoaded(batch) => {
                 if self.loader.apply_mappings(batch) {
+                    self.update_bazel_status();
                     self.loader.prefetch_direct_dependencies();
                     self.analysis.invalidate_workspace_index();
                     self.workspace.changed();
@@ -396,23 +404,7 @@ impl Server {
                         })
                     }
                     FetchExternalReposProgress::End(files, failed_repos) => {
-                        self.is_fetching_repos = false;
-                        self.loader.clear_load_cache();
-                        self.analysis.invalidate_type_inference();
-                        self.force_analysis_for_files.extend(files);
-                        let open_ids = self.document_manager.read().open_file_ids();
-                        self.force_analysis_for_files.extend(open_ids);
-
-                        // Fetching external repositories with `bazel query`, as in the case when bzlmod is disabled, often
-                        // results in a non-zero exit code because of errors that we don't really care about. Therefore, to
-                        // avoid noise, we only send an error message when fetching with `bazel fetch`, which is the case
-                        // when bzlmod is enabled.
-                        if !failed_repos.is_empty() && self.bzlmod_enabled {
-                            self.send_error_message(&format!(
-                                "Failed to fetch external repositories: {}. Please check the server logs for more details.",
-                                failed_repos.join(", ")
-                            ));
-                        }
+                        self.finish_fetches(files, failed_repos);
 
                         lsp_types::WorkDoneProgress::End(lsp_types::WorkDoneProgressEnd {
                             message: None,
@@ -429,22 +421,7 @@ impl Server {
                     );
                 }
             }
-            Task::FetchExternalRepoRequest(FetchExternalRepoRequest { file_id, repo }) => {
-                if self.bazel_ready && !self.fetched_repos.contains(&repo) {
-                    if self.config.args.no_fetch {
-                        self.workspace_status(
-                            "partial",
-                            &format!(
-                                "Missing @@{repo}. Automatic repository fetching is disabled."
-                            ),
-                        );
-                        self.fetched_repos.insert(repo);
-                    } else {
-                        self.pending_repos.insert(repo);
-                        self.pending_files.insert(file_id);
-                    }
-                }
-            }
+            Task::FetchExternalRepoRequest(request) => self.request_repo(request),
             Task::RefreshAllWorkspaceTargets(progress) => {
                 let token = "RefreshAllWorkspaceTargets";
                 let send_progress = self.config.has_work_done_progress_support();
@@ -573,6 +550,9 @@ impl Server {
                     );
                 }
                 if retry {
+                    // A superseded initialization could have populated the
+                    // shared Bazel cache after the last configuration event.
+                    self.bazel_client.clear_repo_mappings();
                     self.retry_bazel_init();
                 }
             }

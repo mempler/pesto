@@ -7,7 +7,6 @@ use pesto_common::FileId;
 use pesto_common::FileInfo;
 use pesto_syntax::SyntaxNode;
 use pesto_syntax::TextRange;
-use pesto_syntax::TextSize;
 use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstToken;
@@ -119,29 +118,6 @@ pub(crate) fn is_non_external_module_file(db: &Database, file_id: FileId) -> boo
     })
 }
 
-pub(crate) fn inner_string_range(tok: &ast::String) -> Option<TextRange> {
-    let tok_range = tok.syntax().text_range();
-    if let Some((val, offset)) = tok.value_and_offset() {
-        let start = tok_range.start() + TextSize::from(offset);
-        let end = start + TextSize::from(val.len() as u32);
-        return Some(TextRange::new(start, end));
-    }
-    // Fallback for unterminated string literals while typing.
-    let raw = tok.syntax().text();
-    let trimmed = raw.trim_start_matches(['r', 'b']);
-    let quote_len = if trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''") {
-        3
-    } else if trimmed.starts_with('"') || trimmed.starts_with('\'') {
-        1
-    } else {
-        return None;
-    };
-    let offset = (raw.len() - trimmed.len() + quote_len) as u32;
-    let start = tok_range.start() + TextSize::from(offset);
-    let end = tok_range.end();
-    (start <= end).then_some(TextRange::new(start, end))
-}
-
 fn string_literal_token(expr: &ast::Expression) -> Option<ast::String> {
     let ast::Expression::Literal(lit) = expr else {
         return None;
@@ -210,7 +186,7 @@ fn parse_bazel_dep_call(call: &ast::CallExpr) -> Option<BazelDepCall> {
             Some((ver, tok)) => (
                 Some(ver),
                 Some(tok.syntax().text_range()),
-                inner_string_range(&tok),
+                tok.content_range(),
             ),
             None => (None, None, None),
         };
@@ -240,7 +216,7 @@ fn parse_override_call(call: &ast::CallExpr) -> Option<OverrideCall> {
             Some((ver, tok)) => (
                 Some(ver),
                 Some(tok.syntax().text_range()),
-                inner_string_range(&tok),
+                tok.content_range(),
             ),
             None => (None, None, None),
         }
@@ -344,11 +320,10 @@ pub(crate) fn extract_use_extension_calls(root: &SyntaxNode) -> Vec<UseExtension
         let Some(callee) = call_callee_name(&call) else {
             continue;
         };
-        let (file_kw, name_kw, is_repo_rule) = match callee.as_str() {
-            "use_extension" => ("extension_bzl_file", "extension_name", false),
-            "use_repo_rule" => ("repo_rule_bzl_file", "repo_rule_name", true),
-            _ => continue,
+        let Some((file_kw, name_kw)) = extension_parameters(&callee) else {
+            continue;
         };
+        let is_repo_rule = callee == "use_repo_rule";
         let Some(args) = call.arguments() else {
             continue;
         };
@@ -539,28 +514,101 @@ pub(crate) fn extract_visible_repos(root: &SyntaxNode) -> Vec<(String, &'static 
     out
 }
 
-fn find_enclosing_call_arg(
-    lit: &ast::LiteralExpr,
-) -> Option<(ast::CallExpr, ast::Arguments, Option<String>, Option<usize>)> {
-    let parent = lit.syntax().parent()?;
-    if let Some(simple) = ast::SimpleArgument::cast(parent.clone()) {
-        let args = simple.syntax().parent().and_then(ast::Arguments::cast)?;
-        let pos_idx = args
-            .arguments()
-            .filter_map(|a| match a {
-                ast::Argument::Simple(s) => Some(s),
-                _ => None,
-            })
-            .position(|s| s.syntax() == simple.syntax())?;
-        let call = args.syntax().parent().and_then(ast::CallExpr::cast)?;
-        Some((call, args, None, Some(pos_idx)))
-    } else if let Some(kw) = ast::KeywordArgument::cast(parent) {
-        let kw_name = kw.name()?.name()?.text().to_string();
-        let args = kw.syntax().parent().and_then(ast::Arguments::cast)?;
-        let call = args.syntax().parent().and_then(ast::CallExpr::cast)?;
-        Some((call, args, Some(kw_name), None))
-    } else {
-        None
+fn extension_parameters(directive: &str) -> Option<(&'static str, &'static str)> {
+    match directive {
+        "use_extension" => Some(("extension_bzl_file", "extension_name")),
+        "use_repo_rule" => Some(("repo_rule_bzl_file", "repo_rule_name")),
+        _ => None,
+    }
+}
+
+enum ArgumentSlot {
+    Positional(usize),
+    Keyword(String),
+}
+
+/// The direct argument containing a string. Classify just this call before
+/// doing any module-wide lookup of extension bindings or generated repos.
+pub(crate) struct ModuleArgument {
+    directive: String,
+    args: ast::Arguments,
+    slot: ArgumentSlot,
+}
+
+impl ModuleArgument {
+    pub(crate) fn of(lit: &ast::LiteralExpr) -> Option<Self> {
+        let parent = lit.syntax().parent()?;
+        let args = ast::Arguments::cast(parent.parent()?)?;
+        let call = ast::CallExpr::cast(args.syntax().parent()?)?;
+        let directive = call_callee_name(&call)?;
+        let slot = if let Some(kw) = ast::KeywordArgument::cast(parent.clone()) {
+            ArgumentSlot::Keyword(kw.name()?.name()?.text().to_string())
+        } else {
+            let arg = ast::SimpleArgument::cast(parent)?;
+            let pos = args
+                .arguments()
+                .filter(|a| matches!(a, ast::Argument::Simple(_)))
+                .position(|a| a.syntax() == arg.syntax())?;
+            ArgumentSlot::Positional(pos)
+        };
+        Some(Self {
+            directive,
+            args,
+            slot,
+        })
+    }
+
+    fn matches(&self, position: usize, keyword: &str) -> bool {
+        match &self.slot {
+            ArgumentSlot::Positional(i) => *i == position,
+            ArgumentSlot::Keyword(name) => name == keyword,
+        }
+    }
+
+    fn module_name_key(&self) -> Option<&'static str> {
+        match self.directive.as_str() {
+            "bazel_dep" => Some("name"),
+            name if OVERRIDE_DIRECTIVES.contains(&name) => Some("module_name"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn module_label(&self, name: &str) -> Option<String> {
+        if !self.matches(0, self.module_name_key()?) || name.is_empty() {
+            return None;
+        }
+        let repo = if self.directive == "bazel_dep" {
+            string_arg_from_call(&self.args, usize::MAX, "repo_name").map(|(repo, _)| repo)
+        } else {
+            None
+        };
+        Some(format!(
+            "@{}//:MODULE.bazel",
+            repo.as_deref().unwrap_or(name)
+        ))
+    }
+
+    pub(crate) fn is_path(&self) -> bool {
+        if self.directive == "include" {
+            self.matches(0, "label")
+        } else {
+            extension_parameters(&self.directive).is_some_and(|(path, _)| self.matches(0, path))
+        }
+    }
+
+    pub(crate) fn symbol_source(&self) -> Option<String> {
+        let (path, symbol) = extension_parameters(&self.directive)?;
+        if !self.matches(1, symbol) {
+            return None;
+        }
+        Some(string_arg_from_call(&self.args, 0, path)?.0)
+    }
+
+    pub(crate) fn is_repo_name(&self) -> bool {
+        matches!(
+            self.directive.as_str(),
+            "use_repo" | "override_repo" | "inject_repo"
+        ) && !matches!(self.slot, ArgumentSlot::Positional(0))
     }
 }
 
@@ -569,116 +617,70 @@ pub(crate) fn classify_module_string(
     lit: &ast::LiteralExpr,
     str_tok: ast::String,
 ) -> Option<ModuleStringKind> {
-    let (call, args, kw_name, pos_idx) = find_enclosing_call_arg(lit)?;
-    let callee = call_callee_name(&call)?;
-    let kw = kw_name.as_deref();
-
-    match callee.as_str() {
-        "bazel_dep" => {
-            if kw == Some("name") || (kw.is_none() && pos_idx == Some(0)) {
-                Some(ModuleStringKind::BazelDepName { text: str_tok })
-            } else if kw == Some("version") || (kw.is_none() && pos_idx == Some(1)) {
-                let (module_name, _) = string_arg_from_call(&args, 0, "name")?;
-                Some(ModuleStringKind::ModuleVersion {
-                    module_name,
-                    text: str_tok,
-                })
+    let arg = ModuleArgument::of(lit)?;
+    if let Some(key) = arg.module_name_key() {
+        if arg.matches(0, key) {
+            return Some(if arg.directive == "bazel_dep" {
+                ModuleStringKind::BazelDepName { text: str_tok }
             } else {
-                None
-            }
+                ModuleStringKind::OverrideModuleName { text: str_tok }
+            });
         }
-        d if OVERRIDE_DIRECTIVES.contains(&d) => {
-            if kw == Some("module_name") || (kw.is_none() && pos_idx == Some(0)) {
-                Some(ModuleStringKind::OverrideModuleName { text: str_tok })
-            } else if d == "single_version_override"
-                && (kw == Some("version") || (kw.is_none() && pos_idx == Some(1)))
-            {
-                let (module_name, _) = string_arg_from_call(&args, 0, "module_name")?;
-                Some(ModuleStringKind::ModuleVersion {
-                    module_name,
-                    text: str_tok,
-                })
-            } else {
-                None
-            }
+        if matches!(
+            arg.directive.as_str(),
+            "bazel_dep" | "single_version_override"
+        ) && arg.matches(1, "version")
+        {
+            return Some(ModuleStringKind::ModuleVersion {
+                module_name: string_arg_from_call(&arg.args, 0, key)?.0,
+                text: str_tok,
+            });
         }
-        "include" => {
-            if kw == Some("label") || (kw.is_none() && pos_idx == Some(0)) {
-                Some(ModuleStringKind::ExtensionBzlFile {
-                    is_include: true,
-                    text: str_tok,
-                })
-            } else {
-                None
-            }
-        }
-        "use_extension" => {
-            if kw == Some("extension_bzl_file") || (kw.is_none() && pos_idx == Some(0)) {
-                Some(ModuleStringKind::ExtensionBzlFile {
-                    is_include: false,
-                    text: str_tok,
-                })
-            } else if kw == Some("extension_name") || (kw.is_none() && pos_idx == Some(1)) {
-                let (bzl_file, _) = string_arg_from_call(&args, 0, "extension_bzl_file")?;
-                Some(ModuleStringKind::ExtensionSymbolName {
-                    bzl_file,
-                    is_repo_rule: false,
-                    text: str_tok,
-                })
-            } else {
-                None
-            }
-        }
-        "use_repo_rule" => {
-            if kw == Some("repo_rule_bzl_file") || (kw.is_none() && pos_idx == Some(0)) {
-                Some(ModuleStringKind::ExtensionBzlFile {
-                    is_include: false,
-                    text: str_tok,
-                })
-            } else if kw == Some("repo_rule_name") || (kw.is_none() && pos_idx == Some(1)) {
-                let (bzl_file, _) = string_arg_from_call(&args, 0, "repo_rule_bzl_file")?;
-                Some(ModuleStringKind::ExtensionSymbolName {
-                    bzl_file,
-                    is_repo_rule: true,
-                    text: str_tok,
-                })
-            } else {
-                None
-            }
-        }
-        "use_repo" | "override_repo" | "inject_repo" => {
-            // Skip the first positional argument (the extension proxy).
-            if kw.is_none() && pos_idx == Some(0) {
-                return None;
-            }
-            let proxy_name = proxy_name_from_args(&args)?;
-            let bindings = extract_use_extension_bindings(root);
-            let (bzl_file, ext_name) = bindings.get(&proxy_name)?.clone();
-            let mut already_imported = HashSet::new();
-            for call in extract_use_repo_calls(root) {
-                if call.directive == callee && call.proxy_name == proxy_name {
-                    for entry in call.repos {
-                        already_imported.insert(entry.original_name);
-                    }
+        return None;
+    }
+    if arg.is_path() {
+        return Some(ModuleStringKind::ExtensionBzlFile {
+            is_include: arg.directive == "include",
+            text: str_tok,
+        });
+    }
+    if let Some(bzl_file) = arg.symbol_source() {
+        return Some(ModuleStringKind::ExtensionSymbolName {
+            bzl_file,
+            is_repo_rule: arg.directive == "use_repo_rule",
+            text: str_tok,
+        });
+    }
+    if arg.is_repo_name() {
+        let callee = arg.directive;
+        let args = arg.args;
+        let proxy_name = proxy_name_from_args(&args)?;
+        let bindings = extract_use_extension_bindings(root);
+        let (bzl_file, ext_name) = bindings.get(&proxy_name)?.clone();
+        let mut already_imported = HashSet::new();
+        for call in extract_use_repo_calls(root) {
+            if call.directive == callee && call.proxy_name == proxy_name {
+                for entry in call.repos {
+                    already_imported.insert(entry.original_name);
                 }
             }
-            Some(ModuleStringKind::UseRepoName {
-                directive: callee,
-                proxy_name,
-                bzl_file,
-                ext_name,
-                is_kw_value: kw.is_some(),
-                already_imported,
-                text: str_tok,
-            })
         }
-        "register_toolchains" | "register_execution_platforms" => {
-            if kw.is_none() {
-                Some(ModuleStringKind::ToolchainOrPlatformLabel { text: str_tok })
-            } else {
-                None
-            }
-        }
-        _ => None,
+        Some(ModuleStringKind::UseRepoName {
+            directive: callee,
+            proxy_name,
+            bzl_file,
+            ext_name,
+            is_kw_value: matches!(arg.slot, ArgumentSlot::Keyword(_)),
+            already_imported,
+            text: str_tok,
+        })
+    } else if matches!(
+        arg.directive.as_str(),
+        "register_toolchains" | "register_execution_platforms"
+    ) && matches!(arg.slot, ArgumentSlot::Positional(_))
+    {
+        Some(ModuleStringKind::ToolchainOrPlatformLabel { text: str_tok })
+    } else {
+        None
     }
 }

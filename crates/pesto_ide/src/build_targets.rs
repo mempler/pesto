@@ -6,7 +6,6 @@ use pesto_common::FileId;
 #[cfg(test)]
 use pesto_common::FileInfo;
 use pesto_common::parse;
-use pesto_syntax::T;
 use pesto_syntax::TextRange;
 use pesto_syntax::TextSize;
 use pesto_syntax::ast;
@@ -14,10 +13,19 @@ use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstToken;
 
 use crate::Database;
-use crate::FilePosition;
-use crate::util::pick_best_token;
 
+mod attributes;
 pub(crate) mod index;
+mod navigation;
+
+use attributes::LabelPosition;
+use attributes::LabelUse;
+pub(crate) use attributes::is_non_label_literal;
+pub(crate) use navigation::Destination;
+pub(crate) use navigation::destination;
+pub(crate) use navigation::label_package;
+pub(crate) use navigation::target_at_position;
+pub(crate) use navigation::target_for_literal;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BuildTargetInfo {
@@ -29,7 +37,7 @@ pub(crate) struct BuildTargetInfo {
     pub(crate) callee_range: TextRange,
     pub(crate) name_range: TextRange,
     pub(crate) name_literal_range: TextRange,
-    pub(crate) visibility: Option<Vec<String>>,
+    pub(crate) visibility: Visibility,
     pub(crate) leading_doc: Option<String>,
     pub(crate) srcs_count: Option<usize>,
     pub(crate) deps_count: Option<usize>,
@@ -37,8 +45,32 @@ pub(crate) struct BuildTargetInfo {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BuildFileTargets {
-    pub(crate) default_visibility: Vec<String>,
+    pub(crate) default_visibility: Visibility,
     pub(crate) targets: Vec<BuildTargetInfo>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Visibility {
+    #[default]
+    Default,
+    Explicit(Vec<String>),
+    Computed,
+}
+
+impl Visibility {
+    fn from_expr(expr: &ast::Expression) -> Self {
+        string_list_values(expr).map_or(Self::Computed, Self::Explicit)
+    }
+
+    // Absent package defaults are private. A computed value overrides any
+    // default, but cannot prove a visibility violation.
+    pub(crate) fn labels(&self) -> Option<&[String]> {
+        match self {
+            Self::Default => Some(&[]),
+            Self::Explicit(labels) => Some(labels),
+            Self::Computed => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,17 +87,6 @@ pub(crate) struct TargetReference {
     pub(crate) file_id: FileId,
     pub(crate) range: TextRange,
     pub(crate) kind: TargetRefKind,
-}
-
-fn inner_string_range(tok: &ast::String, offset: u32) -> TextRange {
-    // The opening delimiter can have an r prefix. Only the quotes are repeated
-    // at the end. Decoding escapes changes the byte length of the contents.
-    let quotes = if offset >= 3 { 3u32 } else { 1 };
-    let raw = tok.syntax().text_range();
-    TextRange::new(
-        raw.start() + TextSize::from(offset),
-        raw.end() - TextSize::from(quotes),
-    )
 }
 
 fn string_list_values(expr: &ast::Expression) -> Option<Vec<String>> {
@@ -159,9 +180,8 @@ fn parse_targets(
                         .and_then(|n| n.name())
                         .is_some_and(|t| t.text() == "default_visibility")
                     && let Some(expr) = kw.expr()
-                    && let Some(vis) = string_list_values(&expr)
                 {
-                    result.default_visibility = vis;
+                    result.default_visibility = Visibility::from_expr(&expr);
                 }
             }
             continue;
@@ -170,7 +190,7 @@ fn parse_targets(
         if rule_kind == "exports_files" {
             // Explicit exports are public unless this call specifies a visibility.
             // package(default_visibility = ...) applies to rules, not these files.
-            let mut visibility = Some(vec!["//visibility:public".to_owned()]);
+            let mut visibility = Visibility::Explicit(vec!["//visibility:public".to_owned()]);
             let mut files_list: Option<ast::ListExpr> = None;
             let mut pos_idx = 0usize;
             for arg in args.arguments() {
@@ -182,7 +202,10 @@ fn parse_targets(
                             files_list = Some(list);
                         }
                         if pos_idx == 1 {
-                            visibility = s.expr().as_ref().and_then(string_list_values);
+                            visibility = s
+                                .expr()
+                                .as_ref()
+                                .map_or(Visibility::Computed, Visibility::from_expr);
                         }
                         pos_idx += 1;
                     }
@@ -192,7 +215,7 @@ fn parse_targets(
                         };
                         if kw_name.text() == "visibility" {
                             if let Some(expr) = kw.expr() {
-                                visibility = string_list_values(&expr);
+                                visibility = Visibility::from_expr(&expr);
                             }
                         } else if kw_name.text() == "srcs"
                             && let Some(ast::Expression::List(list)) = kw.expr()
@@ -208,7 +231,7 @@ fn parse_targets(
                 for elem in list.elements() {
                     if let ast::Expression::Literal(lit) = elem
                         && let ast::LiteralKind::String(s) = lit.kind()
-                        && let Some((val, offset)) = s.value_and_offset()
+                        && let Some((val, name_range)) = s.value_and_range()
                     {
                         result.targets.push(BuildTargetInfo {
                             file_id,
@@ -217,7 +240,7 @@ fn parse_targets(
                             rule_kind: "exports_files".to_string(),
                             call_range: call.syntax().text_range(),
                             callee_range: callee.syntax().text_range(),
-                            name_range: inner_string_range(&s, offset),
+                            name_range,
                             name_literal_range: s.syntax().text_range(),
                             visibility: visibility.clone(),
                             leading_doc: doc.clone(),
@@ -235,7 +258,7 @@ fn parse_targets(
         }
 
         let mut target_name: Option<(String, TextRange, TextRange)> = None;
-        let mut visibility: Option<Vec<String>> = None;
+        let mut visibility = Visibility::Default;
         let mut srcs_count: Option<usize> = None;
         let mut deps_count: Option<usize> = None;
 
@@ -253,20 +276,14 @@ fn parse_targets(
                 "name" => {
                     if let ast::Expression::Literal(lit) = expr
                         && let ast::LiteralKind::String(s) = lit.kind()
-                        && let Some((val, offset)) = s.value_and_offset()
+                        && let Some((val, name_range)) = s.value_and_range()
                     {
-                        target_name = Some((
-                            val.to_string(),
-                            inner_string_range(&s, offset),
-                            s.syntax().text_range(),
-                        ));
+                        target_name = Some((val.to_string(), name_range, s.syntax().text_range()));
                     } else {
                         *incomplete = true;
                     }
                 }
-                "visibility" => {
-                    visibility = string_list_values(&expr);
-                }
+                "visibility" => visibility = Visibility::from_expr(&expr),
                 "srcs" => {
                     srcs_count = list_len(&expr);
                 }
@@ -330,9 +347,12 @@ pub(crate) fn parse_workspace_label(raw: &str, current_package: &str) -> Option<
 
 pub(crate) fn effective_visibility<'a>(
     target: &'a BuildTargetInfo,
-    default_visibility: &'a [String],
-) -> &'a [String] {
-    target.visibility.as_deref().unwrap_or(default_visibility)
+    default_visibility: &'a Visibility,
+) -> &'a Visibility {
+    match target.visibility {
+        Visibility::Default => default_visibility,
+        _ => &target.visibility,
+    }
 }
 
 pub(crate) fn is_visible_to(target_pkg: &str, visibility: &[String], consumer_pkg: &str) -> bool {
@@ -379,96 +399,22 @@ pub(crate) fn find_target_in_workspace(
     from: FileId,
     pkg: &str,
     name: &str,
-) -> Option<(BuildTargetInfo, Vec<String>)> {
+) -> Option<(BuildTargetInfo, Visibility)> {
     db.workspace_index.find(db, from, pkg, name)
 }
 
-#[derive(PartialEq, Eq)]
-enum LabelPosition {
-    Label,
-    NonLabel,
-    Ambiguous,
-}
-
-// Only direct arguments and direct list elements can be rewritten on their own.
-// A string nested in a concatenation, a macro or a select() needs more context.
-fn label_position(
-    db: &Database,
-    file: pesto_common::File,
-    lit: &ast::LiteralExpr,
-) -> LabelPosition {
-    let Some(kw) = lit
-        .syntax()
-        .ancestors()
-        .find_map(ast::KeywordArgument::cast)
-    else {
-        return LabelPosition::Ambiguous;
-    };
-    let Some(name) = kw.name().and_then(|n| n.name()) else {
-        return LabelPosition::Ambiguous;
-    };
-    let direct = match kw.expr() {
-        Some(ast::Expression::Literal(item)) => item == *lit,
-        Some(ast::Expression::List(list)) => lit.syntax().parent().as_ref() == Some(list.syntax()),
-        _ => false,
-    };
-    if !direct {
-        return LabelPosition::Ambiguous;
+/// External BUILD files are loaded on demand and don't participate in the
+/// workspace index. Parse those using the same declaration rules.
+fn target_in_build_file(db: &Database, file_id: FileId, name: &str) -> Option<BuildTargetInfo> {
+    if let Some(build) = targets_in_build_file(db, file_id) {
+        return build.targets.iter().find(|t| t.name == name).cloned();
     }
-    let Some(call) = kw.syntax().ancestors().find_map(ast::CallExpr::cast) else {
-        return LabelPosition::Ambiguous;
-    };
-    if call.syntax().parent().and_then(ast::Module::cast).is_none() {
-        return LabelPosition::Ambiguous;
-    }
-    let Some(ast::Expression::Name(callee)) = call.callee() else {
-        return LabelPosition::Ambiguous;
-    };
-    if matches!(name.text(), "name" | "tags") {
-        return LabelPosition::NonLabel;
-    }
-
-    // A user-defined rule can legally have a string attribute called "data".
-    // Prefer its declared schema to conventions for native and well-known rules.
-    if let Some(func) = pesto_hir::Semantics::new(db).resolve_call_expr(file, &call) {
-        if let Some(label) = func.is_label_attribute(db, name.text()) {
-            return if label {
-                LabelPosition::Label
-            } else {
-                LabelPosition::NonLabel
-            };
-        }
-        if func.is_user_defined() || func.is_rule() || func.is_macro() {
-            return LabelPosition::Ambiguous;
-        }
-    }
-
-    let Some(rule) = callee.name() else {
-        return LabelPosition::Ambiguous;
-    };
-    match (rule.text(), name.text()) {
-        ("alias", "actual")
-        | ("test_suite", "tests")
-        | ("filegroup", "srcs" | "data")
-        | ("genrule", "srcs" | "tools")
-        | (
-            "cc_library" | "cc_binary" | "cc_test",
-            "srcs" | "deps" | "data" | "hdrs" | "textual_hdrs" | "implementation_deps",
-        )
-        | ("py_library" | "py_binary" | "py_test", "srcs" | "deps" | "data" | "main")
-        | (
-            "java_library" | "java_binary" | "java_test",
-            "srcs" | "deps" | "data" | "resources" | "runtime_deps" | "exports" | "plugins",
-        )
-        | (
-            "rust_library" | "rust_binary" | "rust_test" | "rust_proc_macro",
-            "srcs" | "deps" | "data" | "crate" | "crate_root" | "proc_macro_deps",
-        ) => LabelPosition::Label,
-        (_, "args" | "cmd" | "copts" | "linkopts" | "defines" | "features" | "deprecation") => {
-            LabelPosition::NonLabel
-        }
-        _ => LabelPosition::Ambiguous,
-    }
+    let package = db.resolve_build_file(file_id).unwrap_or_default();
+    let mut incomplete = false;
+    parse_targets(db, file_id, &package, &mut incomplete)?
+        .targets
+        .into_iter()
+        .find(|t| t.name == name)
 }
 
 // These labels cannot be replaced by editing the entire string. Refuse an
@@ -507,58 +453,6 @@ fn label_in_build(value: &str, package: &str) -> Option<(String, String)> {
         return Some((package.to_owned(), value.to_owned()));
     }
     parse_workspace_label(value, package)
-}
-
-pub(crate) fn target_at_position(
-    db: &Database,
-    pos: FilePosition,
-) -> Option<(String, String, TextRange)> {
-    let (pkg, name, range) = label_at_position(db, pos)?;
-    // Editing always requires a source declaration. A query-only macro output
-    // can still be selected for a Build, Test or Debug action.
-    let (target, _) = find_target_in_workspace(db, pos.file_id, &pkg, &name)?;
-    (target.rule_kind != "exports_files").then_some((pkg, name, range))
-}
-
-fn label_at_position(
-    db: &Database,
-    FilePosition { file_id, pos }: FilePosition,
-) -> Option<(String, String, TextRange)> {
-    let file = db.get_file(file_id)?;
-    let root = parse(db, file).syntax(db);
-    let token = pick_best_token(root.token_at_offset(pos), |kind| match kind {
-        T![ident] => 2,
-        T!['('] | T![')'] | T!['['] | T![']'] | T!['{'] | T!['}'] => 0,
-        kind if kind.is_trivia_token() => 0,
-        _ => 1,
-    })?;
-    let lit = ast::LiteralExpr::cast(token.parent()?)?;
-    let ast::LiteralKind::String(str_tok) = lit.kind() else {
-        return None;
-    };
-    let (value, offset) = str_tok.value_and_offset()?;
-    let inner_range = inner_string_range(&str_tok, offset);
-    let current_pkg = db.resolve_build_file(file_id)?;
-
-    // Declarations must be the exact name literal of a top-level rule.
-    if file.api_context(db) == APIContext::Build
-        && let Some(bf) = targets_in_build_file(db, file_id)
-        && bf
-            .targets
-            .iter()
-            .any(|t| t.name_range == inner_range && t.rule_kind != "exports_files")
-    {
-        return Some((current_pkg, value.to_string(), inner_range));
-    }
-
-    if file.api_context(db) != APIContext::Build
-        || file.info(db).is_external
-        || label_position(db, file, &lit) != LabelPosition::Label
-    {
-        return None;
-    }
-    let (pkg, name) = label_in_build(&value, &current_pkg)?;
-    Some((pkg, name, inner_range))
 }
 
 #[derive(Clone, Default)]
@@ -621,7 +515,7 @@ impl ReferenceScan {
             self.ambiguous = true;
             return;
         };
-        match label_position(db, file, &lit) {
+        match attributes::classify(db, file, &lit, LabelUse::Edit) {
             LabelPosition::NonLabel => {}
             LabelPosition::Label if file.api_context(db) == APIContext::Build => {
                 self.known.push(reference);
@@ -738,7 +632,10 @@ rust_binary(
         loader.add_files_from_fixture(&analysis.db, &fixture);
 
         let bf = targets_in_build_file(&analysis.db, lib_id).unwrap();
-        assert_eq!(bf.default_visibility, vec!["//visibility:public"]);
+        assert_eq!(
+            bf.default_visibility.labels().unwrap(),
+            ["//visibility:public"]
+        );
         let t = bf.targets.iter().find(|t| t.name == "lib").unwrap();
         assert_eq!(t.rule_kind, "rust_library");
         assert_eq!(t.leading_doc.as_deref(), Some("Core helper library."));
@@ -786,7 +683,7 @@ filegroup(name = "ordinary")
         for target in &bf.targets {
             let visibility = effective_visibility(target, &bf.default_visibility);
             assert_eq!(
-                is_visible_to("pkg", visibility, "tools"),
+                is_visible_to("pkg", visibility.labels().unwrap(), "tools"),
                 target.name == "public.cfg",
                 "{target:?}"
             );

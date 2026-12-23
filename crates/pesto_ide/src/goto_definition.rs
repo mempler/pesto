@@ -17,6 +17,7 @@ use crate::FilePosition;
 use crate::LocationLink;
 use crate::ResolvedPath;
 use crate::TextSize;
+use crate::build_targets;
 use crate::util::pick_best_token;
 
 struct GotoDefinitionHandler<'a> {
@@ -408,162 +409,48 @@ impl<'a> GotoDefinitionHandler<'a> {
         };
         let value = s.value()?;
 
-        if let Some(locs) = self.try_goto_use_extension_or_repo_rule_symbol(&lit, &value) {
-            return Some(locs);
-        }
-
-        if let Some(locs) = self.try_goto_use_repo(&lit) {
-            return Some(locs);
-        }
-
-        if let Some(locs) = self.try_goto_bazel_dep(&lit) {
-            return Some(locs);
-        }
-
-        let resolved_path = self
-            .sema
-            .db
-            .resolve_path(&value, self.file.id(self.sema.db))
-            .ok()??;
-
-        match resolved_path {
-            ResolvedPath::Source { path } => path.try_exists().ok()?.then(|| {
-                vec![LocationLink::External {
-                    origin_selection_range: Some(self.token.text_range()),
-                    target_path: path,
-                }]
-            }),
-            ResolvedPath::BuildTarget {
-                build_file: build_file_id,
-                target,
-                ..
-            } => {
-                let build_file = self.sema.db.get_file(build_file_id)?;
-                let parse = self.sema.parse(build_file).syntax(self.sema.db);
-                let optional_call_expr =
-                    parse
-                        .children()
-                        .filter_map(ast::CallExpr::cast)
-                        .find(|expr| {
-                            expr.arguments()
-                                .into_iter()
-                                .flat_map(|args| args.arguments())
-                                .any(|arg| match arg {
-                                    ast::Argument::Keyword(arg) => {
-                                        arg.name()
-                                            .and_then(|name| name.name())
-                                            .is_some_and(|name| name.text() == "name")
-                                            && arg
-                                                .expr()
-                                                .and_then(|expr| match expr {
-                                                    ast::Expression::Literal(expr) => Some(expr),
-                                                    _ => None,
-                                                })
-                                                .and_then(|expr| match expr.kind() {
-                                                    ast::LiteralKind::String(s) => {
-                                                        s.value().map(|value| *value == target)
-                                                    }
-                                                    _ => None,
-                                                })
-                                                .unwrap_or_default()
-                                    }
-                                    _ => false,
-                                })
-                        });
-                let range = match optional_call_expr {
-                    Some(call_expr) => call_expr.syntax().text_range(),
-                    None => TextRange::new(TextSize::new(0), TextSize::new(0)),
-                };
-
-                Some(vec![LocationLink::Local {
-                    origin_selection_range: Some(self.token.text_range()),
-                    target_range: range,
-                    target_selection_range: range,
-                    target_file_id: build_file_id,
-                }])
+        if let Some(arg) = crate::bzlmod::ModuleArgument::of(&lit) {
+            let locations = if let Some(path) = arg.symbol_source() {
+                self.extension_symbol(&path, &value)
+            } else if arg.is_repo_name() {
+                self.try_goto_use_repo(&lit)
+            } else {
+                arg.module_label(&value)
+                    .and_then(|label| self.module_definition(&label))
+            };
+            if locations.is_some() {
+                return locations;
             }
         }
+
+        let origin_selection_range = Some(lit.syntax().text_range());
+        let link = match build_targets::destination(self.db, self.file, &lit, &value)? {
+            build_targets::Destination::Rule {
+                file_id,
+                call_range,
+                name_range,
+            } => LocationLink::Local {
+                origin_selection_range,
+                target_range: call_range,
+                target_selection_range: name_range,
+                target_file_id: file_id,
+            },
+            build_targets::Destination::Source(path) => {
+                if !path.try_exists().ok()? {
+                    return None;
+                }
+                LocationLink::External {
+                    origin_selection_range,
+                    target_path: path,
+                }
+            }
+        };
+        Some(vec![link])
     }
 
-    fn try_goto_bazel_dep(&self, lit: &ast::LiteralExpr) -> Option<Vec<LocationLink>> {
-        let arg_node = lit.syntax().parent()?;
-        let args = arg_node
-            .parent()
-            .and_then(ast::Arguments::cast)
-            .or_else(|| ast::Arguments::cast(arg_node.clone()))?;
-        let call_expr = args.syntax().parent().and_then(ast::CallExpr::cast)?;
-        let ast::Expression::Name(name_ref) = call_expr.callee()? else {
-            return None;
-        };
-        let callee_name = name_ref.name()?.text().to_string();
-        let is_override = matches!(
-            callee_name.as_str(),
-            "single_version_override"
-                | "multiple_version_override"
-                | "archive_override"
-                | "git_override"
-                | "local_path_override"
-        );
-        if callee_name != "bazel_dep" && !is_override {
-            return None;
-        }
-        let target_kw = if is_override { "module_name" } else { "name" };
-
-        let mut dep_name = None;
-        let mut repo_name = None;
-        let mut is_target_arg = false;
-        let mut positional_idx = 0usize;
-        for arg in args.arguments() {
-            match arg {
-                ast::Argument::Simple(simple) => {
-                    if let Some(expr) = simple.expr()
-                        && positional_idx == 0
-                    {
-                        if let ast::Expression::Literal(l) = &expr
-                            && let ast::LiteralKind::String(s) = l.kind()
-                        {
-                            dep_name = s.value();
-                        }
-                        if expr.syntax() == lit.syntax() {
-                            is_target_arg = true;
-                        }
-                    }
-                    positional_idx += 1;
-                }
-                ast::Argument::Keyword(kw) => {
-                    let kw_name = kw.name()?.name()?;
-                    let expr = kw.expr()?;
-                    if kw_name.text() == target_kw {
-                        if let ast::Expression::Literal(l) = &expr
-                            && let ast::LiteralKind::String(s) = l.kind()
-                        {
-                            dep_name = s.value();
-                        }
-                        if expr.syntax() == lit.syntax() {
-                            is_target_arg = true;
-                        }
-                    } else if !is_override && kw_name.text() == "repo_name" {
-                        if let ast::Expression::Literal(l) = &expr
-                            && let ast::LiteralKind::String(s) = l.kind()
-                        {
-                            repo_name = s.value();
-                        }
-                        if expr.syntax() == lit.syntax() {
-                            is_target_arg = true;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if !is_target_arg {
-            return None;
-        }
-        let repo = repo_name.or(dep_name)?;
-        let label = format!("@{repo}//:MODULE.bazel");
+    fn module_definition(&self, label: &str) -> Option<Vec<LocationLink>> {
         let file_id = self.file.id(self.sema.db);
-        if let Ok(Some(ResolvedPath::Source { path })) = self.sema.db.resolve_path(&label, file_id)
+        if let Ok(Some(ResolvedPath::Source { path })) = self.sema.db.resolve_path(label, file_id)
             && path.try_exists().ok().unwrap_or(false)
         {
             return Some(vec![LocationLink::External {
@@ -571,7 +458,7 @@ impl<'a> GotoDefinitionHandler<'a> {
                 target_path: path,
             }]);
         }
-        let loaded = self.sema.db.load_file(&label, file_id).ok()??;
+        let loaded = self.sema.db.load_file(label, file_id).ok()??;
         let range = TextRange::new(TextSize::new(0), TextSize::new(0));
         Some(vec![LocationLink::Local {
             origin_selection_range: Some(self.token.text_range()),
@@ -621,70 +508,11 @@ impl<'a> GotoDefinitionHandler<'a> {
         None
     }
 
-    fn try_goto_use_extension_or_repo_rule_symbol(
-        &self,
-        lit: &ast::LiteralExpr,
-        symbol_name: &str,
-    ) -> Option<Vec<LocationLink>> {
-        let arg_node = lit.syntax().parent()?;
-        let args = arg_node
-            .parent()
-            .and_then(ast::Arguments::cast)
-            .or_else(|| ast::Arguments::cast(arg_node.clone()))?;
-        let call_expr = args.syntax().parent().and_then(ast::CallExpr::cast)?;
-        let ast::Expression::Name(name_ref) = call_expr.callee()? else {
-            return None;
-        };
-        let callee_name = name_ref.name()?.text().to_string();
-        let (file_kw, sym_kw) = match callee_name.as_str() {
-            "use_extension" => ("extension_bzl_file", "extension_name"),
-            "use_repo_rule" => ("repo_rule_bzl_file", "repo_rule_name"),
-            _ => return None,
-        };
-
-        let mut bzl_path = None;
-        let mut is_symbol_arg = false;
-        let mut positional_idx = 0usize;
-        for arg in args.arguments() {
-            match arg {
-                ast::Argument::Simple(simple) => {
-                    let expr = simple.expr()?;
-                    if positional_idx == 0 {
-                        if let ast::Expression::Literal(l) = &expr
-                            && let ast::LiteralKind::String(s) = l.kind()
-                        {
-                            bzl_path = s.value();
-                        }
-                    } else if positional_idx == 1 && expr.syntax() == lit.syntax() {
-                        is_symbol_arg = true;
-                    }
-                    positional_idx += 1;
-                }
-                ast::Argument::Keyword(kw) => {
-                    let kw_name = kw.name()?.name()?;
-                    let expr = kw.expr()?;
-                    if kw_name.text() == file_kw {
-                        if let ast::Expression::Literal(l) = &expr
-                            && let ast::LiteralKind::String(s) = l.kind()
-                        {
-                            bzl_path = s.value();
-                        }
-                    } else if kw_name.text() == sym_kw && expr.syntax() == lit.syntax() {
-                        is_symbol_arg = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if !is_symbol_arg {
-            return None;
-        }
-        let bzl_path = bzl_path?;
+    fn extension_symbol(&self, bzl_path: &str, symbol_name: &str) -> Option<Vec<LocationLink>> {
         let loaded_file = self
             .sema
             .db
-            .load_file(&bzl_path, self.file.id(self.sema.db))
+            .load_file(bzl_path, self.file.id(self.sema.db))
             .ok()??;
         let (_, def) = self
             .sema
@@ -762,10 +590,13 @@ pub(crate) fn goto_definition(
 #[cfg(test)]
 mod tests {
     use pesto_bazel::APIContext;
+    use pesto_common::FileId;
     use pesto_common::FileInfo;
     use pesto_hir::Fixture;
+    use pesto_syntax::TextSize;
 
     use crate::Analysis;
+    use crate::Change;
     use crate::FilePosition;
     use crate::LocationLink;
 
@@ -811,6 +642,154 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(fixture.selected_ranges, actual);
+    }
+
+    fn add_build(fixture: &mut Fixture, analysis: &mut Analysis, path: &str, text: &str) -> FileId {
+        fixture.add_file_with_options(
+            &mut analysis.db,
+            path,
+            text,
+            FileInfo {
+                api_context: APIContext::Build,
+                is_external: false,
+            },
+        )
+    }
+
+    fn definition_at(analysis: &Analysis, file_id: FileId, literal: &str) -> Vec<LocationLink> {
+        let snapshot = analysis.snapshot();
+        let text = snapshot.file_contents(file_id).unwrap().unwrap();
+        let pos = TextSize::try_from(text.find(literal).unwrap() + 1).unwrap();
+        snapshot
+            .goto_definition(FilePosition { file_id, pos }, false)
+            .unwrap()
+            .unwrap_or_default()
+    }
+
+    fn check_build_link(
+        analysis: &Analysis,
+        from: FileId,
+        literal: &str,
+        to: FileId,
+        raw_name: &str,
+    ) {
+        let links = definition_at(analysis, from, literal);
+        let [
+            LocationLink::Local {
+                origin_selection_range: Some(origin),
+                target_range,
+                target_selection_range,
+                target_file_id,
+            },
+        ] = links.as_slice()
+        else {
+            panic!("expected one local link from {literal}, got {links:?}");
+        };
+        assert_eq!(*target_file_id, to);
+        let snapshot = analysis.snapshot();
+        let source = snapshot.file_contents(from).unwrap().unwrap();
+        let target = snapshot.file_contents(to).unwrap().unwrap();
+        assert_eq!(&source[std::ops::Range::<usize>::from(*origin)], literal);
+        assert_eq!(
+            &target[std::ops::Range::<usize>::from(*target_range)],
+            format!("filegroup(name='{raw_name}')")
+        );
+        assert_eq!(
+            &target[std::ops::Range::<usize>::from(*target_selection_range)],
+            raw_name
+        );
+        assert!(target_range.contains_range(*target_selection_range));
+    }
+
+    #[test]
+    fn build_labels_select_the_exact_target_name_in_the_index() {
+        let (mut analysis, loader) = Analysis::new_for_test();
+        let mut fixture = Fixture::new(&mut analysis.db);
+        let app = add_build(
+            &mut fixture,
+            &mut analysis,
+            "//app:BUILD.bazel",
+            r#"filegroup(name='li\x62')
+filegroup(name='app', srcs=[':lib', 'lib', '//pkg/core:core', '//pkg/core'])
+filegroup(name='selected', srcs=select({'//conditions:default': ["lib"]}))
+filegroup(name='text', tags=[":lib"])
+"#,
+        );
+        let dep = add_build(
+            &mut fixture,
+            &mut analysis,
+            "//pkg/core:BUILD",
+            "filegroup(name='core')",
+        );
+        loader.add_files_from_fixture(&analysis.db, &fixture);
+        for literal in ["':lib'", "'lib'", "\"lib\""] {
+            check_build_link(&analysis, app, literal, app, r"li\x62");
+        }
+        for literal in ["'//pkg/core:core'", "'//pkg/core'"] {
+            check_build_link(&analysis, app, literal, dep, "core");
+        }
+        assert!(definition_at(&analysis, app, "\":lib\"").is_empty());
+    }
+
+    #[test]
+    fn build_labels_follow_unsaved_definitions_in_the_callers_repository() {
+        let (mut analysis, loader) = Analysis::new_for_test();
+        let mut fixture = Fixture::new(&mut analysis.db);
+        add_build(
+            &mut fixture,
+            &mut analysis,
+            "//pkg:BUILD",
+            "filegroup(name='lib')",
+        );
+        let nested = add_build(
+            &mut fixture,
+            &mut analysis,
+            "@@nested//pkg:BUILD",
+            "filegroup(name='other')",
+        );
+        let app = add_build(
+            &mut fixture,
+            &mut analysis,
+            "@@nested//app:BUILD",
+            "filegroup(name='app', srcs=['//pkg:lib'])",
+        );
+        loader.add_files_from_fixture(&analysis.db, &fixture);
+        assert!(definition_at(&analysis, app, "'//pkg:lib'").is_empty());
+
+        let mut change = Change::default();
+        change.update_file(nested, "# unsaved\nfilegroup(name='lib')\n".into());
+        analysis.apply_change(change);
+        check_build_link(&analysis, app, "'//pkg:lib'", nested, "lib");
+
+        let mut change = Change::default();
+        change.update_file(nested, "filegroup(name='other')".into());
+        analysis.apply_change(change);
+        assert!(definition_at(&analysis, app, "'//pkg:lib'").is_empty());
+    }
+
+    #[test]
+    fn build_labels_do_not_redirect_loads_to_targets() {
+        let (mut analysis, loader) = Analysis::new_for_test();
+        let mut fixture = Fixture::new(&mut analysis.db);
+        let module = fixture.add_file(&mut analysis.db, "//pkg:defs.bzl", "symbol = 1");
+        let target = add_build(
+            &mut fixture,
+            &mut analysis,
+            "//pkg:BUILD",
+            "filegroup(name='defs.bzl')",
+        );
+        let app = add_build(
+            &mut fixture,
+            &mut analysis,
+            "//app:BUILD",
+            "load('//pkg:defs.bzl', 'symbol')\nfilegroup(name='app', srcs=[\"//pkg:defs.bzl\"])",
+        );
+        loader.add_files_from_fixture(&analysis.db, &fixture);
+        assert!(matches!(
+            definition_at(&analysis, app, "'//pkg:defs.bzl'").as_slice(),
+            [LocationLink::Local { target_file_id, .. }] if *target_file_id == module
+        ));
+        check_build_link(&analysis, app, "\"//pkg:defs.bzl\"", target, "defs.bzl");
     }
 
     #[test]

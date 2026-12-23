@@ -3,8 +3,6 @@ use std::collections::BTreeMap;
 use pesto_common::Db as _;
 use pesto_common::FileId;
 use pesto_common::parse;
-use pesto_syntax::TextRange;
-use pesto_syntax::TextSize;
 use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstToken;
@@ -15,12 +13,6 @@ use crate::completions::TextEdit;
 
 fn split_label(label: &str) -> Option<(&str, &str)> {
     label.strip_prefix("//")?.split_once(':')
-}
-
-fn inner_string_range(tok: &ast::String, value: &str, offset: u32) -> TextRange {
-    let start = tok.syntax().text_range().start() + TextSize::from(offset);
-    let end = start + TextSize::from(value.len() as u32);
-    TextRange::new(start, end)
 }
 
 fn rewrite_label(
@@ -47,31 +39,6 @@ fn rewrite_label(
     None
 }
 
-fn is_first_arg_of_bzl_load_call(lit: &ast::LiteralExpr) -> bool {
-    let Some(simple) = lit.syntax().parent().and_then(ast::SimpleArgument::cast) else {
-        return false;
-    };
-    let Some(args) = simple.syntax().parent().and_then(ast::Arguments::cast) else {
-        return false;
-    };
-    let Some(first) = args.arguments().next() else {
-        return false;
-    };
-    if first.syntax() != simple.syntax() {
-        return false;
-    }
-    let Some(call) = args.syntax().parent().and_then(ast::CallExpr::cast) else {
-        return false;
-    };
-    let Some(ast::Expression::Name(callee)) = call.callee() else {
-        return false;
-    };
-    matches!(
-        callee.name().as_ref().map(pesto_syntax::SyntaxToken::text),
-        Some("use_extension" | "use_repo_rule" | "include")
-    )
-}
-
 pub(crate) fn will_rename_files(db: &Database, renames: &[(String, String)]) -> FileEdits {
     if renames.is_empty() {
         return Vec::new();
@@ -90,32 +57,28 @@ pub(crate) fn will_rename_files(db: &Database, renames: &[(String, String)]) -> 
             let (pkg, _) = split_label(&label)?;
             Some(pkg.to_string())
         });
+        let module = file.api_context(db) == pesto_bazel::APIContext::Module;
         let root = parse(db, file).syntax(db);
         for node in root.descendants() {
-            let str_tok = if let Some(load_mod) = ast::LoadModule::cast(node.clone()) {
-                load_mod.name().and_then(ast::String::cast)
-            } else if let Some(lit) = ast::LiteralExpr::cast(node) {
-                if is_first_arg_of_bzl_load_call(&lit) {
-                    match lit.kind() {
-                        ast::LiteralKind::String(s) => Some(s),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
+            let token = if let Some(load) = ast::LoadModule::cast(node.clone())
+                && let Some(token) = load.name().and_then(ast::String::cast)
+            {
+                token
+            } else if module
+                && let Some(lit) = ast::LiteralExpr::cast(node)
+                && let ast::LiteralKind::String(token) = lit.kind()
+                && crate::bzlmod::ModuleArgument::of(&lit).is_some_and(|a| a.is_path())
+            {
+                token
             } else {
-                None
-            };
-            let Some(str_tok) = str_tok else {
                 continue;
             };
-            let Some((value, offset)) = str_tok.value_and_offset() else {
+            let Some((value, range)) = token.value_and_range() else {
                 continue;
             };
             let Some(new_label) = rewrite_label(&value, current_pkg.as_deref(), renames) else {
                 continue;
             };
-            let range = inner_string_range(&str_tok, &value, offset);
             let edits = by_file.entry(fid).or_default();
             if !edits.iter().any(|e| e.range == range) {
                 edits.push(TextEdit {
@@ -145,6 +108,97 @@ mod tests {
             out.replace_range(s..e, &edit.new_text);
         }
         out
+    }
+
+    #[test]
+    fn file_move_preserves_delimiters_and_only_rewrites_module_paths() {
+        let (mut analysis, loader) = Analysis::new_for_test();
+        let mut fixture = Fixture::new(&mut analysis.db);
+        let load = r#"load(":o\x6cd.bzl", "symbol")"#;
+        let id = fixture.add_file(&mut analysis.db, "//pkg:defs.bzl", load);
+        let src = r#"include(r':old.bzl')
+use_extension(''':old.bzl''', ':old.bzl')
+use_repo_rule(':old.bzl', 'rule')
+unrelated(":old.bzl")
+"#;
+        let module = fixture.add_file_with_options(
+            &mut analysis.db,
+            "//pkg:tools.MODULE.bazel",
+            src,
+            pesto_common::FileInfo {
+                api_context: pesto_bazel::APIContext::Module,
+                is_external: false,
+            },
+        );
+        loader.add_files_from_fixture(&analysis.db, &fixture);
+        let edits = analysis
+            .snapshot()
+            .will_rename_files(vec![("//pkg:old.bzl".into(), "//pkg:new.bzl".into())])
+            .unwrap();
+        assert_eq!(edits.len(), 2);
+        let for_file = |file| &edits.iter().find(|(fid, _)| *fid == file).unwrap().1;
+        assert_eq!(
+            apply_edits(load, for_file(id)),
+            r#"load(":new.bzl", "symbol")"#
+        );
+        assert_eq!(
+            apply_edits(src, for_file(module)),
+            r#"include(r':new.bzl')
+use_extension(''':new.bzl''', ':old.bzl')
+use_repo_rule(':new.bzl', 'rule')
+unrelated(":old.bzl")
+"#
+        );
+    }
+
+    #[test]
+    fn file_moves_leave_arguments_of_local_functions_alone() {
+        let (mut analysis, loader) = Analysis::new_for_test();
+        let mut fixture = Fixture::new(&mut analysis.db);
+        fixture.add_file(
+            &mut analysis.db,
+            "//pkg:defs.bzl",
+            "def include(label):\n    return label\n\nx = include(label='//pkg:old.bzl')\ny = include(':old.bzl')\n",
+        );
+        loader.add_files_from_fixture(&analysis.db, &fixture);
+        let edits = analysis
+            .snapshot()
+            .will_rename_files(vec![("//pkg:old.bzl".into(), "//pkg:new.bzl".into())])
+            .unwrap();
+        assert!(edits.is_empty());
+    }
+
+    #[test]
+    fn module_file_moves_recognize_keyword_paths_and_ignore_symbol_names() {
+        let (mut analysis, loader) = Analysis::new_for_test();
+        let mut fixture = Fixture::new(&mut analysis.db);
+        let src = "include(label='//pkg:old.bzl')\n\
+                   use_extension(extension_bzl_file='//pkg:old.bzl', extension_name='//pkg:old.bzl')\n\
+                   use_repo_rule(repo_rule_name='//pkg:old.bzl', repo_rule_bzl_file='//pkg:old.bzl')\n\
+                   other(label='//pkg:old.bzl')\n";
+        let id = fixture.add_file_with_options(
+            &mut analysis.db,
+            "//:MODULE.bazel",
+            src,
+            pesto_common::FileInfo {
+                api_context: pesto_bazel::APIContext::Module,
+                is_external: false,
+            },
+        );
+        loader.add_files_from_fixture(&analysis.db, &fixture);
+        let edits = analysis
+            .snapshot()
+            .will_rename_files(vec![("//pkg:old.bzl".into(), "//pkg:new.bzl".into())])
+            .unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].0, id);
+        assert_eq!(
+            apply_edits(src, &edits[0].1),
+            "include(label='//pkg:new.bzl')\n\
+             use_extension(extension_bzl_file='//pkg:new.bzl', extension_name='//pkg:old.bzl')\n\
+             use_repo_rule(repo_rule_name='//pkg:old.bzl', repo_rule_bzl_file='//pkg:new.bzl')\n\
+             other(label='//pkg:old.bzl')\n"
+        );
     }
 
     #[test]

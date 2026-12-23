@@ -51,12 +51,15 @@ fn semantic_tokens_legend() -> SemanticTokensLegend {
             SemanticTokenType::TYPE,
             SemanticTokenType::MACRO,
             SemanticTokenType::NAMESPACE,
+            SemanticTokenType::METHOD,
+            SemanticTokenType::KEYWORD,
         ],
         token_modifiers: vec![
             SemanticTokenModifier::DECLARATION,
             SemanticTokenModifier::READONLY,
             SemanticTokenModifier::DEFAULT_LIBRARY,
             SemanticTokenModifier::DEPRECATED,
+            SemanticTokenModifier::new("bazelRule"),
         ],
     }
 }
@@ -228,5 +231,37 @@ impl ServerCommand {
         io_threads.join()?;
 
         Ok(())
+    }
+}
+
+#[test]
+fn semantic_token_legend_matches_ide_encoding() {
+    use pesto_ide::SemanticTokenType as Kind;
+    use pesto_ide::semantic_token_modifier as modifier;
+    let legend = semantic_tokens_legend();
+    for (kind, name) in [
+        (Kind::Function, "function"),
+        (Kind::Parameter, "parameter"),
+        (Kind::Variable, "variable"),
+        (Kind::Property, "property"),
+        (Kind::Type, "type"),
+        (Kind::Macro, "macro"),
+        (Kind::Namespace, "namespace"),
+        (Kind::Method, "method"),
+        (Kind::Keyword, "keyword"),
+    ] {
+        assert_eq!(legend.token_types[kind as usize].as_str(), name);
+    }
+    for (bit, name) in [
+        (modifier::DECLARATION, "declaration"),
+        (modifier::READONLY, "readonly"),
+        (modifier::DEFAULT_LIBRARY, "defaultLibrary"),
+        (modifier::DEPRECATED, "deprecated"),
+        (modifier::BAZEL_RULE, "bazelRule"),
+    ] {
+        assert_eq!(
+            legend.token_modifiers[bit.trailing_zeros() as usize].as_str(),
+            name
+        );
     }
 }

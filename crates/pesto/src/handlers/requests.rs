@@ -177,6 +177,13 @@ pub(crate) fn find_references(
             params.context.include_declaration,
         )?
         .unwrap_or_default();
+    Ok(Some(lsp_locations(snapshot, locations)?))
+}
+
+fn lsp_locations(
+    snapshot: &ServerSnapshot,
+    locations: Vec<pesto_ide::Location>,
+) -> anyhow::Result<Vec<lsp_types::Location>> {
     let mut resp = Vec::with_capacity(locations.len());
     for location in locations {
         let Some(line_index) = snapshot.analysis_snapshot.line_index(location.file_id)? else {
@@ -191,7 +198,7 @@ pub(crate) fn find_references(
         resp.push(lsp_types::Location { uri, range });
     }
 
-    Ok(Some(resp))
+    Ok(resp)
 }
 
 pub(crate) fn completion(
@@ -815,6 +822,18 @@ pub(crate) fn document_links(
                         DocumentLinkTarget::FileId(id) => {
                             snapshot.document_manager.read().uri(id)?
                         }
+                        DocumentLinkTarget::Position(position) => {
+                            let uri = snapshot.document_manager.read().uri(position.file_id)?;
+                            let index = snapshot
+                                .analysis_snapshot
+                                .line_index(position.file_id)
+                                .ok()??;
+                            let p = convert::lsp_position_from_text_size(position.pos, index)?;
+                            // VS Code file fragments use one-based line and column numbers.
+                            format!("{}#L{},{}", uri.as_str(), p.line + 1, p.character + 1)
+                                .parse()
+                                .ok()?
+                        }
                     };
                     Some(lsp_types::DocumentLink {
                         range: convert::lsp_range_from_text_range(link.range, line_index)?,
@@ -1266,129 +1285,73 @@ pub(crate) fn execute_command(
             };
             let uri: lsp_types::Uri = uri_str.parse()?;
             let path = path_buf_from_url(&uri)?;
-            let locations = find_bazel_rules_for_file(snapshot, &path);
+            let locations = find_bazel_rules_for_file(snapshot, &path)?;
             Ok(Some(serde_json::to_value(locations)?))
         }
         _ => Ok(None),
     }
 }
 
-pub(crate) fn find_bazel_rules_for_file(
+fn find_bazel_rules_for_file(
     snapshot: &ServerSnapshot,
     target_path: &std::path::Path,
-) -> Vec<lsp_types::Location> {
-    use pesto_syntax::ast;
-    use pesto_syntax::ast::AstNode;
-    use pesto_syntax::ast::AstToken;
-
-    let mut same_pkg_candidates = std::collections::HashSet::new();
-    let mut global_candidates = std::collections::HashSet::new();
-
-    let file_name = target_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_string);
-    if let Some(name) = &file_name {
-        same_pkg_candidates.insert(name.clone());
-        same_pkg_candidates.insert(format!(":{name}"));
+) -> anyhow::Result<Vec<lsp_types::Location>> {
+    if !target_path.starts_with(&snapshot.root) {
+        return Ok(Vec::new());
     }
-
-    let mut pkg_build_path: Option<std::path::PathBuf> = None;
-    for ancestor in target_path.ancestors().skip(1) {
-        if let Ok(entries) = std::fs::read_dir(ancestor) {
-            let build_entry = entries.flatten().find(|entry| {
-                entry.file_type().is_ok_and(|ft| ft.is_file())
-                    && entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(pesto_bazel::is_build_file_name)
-            });
-            if let Some(build_entry) = build_entry {
-                pkg_build_path = Some(build_entry.path());
-                if let Ok(rel) = target_path.strip_prefix(ancestor) {
-                    let rel_str = rel
-                        .to_string_lossy()
-                        .replace(std::path::MAIN_SEPARATOR, "/");
-                    same_pkg_candidates.insert(rel_str.clone());
-                    same_pkg_candidates.insert(format!(":{rel_str}"));
-                    if let Ok(Some((ws_root, _))) = pesto_bazel::resolve_workspace(ancestor)
-                        && let Ok(pkg_rel) = ancestor.strip_prefix(&ws_root)
-                    {
-                        let pkg_str = pkg_rel
-                            .to_string_lossy()
-                            .replace(std::path::MAIN_SEPARATOR, "/");
-                        global_candidates.insert(format!("//{pkg_str}:{rel_str}"));
-                    }
-                }
-                break;
-            }
-        }
-    }
-
-    let mut build_files: Vec<(std::path::PathBuf, String, bool)> = Vec::new();
-    let mut seen_paths = std::collections::HashSet::new();
-    let indexed = snapshot.document_manager.read().indexed_build_files();
-    for (_id, path, contents) in indexed {
-        let is_same_pkg = pkg_build_path.as_deref() == Some(path.as_path());
-        if seen_paths.insert(path.clone()) {
-            build_files.push((path, contents, is_same_pkg));
-        }
-    }
-    if let Some(path) = pkg_build_path
-        && seen_paths.insert(path.clone())
-        && let Ok(contents) = std::fs::read_to_string(&path)
+    let root = crate::workspace::root_for(target_path, &snapshot.root);
+    // A BUILD created in the editor can introduce a package boundary before
+    // it reaches disk. Never search above the source's own repository.
+    let open = snapshot.document_manager.read().open_build_files();
+    let owner = target_path
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(&root))
+        .find_map(|dir| {
+            open.iter()
+                .find(|p| p.parent() == Some(dir))
+                .cloned()
+                .or_else(|| crate::document::find_build_file(dir).map(|name| dir.join(name)))
+                .map(|build| (dir, build))
+        });
+    let Some((dir, build)) = owner else {
+        return Ok(Vec::new());
+    };
+    let package = dir
+        .strip_prefix(&root)?
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    let name = target_path
+        .strip_prefix(dir)?
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    let repository = snapshot.loader.repository_for_path(&build, Some(&root));
+    let matches = snapshot
+        .analysis_snapshot
+        .rules_for_file(&repository, &package, &name)?;
+    let mut locations = lsp_locations(snapshot, matches)?;
+    let indexed = {
+        let documents = snapshot.document_manager.read();
+        documents
+            .lookup_by_path_buf(&build)
+            .is_some_and(|id| documents.get(id).is_some())
+    };
+    if !indexed
+        && let Ok(text) = std::fs::read_to_string(&build)
+        && let Some(uri) = convert::url_from_path_buf(&build)
     {
-        build_files.push((path, contents, true));
-    }
-
-    let mut locations = Vec::new();
-    let mut seen_locs = std::collections::HashSet::new();
-
-    for (build_path, contents, is_same_pkg) in build_files {
-        let Some(uri) = convert::url_from_path_buf(build_path.clone()) else {
-            continue;
-        };
-        let parse = pesto_syntax::parse_module(&contents, &mut |_| {});
-        let Some(module) = ast::Module::cast(parse.syntax()) else {
-            continue;
-        };
-        let line_index = pesto_syntax::LineIndex::new(&contents);
-        for stmt in module.statements() {
-            let ast::Statement::Expr(ast::Expression::Call(call)) = stmt else {
-                continue;
-            };
-            let Some(args) = call.arguments() else {
-                continue;
-            };
-            let matches_ref = args
-                .syntax()
-                .descendants_with_tokens()
-                .filter_map(pesto_syntax::SyntaxElement::into_token)
-                .filter_map(ast::String::cast)
-                .filter_map(|s| s.value())
-                .any(|val| {
-                    let s = val.as_ref();
-                    global_candidates.contains(s)
-                        || (is_same_pkg && same_pkg_candidates.contains(s))
+        let lines = pesto_syntax::LineIndex::new(&text);
+        for span in pesto_ide::AnalysisSnapshot::unindexed_file_rule_ranges(&text, &package, &name)
+        {
+            if let Some(range) = convert::lsp_range_from_text_range(span, &lines) {
+                locations.push(lsp_types::Location {
+                    uri: uri.clone(),
+                    range,
                 });
-            if matches_ref {
-                let target_range = call
-                    .callee()
-                    .map_or_else(|| call.syntax().text_range(), |c| c.syntax().text_range());
-                if let Some(range) = convert::lsp_range_from_text_range(target_range, &line_index) {
-                    let key = (build_path.clone(), range.start.line, range.start.character);
-                    if seen_locs.insert(key) {
-                        locations.push(lsp_types::Location {
-                            uri: uri.clone(),
-                            range,
-                        });
-                    }
-                }
             }
         }
     }
-
-    locations
+    Ok(locations)
 }
 
 fn to_markup_doc(doc: String) -> lsp_types::Documentation {

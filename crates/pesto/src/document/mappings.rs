@@ -41,6 +41,7 @@ pub(super) struct NestedWorkspace {
     pub(super) external_output_base: PathBuf,
     pub(super) bzlmod_enabled: bool,
     pub(super) mapping: RepoMap,
+    mapping_failed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -54,8 +55,11 @@ pub(super) struct Cache {
     mode: Mode,
     // A loader belongs to one workspace. A change to its output base or
     // configuration starts a new generation even if the root path is unchanged.
-    generation: u64,
+    pub(super) generation: u64,
     ready: FxHashMap<Key, Entry>,
+    // Keep failed lookups separate from valid empty mappings. A failed
+    // prefetch stays speculative until an importer actually requests it.
+    failed: FxHashSet<Key>,
     outstanding: FxHashSet<Key>,
     speculative: FxHashSet<Key>,
     prefetched: bool,
@@ -75,6 +79,7 @@ impl Cache {
     pub(super) fn invalidate(&mut self) {
         self.generation += 1;
         self.ready.clear();
+        self.failed.clear();
         self.pending.clear();
         self.speculative.clear();
         self.prefetched = false;
@@ -106,7 +111,7 @@ pub(crate) struct MappingJob {
 #[derive(Debug)]
 pub(crate) struct MappingBatch {
     generation: u64,
-    entries: Vec<(Key, Entry)>,
+    entries: Vec<(Key, Entry, bool)>,
 }
 
 impl MappingJob {
@@ -133,13 +138,19 @@ impl MappingJob {
             .keys
             .into_iter()
             .map(|key| {
-                let entry = match &key {
-                    // A failed lookup is negative-cached until configuration
-                    // invalidation, otherwise every reanalysis would queue it again.
-                    Key::Repo(repo) => Entry::Repo(Arc::new(maps.remove(repo).unwrap_or_default())),
-                    Key::Nested(root) => Entry::Nested(read_nested(self.client.as_ref(), root)),
+                let (entry, failed) = match &key {
+                    Key::Repo(repo) => {
+                        let map = maps.remove(repo);
+                        let failed = map.is_none();
+                        (Entry::Repo(Arc::new(map.unwrap_or_default())), failed)
+                    }
+                    Key::Nested(root) => {
+                        let nested = read_nested(self.client.as_ref(), root);
+                        let failed = nested.as_ref().is_none_or(|ws| ws.mapping_failed);
+                        (Entry::Nested(nested), failed)
+                    }
                 };
-                (key, entry)
+                (key, entry, failed)
             })
             .collect();
         MappingBatch {
@@ -162,26 +173,55 @@ fn read_nested(client: &dyn BazelClient, root: &Path) -> Option<Arc<NestedWorksp
         .ok()?;
     let bzlmod_enabled = crate::bazel::is_bzlmod_enabled(&info.release, &info.starlark_semantics);
     let mapping = if bzlmod_enabled {
-        nested.dump_repo_mapping("").unwrap_or_else(|err| {
-            log::warn!(
-                "Failed to load repository mapping for {}: {err}",
-                root.display()
-            );
-            HashMap::new()
-        })
+        nested
+            .dump_repo_mapping("")
+            .inspect_err(|err| {
+                log::warn!(
+                    "Failed to load repository mapping for {}: {err}",
+                    root.display()
+                );
+            })
+            .ok()
     } else {
-        HashMap::new()
+        Some(HashMap::new())
     };
     Some(Arc::new(NestedWorkspace {
         workspace: info.workspace,
         workspace_name: info.workspace_name,
         external_output_base: info.output_base.join("external"),
         bzlmod_enabled,
-        mapping,
+        mapping_failed: mapping.is_none(),
+        mapping: mapping.unwrap_or_default(),
     }))
 }
 
 impl DefaultFileLoader {
+    pub(crate) fn has_mapping_failures(&self) -> bool {
+        let cache = self.mappings.lock();
+        cache
+            .failed
+            .iter()
+            .any(|key| !cache.speculative.contains(key))
+    }
+
+    pub(crate) fn retry_failed_mappings(&self) {
+        let mut cache = self.mappings.lock();
+        for key in cache.failed.clone() {
+            if cache.outstanding.contains(&key) {
+                continue;
+            }
+            cache.ready.remove(&key);
+            if cache.speculative.remove(&key) || cache.outstanding.len() >= MAX_OUTSTANDING {
+                // Retry these lazily on the next read, keeping admission bounded.
+                cache.failed.remove(&key);
+            } else {
+                cache.outstanding.insert(key.clone());
+                cache.pending.push_front(key);
+            }
+        }
+        cache.schedule(self);
+    }
+
     pub(crate) fn enable_background_mappings(&self, local_only: bool) {
         let mut cache = self.mappings.lock();
         let mode = if local_only {
@@ -228,8 +268,13 @@ impl DefaultFileLoader {
 
     fn lookup(&self, key: Key) -> Option<Entry> {
         let mut cache = self.mappings.lock();
-        if let Some(entry) = cache.ready.get(&key) {
-            return Some(entry.clone());
+        if let Some(entry) = cache.ready.get(&key).cloned() {
+            if cache.speculative.remove(&key) {
+                let _ = self
+                    .fetch_repo_sender
+                    .send(Task::MappingFailed(cache.generation));
+            }
+            return Some(entry);
         }
         match cache.mode {
             Mode::LocalOnly => None,
@@ -309,8 +354,14 @@ impl DefaultFileLoader {
         cache.active = false;
         let mut needed = false;
         if batch.generation == cache.generation {
-            for (key, entry) in batch.entries {
-                needed |= !cache.speculative.remove(&key);
+            for (key, entry, failed) in batch.entries {
+                needed |= !cache.speculative.contains(&key);
+                if failed {
+                    cache.failed.insert(key.clone());
+                } else {
+                    cache.failed.remove(&key);
+                    cache.speculative.remove(&key);
+                }
                 cache.outstanding.remove(&key);
                 cache.ready.insert(key, entry);
             }

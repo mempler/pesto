@@ -5,17 +5,19 @@ use pesto_common::FileId;
 use pesto_common::ResolvedPath;
 use pesto_common::parse;
 use pesto_syntax::TextRange;
-use pesto_syntax::TextSize;
 use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
 use pesto_syntax::ast::AstToken;
 
 use crate::Database;
+use crate::FilePosition;
+use crate::build_targets;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DocumentLinkTarget {
     Path(PathBuf),
     FileId(FileId),
+    Position(FilePosition),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,99 +25,6 @@ pub struct DocumentLink {
     pub range: TextRange,
     pub target: DocumentLinkTarget,
     pub tooltip: Option<String>,
-}
-
-fn inner_string_range(tok: &ast::String, value: &str, offset: u32) -> TextRange {
-    let start = tok.syntax().text_range().start() + TextSize::from(offset);
-    let end = start + TextSize::from(value.len() as u32);
-    TextRange::new(start, end)
-}
-
-fn is_first_arg_of_path_call(lit: &ast::LiteralExpr) -> bool {
-    let Some(simple) = lit.syntax().parent().and_then(ast::SimpleArgument::cast) else {
-        return false;
-    };
-    let Some(args) = simple.syntax().parent().and_then(ast::Arguments::cast) else {
-        return false;
-    };
-    let Some(first_arg) = args.arguments().next() else {
-        return false;
-    };
-    if first_arg.syntax() != simple.syntax() {
-        return false;
-    }
-    let Some(call) = args.syntax().parent().and_then(ast::CallExpr::cast) else {
-        return false;
-    };
-    let Some(ast::Expression::Name(name_ref)) = call.callee() else {
-        return false;
-    };
-    matches!(
-        name_ref
-            .name()
-            .as_ref()
-            .map(pesto_syntax::SyntaxToken::text),
-        Some("include" | "use_extension" | "use_repo_rule")
-    )
-}
-
-fn bazel_dep_repo_label(lit: &ast::LiteralExpr) -> Option<String> {
-    let arg_node = lit.syntax().parent()?;
-    let args = arg_node
-        .parent()
-        .and_then(ast::Arguments::cast)
-        .or_else(|| ast::Arguments::cast(arg_node))?;
-    let call = args.syntax().parent().and_then(ast::CallExpr::cast)?;
-    let ast::Expression::Name(name_ref) = call.callee()? else {
-        return None;
-    };
-    if name_ref.name()?.text() != "bazel_dep" {
-        return None;
-    }
-
-    let mut dep_name = None;
-    let mut repo_name = None;
-    let mut is_name_arg = false;
-    let mut positional_idx = 0usize;
-    for arg in args.arguments() {
-        match arg {
-            ast::Argument::Simple(simple) => {
-                if positional_idx == 0
-                    && let Some(ast::Expression::Literal(l)) = simple.expr()
-                {
-                    if let ast::LiteralKind::String(s) = l.kind() {
-                        dep_name = s.value();
-                    }
-                    if l.syntax() == lit.syntax() {
-                        is_name_arg = true;
-                    }
-                }
-                positional_idx += 1;
-            }
-            ast::Argument::Keyword(kw) => {
-                let kw_name = kw.name()?.name()?;
-                if let Some(ast::Expression::Literal(l)) = kw.expr()
-                    && let ast::LiteralKind::String(s) = l.kind()
-                {
-                    if kw_name.text() == "name" {
-                        dep_name = s.value();
-                        if l.syntax() == lit.syntax() {
-                            is_name_arg = true;
-                        }
-                    } else if kw_name.text() == "repo_name" {
-                        repo_name = s.value();
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if !is_name_arg {
-        return None;
-    }
-    let repo = repo_name.or(dep_name)?;
-    Some(format!("@{repo}//:MODULE.bazel"))
 }
 
 fn is_bazel_label(s: &str) -> bool {
@@ -135,54 +44,59 @@ pub(crate) fn document_links(db: &Database, file_id: FileId) -> Option<Vec<Docum
     let root = parse.syntax(db);
     let mut links = Vec::new();
 
-    let try_make_link = |str_tok: &ast::String, force: bool| -> Option<DocumentLink> {
-        let (value, offset) = str_tok.value_and_offset()?;
-        if !force && !is_bazel_label(&value) {
-            return None;
-        }
-        let resolved = db.resolve_path(&value, file_id).ok()??;
-        let target = match resolved {
+    let resolve = |value: &str| {
+        Some(match db.resolve_path(value, file_id).ok()?? {
             ResolvedPath::Source { path } => DocumentLinkTarget::Path(path),
             ResolvedPath::BuildTarget { build_file, .. } => DocumentLinkTarget::FileId(build_file),
-        };
-        Some(DocumentLink {
-            range: inner_string_range(str_tok, &value, offset),
-            target,
-            tooltip: Some(value.to_string()),
         })
     };
 
     for node in root.descendants() {
-        if let Some(load_module) = ast::LoadModule::cast(node.clone()) {
-            if let Some(name_tok) = load_module.name().and_then(ast::String::cast)
-                && let Some(link) = try_make_link(&name_tok, true)
-            {
-                links.push(link);
-            }
-        } else if let Some(lit) = ast::LiteralExpr::cast(node)
-            && let ast::LiteralKind::String(str_tok) = lit.kind()
+        let (token, lit) = if let Some(load) = ast::LoadModule::cast(node.clone())
+            && let Some(token) = load.name().and_then(ast::String::cast)
         {
-            if let Some(label) = bazel_dep_repo_label(&lit)
-                && let Ok(Some(resolved)) = db.resolve_path(&label, file_id)
-                && let Some((value, offset)) = str_tok.value_and_offset()
-            {
-                let target = match resolved {
-                    ResolvedPath::Source { path } => DocumentLinkTarget::Path(path),
-                    ResolvedPath::BuildTarget { build_file, .. } => {
-                        DocumentLinkTarget::FileId(build_file)
-                    }
-                };
-                links.push(DocumentLink {
-                    range: inner_string_range(&str_tok, &value, offset),
-                    target,
-                    tooltip: Some(label),
-                });
+            (token, None)
+        } else if let Some(lit) = ast::LiteralExpr::cast(node)
+            && let ast::LiteralKind::String(token) = lit.kind()
+        {
+            (token, Some(lit))
+        } else {
+            continue;
+        };
+        let Some((value, range)) = token.value_and_range() else {
+            continue;
+        };
+        let arg = lit.as_ref().and_then(crate::bzlmod::ModuleArgument::of);
+        let (target, tooltip) = if let Some(label) =
+            arg.as_ref().and_then(|a| a.module_label(&value))
+        {
+            (resolve(&label), label)
+        } else if let Some(lit) = lit {
+            if !is_bazel_label(&value) && !arg.is_some_and(|a| a.is_path()) {
                 continue;
             }
-            let is_call_path = is_first_arg_of_path_call(&lit);
-            if let Some(link) = try_make_link(&str_tok, is_call_path) {
-                links.push(link);
-            }
+            let target = match build_targets::destination(db, file, &lit, &value) {
+                Some(build_targets::Destination::Rule {
+                    file_id,
+                    name_range,
+                    ..
+                }) => DocumentLinkTarget::Position(FilePosition {
+                    file_id,
+                    pos: name_range.start(),
+                }),
+                Some(build_targets::Destination::Source(path)) => DocumentLinkTarget::Path(path),
+                None => continue,
+            };
+            (Some(target), value.into_string())
+        } else {
+            (resolve(&value), value.into_string())
+        };
+        if let Some(target) = target {
+            links.push(DocumentLink {
+                range,
+                target,
+                tooltip: Some(tooltip),
+            });
         }
     }
 
@@ -220,6 +134,35 @@ plain = "not_a_label"
         for link in links {
             assert_eq!(link.tooltip.as_deref(), Some("//:defs.bzl"));
             assert!(matches!(link.target, DocumentLinkTarget::Path(_)));
+        }
+    }
+
+    #[test]
+    fn module_name_links_share_definition_destinations() {
+        use crate::FilePosition;
+        use crate::LocationLink;
+        let (mut analysis, loader) = Analysis::new_for_test();
+        let mut fixture = Fixture::new(&mut analysis.db);
+        let repo = "@chosen//:MODULE.bazel";
+        let target = fixture.add_file(&mut analysis.db, repo, "module(name='chosen')\n");
+        let src = "bazel_dep(name='original', repo_name='chosen', version='1.0')\n\
+                   single_version_override(module_name='chosen', version='2.0')\n";
+        let file_id = fixture.add_file(&mut analysis.db, "MODULE.bazel", src);
+        loader.add_files_from_fixture(&analysis.db, &fixture);
+        let snapshot = analysis.snapshot();
+        let links = snapshot.document_links(file_id).unwrap().unwrap();
+        assert_eq!(links.len(), 2, "{links:?}");
+        for (link, name) in links.iter().zip(["original", "chosen"]) {
+            assert_eq!(&src[link.range], name);
+            assert_eq!(link.tooltip.as_deref(), Some(repo));
+            let pos = FilePosition {
+                file_id,
+                pos: link.range.start(),
+            };
+            let defs = snapshot.goto_definition(pos, false).unwrap().unwrap();
+            assert!(
+                matches!(defs.as_slice(), [LocationLink::Local {target_file_id, ..}] if *target_file_id == target)
+            );
         }
     }
 

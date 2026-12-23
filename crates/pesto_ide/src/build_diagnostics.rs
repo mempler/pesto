@@ -131,7 +131,8 @@ pub(crate) fn build_diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnosti
                         &target_pkg,
                         &target_name,
                     )
-                    && !build_targets::is_visible_to(&target_pkg, &vis, &current_pkg)
+                    && let Some(labels) = vis.labels()
+                    && !build_targets::is_visible_to(&target_pkg, labels, &current_pkg)
                 {
                     diags.push(Diagnostic {
                                         message: format!(
@@ -202,8 +203,12 @@ rust_binary(
             &mut analysis.db,
             "//secret:BUILD.bazel",
             r#"
+package(default_visibility = TEAM)
 rust_library(name = "priv", visibility = ["//visibility:private"])
 rust_library(name = "pub", visibility = ["//visibility:public"])
+rust_library(name = "computed", visibility = TEAM)
+rust_library(name = "inherited")
+exports_files(["asset"], visibility = TEAM)
 "#,
             FileInfo {
                 api_context: APIContext::Build,
@@ -216,7 +221,7 @@ rust_library(name = "pub", visibility = ["//visibility:public"])
             r#"
 rust_binary(
     name = "app",
-    deps = ["//secret:priv", "//secret:pub"],
+    deps = ["//secret:priv", "//secret:pub", "//secret:computed", "//secret:inherited", "//secret:asset"],
 )
 "#,
             FileInfo {
@@ -230,5 +235,13 @@ rust_binary(
             d.message == "Target \"//secret:priv\" is not visible from package \"//app\""
         }));
         assert!(!diags.iter().any(|d| d.message.contains("//secret:pub")));
+        for name in ["computed", "inherited", "asset"] {
+            assert!(
+                !diags
+                    .iter()
+                    .any(|d| d.message.contains(&format!("//secret:{name}"))),
+                "unknown visibility of {name} must not be reported as private"
+            );
+        }
     }
 }

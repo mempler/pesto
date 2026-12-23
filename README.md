@@ -124,7 +124,9 @@ Subcommands:
 
 ### Workspace startup and offline analysis
 
-Local navigation starts while Bazel loads. The language server reports the workspace path and Bazel state in the client log. Save a workspace configuration file such as `MODULE.bazel` to retry failed initialization.
+Local navigation starts while Bazel loads. The language server reports the workspace path and Bazel state in the client log. Changes to `.bazelversion`, `.bazeliskrc` or Bazel rc files reload the workspace configuration while preserving open drafts.
+
+After a repository fetch or mapping lookup fails, Pesto reports partial coverage. Once the dependency is available, choose **Retry Bazel** in the VS Code language status menu. The server retries failed requests and rechecks open files. With automatic fetching disabled, populate the repository first. Retry respects that setting.
 
 Use `pesto server --local_only`, `pesto check --local_only .` or the VS Code setting `pesto.localOnly` to analyze local sources without starting Bazel or contacting registries. Expect limited external definitions, rule information and completions. Local Buildifier, explicit Bazel tasks and debugging are separate.
 
@@ -144,16 +146,21 @@ Other LSP clients can opt in with `initializationOptions.workspaceIndex = true`.
 | `pesto/targets` | Omit `package` to list packages. Use an empty string for the root package or `*` to search across packages. Optional fields are `repository`, `search`, zero-based `offset` and `limit` (default 100, maximum 500). Compare the returned revision before combining pages. |
 | `pesto/targetAtCursor`, `pesto/resolveLabel`, `pesto/inferredType` | Send standard text document position parameters to inspect a target, explain label resolution or read an inferred type. |
 | `pesto/explainType` | Send text document position parameters when `capabilities.experimental.pestoTypeExplanation` is true. Returns `inferredType`, `evidence`, optional `declaration` and `unknownReason`, or `null` when there is no expression. |
-| `pesto/retryWorkspace` | Send `{}` to retry a failed Bazel startup or target query. |
+| `pesto/retryWorkspace` | Send `{}` to retry failed startup, target queries, repository fetches or mapping lookups. Monitor `pesto/workspaceChanged` for the result. |
 
 ### `pesto check` Example
 
-`pesto check` automatically fetches missing external repositories (disable with `--no_fetch`), accepts `--bazel_path <PATH>` and `--disable_code_flow_analysis`, and checks files across nested local repositories:
+`pesto check` requires at least one path. Omitting all paths exits with status 2 before Bazel starts. Use `.` to check the current directory and nested local repositories. Pesto fetches missing external repositories automatically unless you pass `--no_fetch`.
 
 ```sh
 pesto check .
 ```
 
+If an automatic fetch fails, Pesto warns once per repository that analysis may be incomplete.
+Warnings alone leave the exit status at 0. Analysis errors still exit with status 1.
+With `--no_fetch` or `--local_only`, unresolved imports can still produce warnings.
+
+Use `--bazel_path <PATH>` to select the Bazel executable or `--disable_code_flow_analysis` to turn off flow analysis.
 Use `pesto check --output_base "/path/to/bazel cache" .` to select a Bazel output base.
 You can also pass it through `--bazel_startup_arg`. Supplying both forms together
 is an error. With `--local_only`, Pesto skips Bazel and ignores its startup options.
@@ -219,7 +226,7 @@ pnpm --dir editors/code run compile
 
 For interactive extension debugging in VS Code, run `Run and Debug > Run Extension (Debug Build)`.
 
-See the [inference design notes](crates/pesto_hir/INFERENCE.md) for cache ownership, invalidation, cycle handling and verification.
+See the [IDE development guide](crates/pesto_ide/README.md) for completions, navigation and edits, and the [inference design notes](crates/pesto_hir/INFERENCE.md) for caching, invalidation and cycle handling.
 
 ### Repository Layout
 
@@ -238,6 +245,7 @@ See the [inference design notes](crates/pesto_hir/INFERENCE.md) for cache owners
 
 ## Known Limitations
 
+- If an expression or type exceeds the parser's nesting limit, Pesto reports a diagnostic and resumes at a recovery point. Split the expression into smaller assignments or simplify the type to restore full analysis.
 - Brand-new, experimental, or custom Bazel APIs that are not yet present in the bundled `builtin.pb` can be supplemented with `--stub_paths`.
 
 ## License

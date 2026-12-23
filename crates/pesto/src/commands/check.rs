@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
@@ -33,7 +34,8 @@ use crate::workspace;
 
 #[derive(Args, Default)]
 pub(crate) struct CheckCommand {
-    /// Paths to typecheck.
+    /// Paths to typecheck. Use `.` for the current directory.
+    #[clap(required = true)]
     pub(crate) paths: Vec<String>,
 
     /// Path to the Bazel binary.
@@ -147,6 +149,11 @@ impl CheckCommand {
 struct FileMetadata {
     path: PathBuf,
     contents: String,
+}
+
+struct CheckReport {
+    diagnostics: Vec<(FileId, Vec<Diagnostic>)>,
+    failed_fetches: BTreeSet<String>,
 }
 
 struct Checker {
@@ -295,9 +302,12 @@ impl Checker {
     }
 
     // Only discard a pass if fetching dependencies invalidated its results.
-    fn collect_diagnostics(&mut self) -> anyhow::Result<Vec<(FileId, Vec<Diagnostic>)>> {
+    fn collect_diagnostics(&mut self) -> anyhow::Result<CheckReport> {
         const MAX_PREFETCH_PASSES: usize = 4;
-        let mut fetched_repos = HashSet::new();
+        // A failed attempt also counts. Reanalysis must not retry the same
+        // repository each time a file imports it.
+        let mut attempted = HashSet::new();
+        let mut failed_fetches = BTreeSet::new();
         let mut files = self.files.keys().copied().collect::<Vec<_>>();
         files.sort_unstable();
         let mut remaining = if self.no_fetch {
@@ -305,7 +315,7 @@ impl Checker {
         } else {
             MAX_PREFETCH_PASSES
         };
-        loop {
+        let diagnostics = loop {
             let snapshot = self.analysis.snapshot();
             let mut diagnostics = Vec::with_capacity(files.len());
             for &file_id in &files {
@@ -313,39 +323,58 @@ impl Checker {
             }
             drop(snapshot);
             if remaining == 0 {
-                return Ok(diagnostics);
+                break diagnostics;
             }
 
             let mut to_fetch = Vec::new();
             while let Ok(task) = self.fetch_repo_receiver.try_recv() {
                 if let Task::FetchExternalRepoRequest(req) = task
-                    && fetched_repos.insert(req.repo.clone())
+                    && attempted.insert(req.repo.clone())
                 {
                     to_fetch.push(req.repo);
                 }
             }
             if to_fetch.is_empty() {
-                return Ok(diagnostics);
+                break diagnostics;
             }
             remaining -= 1;
             if self.bzlmod_enabled {
-                let _ = self.bazel_client.fetch_repos(&to_fetch);
+                failed_fetches.extend(self.bazel_client.fetch_repos(&to_fetch));
             } else {
-                for repo in &to_fetch {
-                    let _ = self.bazel_client.null_query_external_repo_targets(repo);
+                for repo in to_fetch {
+                    if self
+                        .bazel_client
+                        .null_query_external_repo_targets(&repo)
+                        .is_err()
+                    {
+                        failed_fetches.insert(repo);
+                    }
                 }
             }
             self.loader.clear_load_cache();
             self.analysis.invalidate_type_inference();
-        }
+        };
+        Ok(CheckReport {
+            diagnostics,
+            failed_fetches,
+        })
     }
 
     fn report_diagnostics(&mut self) -> anyhow::Result<()> {
-        let diagnostics = self.collect_diagnostics()?;
+        let report = self.collect_diagnostics()?;
         log::debug!("inference {}", self.analysis.inference_stats());
         let mut num_errors = 0;
-        let mut num_warnings = 0;
+        let mut num_warnings = report.failed_fetches.len();
         let mut num_infos = 0;
+
+        for repo in report.failed_fetches {
+            anstream::print!(
+                "{}\n\n",
+                Renderer::styled().render(&[Group::with_title(Level::WARNING.primary_title(
+                    format!("Failed to fetch @@{repo}. Analysis may be incomplete.")
+                ))])
+            );
+        }
 
         let mut ignored_files = self.ignored_files.iter().collect::<Vec<_>>();
         ignored_files.sort();
@@ -360,7 +389,7 @@ impl Checker {
             num_warnings += 1;
         }
 
-        for (file_id, diagnostics) in diagnostics {
+        for (file_id, diagnostics) in report.diagnostics {
             Self::report_diagnostics_for_file(
                 &diagnostics,
                 &self.files[&file_id],

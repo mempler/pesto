@@ -332,6 +332,53 @@ fn inferred_type_returns_plain_type_at_usage() {
 }
 
 #[test]
+fn target_actions_follow_select_values_without_allowing_a_partial_rename() {
+    let (mut analysis, loader) = Analysis::new_for_test();
+    let mut fixture = Fixture::new(&mut analysis.db);
+    add_build(
+        &mut fixture,
+        &mut analysis,
+        "//lib:BUILD",
+        "filegroup(name='input')",
+    );
+    let id = add_build(
+        &mut fixture,
+        &mut analysis,
+        "//app:BUILD",
+        "filegroup(name='app', srcs=select({'//conditions:default': ['//lib:in$0put']}))",
+    );
+    loader.add_files_from_fixture(&analysis.db, &fixture);
+    let pos = FilePosition {
+        file_id: id,
+        pos: fixture.cursor_pos.unwrap().1,
+    };
+    let snapshot = analysis.snapshot();
+    let target = snapshot.target_at_cursor(pos).unwrap().unwrap();
+    assert_eq!(target.name, "input");
+    assert!(snapshot.prepare_rename(pos).unwrap().is_none());
+    assert!(snapshot.rename(pos, "renamed").unwrap().unwrap().is_none());
+}
+
+#[test]
+fn target_actions_follow_joined_inputs_but_ignore_glob_patterns() {
+    let (mut analysis, loader) = Analysis::new_for_test();
+    let mut fixture = Fixture::new(&mut analysis.db);
+    let src = "filegroup(name='input')\nfilegroup(name='app', srcs=glob(['input']) + [':input'])";
+    let file_id = add_build(&mut fixture, &mut analysis, "//app:BUILD", src);
+    loader.add_files_from_fixture(&analysis.db, &fixture);
+    let snapshot = analysis.snapshot();
+    for (needle, expected) in [(":input", "input"), ("['input']", "app")] {
+        let pos = FilePosition {
+            file_id,
+            pos: (src.find(needle).unwrap() as u32 + 2).into(),
+        };
+        let target = snapshot.target_at_cursor(pos).unwrap().unwrap();
+        assert_eq!(target.name, expected, "{needle}");
+        assert!(snapshot.prepare_rename(pos).unwrap().is_none());
+    }
+}
+
+#[test]
 fn label_at_cursor_can_select_query_only_outputs_without_authorizing_rename() {
     let (mut analysis, loader) = Analysis::new_for_test();
     let mut fixture = Fixture::new(&mut analysis.db);

@@ -322,46 +322,88 @@ pub(crate) fn hover(db: &Database, FilePosition { file_id, pos }: FilePosition) 
         {
             return Some(hover);
         }
-        let value = str_tok.value()?;
-        let current_pkg = db.resolve_build_file(file_id).unwrap_or_default();
-        let (pkg, target_name) = build_targets::parse_workspace_label(&value, &current_pkg)?;
         let (target, visibility) =
-            build_targets::find_target_in_workspace(db, file_id, &pkg, &target_name)?;
-        let mut text = format!(
-            "```python\n(target) //{}:{}\n{}(name = \"{}\")\n```\n",
-            pkg, target.name, target.rule_kind, target.name
-        );
-        let mut has_meta = false;
-        if !visibility.is_empty() {
-            append_body_separator(&mut text);
-            has_meta = true;
-            let vis_str = visibility
-                .iter()
-                .map(|v| format!("`{v}`"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            writeln!(text, "- **Visibility**: {vis_str}").ok()?;
-        }
-        let mut stats = Vec::new();
-        if let Some(srcs) = target.srcs_count {
-            stats.push(format!("Sources: {srcs}"));
-        }
-        if let Some(deps) = target.deps_count {
-            stats.push(format!("Dependencies: {deps}"));
-        }
-        if !stats.is_empty() {
-            if !has_meta {
-                append_body_separator(&mut text);
-            }
-            writeln!(text, "- {}", stats.join(" · ")).ok()?;
-        }
-        if let Some(doc) = target.leading_doc {
-            append_doc_section(&mut text, &doc);
-        }
-        return Some(make_hover(text, str_tok.syntax().text_range()));
+            build_targets::target_for_literal(db, file, &lit, &str_tok.value()?)?;
+        return Some(make_hover(
+            format_target_hover(db, &target, visibility.labels().unwrap_or_default()),
+            str_tok.syntax().text_range(),
+        ));
     }
 
     None
+}
+
+fn format_target_hover(
+    db: &Database,
+    target: &build_targets::BuildTargetInfo,
+    visibility: &[String],
+) -> String {
+    let package = &target.package;
+    let name = &target.name;
+    let mut text = format!("```python\n(target) //{package}:{name}\n");
+    if target.rule_kind == "exports_files" {
+        let _ = writeln!(text, "exports_files([{name:?}])");
+    } else {
+        let _ = writeln!(text, "{}(name = {name:?})", target.rule_kind);
+    }
+    text.push_str("```\n");
+
+    if let Some(doc) = &target.leading_doc {
+        append_doc_section(&mut text, doc);
+    }
+    let mut details = String::new();
+    // Use the interned file path and current editor text. Resolving a label
+    // or reading the file here could touch disk on every mouse movement.
+    if let Some(path) = db.loader.file_path(target.file_id)
+        && let Some(file) = path.file_name().and_then(std::ffi::OsStr::to_str)
+        && let Some(index) = crate::line_index::line_index(db, target.file_id)
+    {
+        // Virtual loaders can return the BUILD label instead of a disk path.
+        let file = file.rsplit(':').next().unwrap_or(file);
+        let slash = if package.is_empty() { "" } else { "/" };
+        let line = index.line_col(target.name_range.start()).line + 1;
+        let _ = writeln!(details, "- **Defined in** `{package}{slash}{file}:{line}`");
+    }
+    if !visibility.is_empty() {
+        details.push_str("- **Visibility** ");
+        for (i, label) in visibility.iter().take(MAX_STRUCTURED_ITEMS).enumerate() {
+            if i > 0 {
+                details.push_str(", ");
+            }
+            let _ = write!(details, "`{label}`");
+        }
+        if visibility.len() > MAX_STRUCTURED_ITEMS {
+            let _ = write!(
+                details,
+                " _+{} more_",
+                visibility.len() - MAX_STRUCTURED_ITEMS
+            );
+        }
+        if target.visibility == build_targets::Visibility::Default {
+            details.push_str(" (package default)");
+        }
+        details.push('\n');
+    }
+    match (target.srcs_count, target.deps_count) {
+        (Some(srcs), Some(deps)) => {
+            let _ = writeln!(details, "- Sources: {srcs} · Dependencies: {deps}");
+        }
+        (Some(srcs), None) => {
+            let _ = writeln!(details, "- Sources: {srcs}");
+        }
+        (None, Some(deps)) => {
+            let _ = writeln!(details, "- Dependencies: {deps}");
+        }
+        (None, None) => {}
+    }
+    if !details.is_empty() {
+        append_body_separator(&mut text);
+        if !text.ends_with("\n\n") {
+            text.push('\n');
+        }
+        text.push_str(&details);
+    }
+    text
 }
 
 fn hover_module_bazel(
@@ -1086,7 +1128,7 @@ mod tests {
     fn check_label_hover() {
         let (mut analysis, loader) = Analysis::new_for_test();
         let mut fixture = pesto_hir::Fixture::new(&mut analysis.db);
-        fixture.add_file_with_options(
+        let lib = fixture.add_file_with_options(
             &mut analysis.db,
             "//lib:BUILD.bazel",
             r#"
@@ -1134,6 +1176,140 @@ rust_binary(
         assert!(hover.contents.value.contains("Sources: 2"));
         assert!(hover.contents.value.contains("Dependencies: 1"));
         assert!(hover.contents.value.contains("Core library target."));
+
+        // The loader still holds the old file. The editor's version must win
+        // for the definition, documentation and one-based source line.
+        let mut change = crate::Change::default();
+        change.update_file(
+            lib,
+            "# Updated locally.\nfilegroup(name = \"core\")\n".into(),
+        );
+        analysis.apply_change(change);
+        let text = analysis
+            .snapshot()
+            .hover(pos)
+            .unwrap()
+            .unwrap()
+            .contents
+            .value;
+        assert!(text.contains("filegroup(name = \"core\")"), "{text}");
+        assert!(text.contains("Updated locally."), "{text}");
+        assert!(text.contains("lib/BUILD.bazel:2"), "{text}");
+        assert!(!text.contains("Core library target.") && !text.contains("Visibility"));
+
+        let mut change = crate::Change::default();
+        change.remove_file(lib);
+        analysis.apply_change(change);
+        assert!(analysis.snapshot().hover(pos).unwrap().is_none());
+    }
+
+    fn build_hover(path: &str, source: &str) -> Option<super::Hover> {
+        let (mut analysis, loader) = Analysis::new_for_test();
+        let mut fixture = pesto_hir::Fixture::new(&mut analysis.db);
+        fixture.add_file_with_options(
+            &mut analysis.db,
+            path,
+            source,
+            pesto_common::FileInfo {
+                api_context: pesto_bazel::APIContext::Build,
+                is_external: false,
+            },
+        );
+        loader.add_files_from_fixture(&analysis.db, &fixture);
+        let (file_id, pos) = fixture.cursor_pos.unwrap();
+        analysis
+            .snapshot()
+            .hover(FilePosition { file_id, pos })
+            .unwrap()
+    }
+
+    #[test]
+    fn build_target_hover_on_declaration_and_local_inputs() {
+        let source = r#"package(default_visibility = ["//visibility:public"])
+# Shared helpers.
+cc_library(
+    name = "core",
+    srcs = ["core.cc"],
+    deps = [],
+)
+cc_binary(name = "app", deps = ["core"])
+cc_binary(name = "cli", deps = select({"//conditions:default": [":core"]}))
+"#;
+        let mut declaration = None;
+        for (start, _) in source.match_indices("core\"") {
+            let mut marked = source.to_owned();
+            marked.insert_str(start + 1, "$0");
+            let hover = build_hover("//pkg:BUILD.bazel", &marked)
+                .unwrap_or_else(|| panic!("Missing target hover in {marked}"));
+            let range = hover.range.unwrap();
+            let literal = &source[usize::from(range.start())..usize::from(range.end())];
+            assert!(matches!(literal, "\"core\"" | "\":core\""), "{literal}");
+            let text = hover.contents.value;
+            for detail in [
+                "(target) //pkg:core",
+                "cc_library(name = \"core\")",
+                "Shared helpers.",
+                "pkg/BUILD.bazel:4",
+                "//visibility:public",
+                "package default",
+                "Sources: 1",
+                "Dependencies: 0",
+            ] {
+                assert!(text.contains(detail), "Expected {detail} in {text}");
+            }
+            if let Some(expected) = &declaration {
+                assert_eq!(expected, &text);
+            } else {
+                declaration = Some(text);
+            }
+        }
+    }
+
+    #[test]
+    fn build_target_hover_for_exported_file_at_repository_root() {
+        let hover = build_hover(
+            "//:BUILD",
+            "# Project notes.\nexports_files([\"READ$0ME.md\"])\n",
+        )
+        .unwrap();
+        let text = hover.contents.value;
+        assert!(text.contains("(target) //:README.md"), "{text}");
+        assert!(text.contains("exports_files([\"README.md\"])"), "{text}");
+        assert!(text.contains("BUILD:2"), "{text}");
+        assert!(text.contains("//visibility:public"), "{text}");
+        assert!(text.contains("Project notes."), "{text}");
+    }
+
+    #[test]
+    fn build_target_hover_does_not_inherit_visibility_over_a_computed_value() {
+        let hover = build_hover(
+            "//pkg:BUILD",
+            r#"package(default_visibility = ["//visibility:public"])
+filegroup(name = "core", visibility = TEAM)
+alias(name = "api", actual = ":co$0re")
+"#,
+        )
+        .unwrap();
+        let text = hover.contents.value;
+        assert!(text.contains("(target) //pkg:core"), "{text}");
+        assert!(
+            !text.contains("Visibility") && !text.contains("//visibility:public"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn build_target_hover_skips_unrelated_strings_and_missing_targets() {
+        for argument in [
+            r#"tags = [":co$0re"]"#,
+            r#"args = ["//pkg:co$0re"]"#,
+            r#"deps = [":co$0re" + suffix]"#,
+            r#"deps = ["//unloaded:co$0re"]"#,
+        ] {
+            let source =
+                format!("cc_library(name = \"core\")\ncc_binary(name = \"app\", {argument})\n");
+            assert!(build_hover("//pkg:BUILD", &source).is_none(), "{source}");
+        }
     }
 
     #[test]

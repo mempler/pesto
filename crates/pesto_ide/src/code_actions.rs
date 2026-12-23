@@ -1108,7 +1108,8 @@ load("//:b.bzl", "k")
             ..Default::default()
         }));
 
-        let code = "bazel_dep(name = \"a\", version = \"1.0.0\")\nbazel_dep(name = \"b\", version = \"1.0.0\")\n";
+        // The edit replaces the source spelling, even if an escape decodes to one byte.
+        let code = "bazel_dep(name = \"a\", version = \"1.\\x30.0\")\nbazel_dep(name = \"b\", version = \"1.0.0\")\n";
         let mut fixture = Fixture::new(&mut analysis.db);
         let file_id = fixture.add_file_with_options(
             &mut analysis.db,

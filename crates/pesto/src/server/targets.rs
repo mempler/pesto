@@ -14,7 +14,7 @@ pub(super) struct TargetQueries {
     pending: FxHashSet<String>,
     active: Vec<String>,
     superseded: FxHashSet<String>,
-    failed: bool,
+    pub(super) failed: bool,
 }
 
 pub(super) fn main_package(root: &Path, path: &Path) -> Option<String> {
@@ -62,29 +62,23 @@ impl Server {
 
     pub(crate) fn reset_targets(&mut self) {
         self.target_queries.full = true;
+        self.target_queries.failed = false;
         self.analysis.set_all_workspace_targets(Vec::new());
         self.analysis.invalidate_workspace_index();
         self.workspace.changed();
     }
 
     pub(crate) fn retry_workspace(&mut self) {
-        if self.target_queries.failed && self.bazel_ready {
+        if !self.bazel_ready {
+            self.retry_bazel_init();
+            return;
+        }
+        if self.target_queries.failed {
             self.target_queries.full = true;
             self.last_targets_refresh = None;
             self.refresh_all_workspace_targets();
-        } else if self.bazel_ready && self.workspace.bazel == "partial" && self.config.args.no_fetch
-        {
-            // Recheck local files after the user materialized a dependency.
-            // A retry never overrides the user's fetch policy.
-            self.fetched_repos.clear();
-            self.loader.clear_load_cache();
-            self.analysis.invalidate_type_inference();
-            self.force_analysis_for_files
-                .extend(self.document_manager.read().open_file_ids());
-            self.workspace_status("ready", "Rechecking locally available dependencies.");
-        } else {
-            self.retry_bazel_init();
         }
+        self.retry_dependencies();
     }
 
     pub(crate) fn finish_targets(&mut self, targets: Option<Vec<String>>) {
@@ -94,10 +88,7 @@ impl Server {
         }
         let Some(mut targets) = targets else {
             query.failed = true;
-            self.workspace_status(
-                "partial",
-                "Target query failed. Retry or save the BUILD file to refresh.",
-            );
+            self.update_bazel_status();
             return;
         };
         // Watchers may report an unrelated disk write while the editor
@@ -127,7 +118,7 @@ impl Server {
                 .replace_package_targets(&query.active, targets);
         }
         if mem::take(&mut query.failed) {
-            self.workspace_status("ready", "Target query completed.");
+            self.update_bazel_status();
         }
         self.workspace.changed();
         self.force_analysis_for_files

@@ -199,17 +199,15 @@ impl DocumentManager {
         classify(path, &self.workspace, &self.external_output_base)
     }
 
-    pub(crate) fn indexed_build_files(&self) -> Vec<(FileId, PathBuf, String)> {
-        self.documents
-            .iter()
-            .filter_map(|(&file_id, doc)| {
-                if doc.info.api_context == APIContext::Build {
-                    let path = self.path_interner.lookup_by_file_id(file_id);
-                    Some((file_id, path, doc.contents.clone()))
-                } else {
-                    None
-                }
+    pub(crate) fn open_build_files(&self) -> Vec<PathBuf> {
+        self.sessions
+            .keys()
+            .filter(|id| {
+                self.documents
+                    .get(id)
+                    .is_some_and(|doc| doc.info.api_context == APIContext::Build)
             })
+            .map(|&id| self.lookup_by_file_id(id))
             .collect()
     }
 
@@ -636,13 +634,19 @@ impl DefaultFileLoader {
         found
     }
 
+    pub(crate) fn mapping_generation(&self) -> u64 {
+        self.mappings.lock().generation
+    }
+
     fn request_fetch(&self, file_id: FileId, repo: String) {
-        if self.mappings.lock().local_only() {
+        let cache = self.mappings.lock();
+        if cache.local_only() {
             return;
         }
         let _ =
             self.fetch_repo_sender
                 .send(Task::FetchExternalRepoRequest(FetchExternalRepoRequest {
+                    generation: cache.generation,
                     file_id,
                     repo,
                 }));
@@ -882,6 +886,23 @@ impl DefaultFileLoader {
             None
         }
     }
+
+    pub(crate) fn repository_for_path(&self, path: &Path, root: Option<&Path>) -> String {
+        if let Some(repo) = self.repo_for_path(path).filter(|repo| !repo.is_empty()) {
+            return repo;
+        }
+        let workspace = self.info.read().workspace.clone();
+        let root = root.map_or_else(
+            || crate::workspace::root_for(path, &workspace),
+            Path::to_owned,
+        );
+        if root == workspace {
+            String::new()
+        } else {
+            crate::convert::url_from_path_buf(&root)
+                .map_or_else(|| root.display().to_string(), |u| u.as_str().to_owned())
+        }
+    }
 }
 
 impl FileLoader for DefaultFileLoader {
@@ -892,18 +913,7 @@ impl FileLoader for DefaultFileLoader {
     }
 
     fn repository_id(&self, file_id: FileId) -> String {
-        let path = self.interner.lookup_by_file_id(file_id);
-        if let Some(repo) = self.repo_for_path(&path).filter(|repo| !repo.is_empty()) {
-            return repo;
-        }
-        let workspace = self.info.read().workspace.clone();
-        let root = crate::workspace::root_for(&path, &workspace);
-        if root == workspace {
-            String::new()
-        } else {
-            crate::convert::url_from_path_buf(&root)
-                .map_or_else(|| root.display().to_string(), |u| u.as_str().to_owned())
-        }
+        self.repository_for_path(&self.interner.lookup_by_file_id(file_id), None)
     }
 
     fn resolve_path(&self, path: &str, from: FileId) -> anyhow::Result<Option<ResolvedPath>> {
@@ -1394,7 +1404,7 @@ fn read_dir_targets(path: impl AsRef<Path>) -> anyhow::Result<Vec<LoadItemCandid
         .collect())
 }
 
-fn find_build_file(path: impl AsRef<Path>) -> Option<String> {
+pub(crate) fn find_build_file(path: impl AsRef<Path>) -> Option<String> {
     fs::read_dir(path)
         .ok()?
         .flatten()
@@ -1687,6 +1697,77 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn editor_mapping_retry_preserves_successes_and_only_requeues_demanded_misses() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = make_temp_dir("retry_mapping");
+        let tool = base.join("fake-bazel");
+        fs::write(
+            &tool,
+            r#"#!/bin/sh
+echo "$*" >> "$0.calls"
+test "$#" = 3 || exit 1
+case "$3" in
+    '') echo '{"wanted":"wanted+","unused":"unused+","empty":"empty+"}' ;;
+    'empty+') echo '{}' ;;
+    *) test -f "$0.online" || exit 1
+       echo '{"dep":"available+"}' ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let server = offline_server(&base, Arc::new(pesto_bazel::client::BazelCLI::new(tool)));
+        let loader = &server.loader;
+        let events = &server.task_pool_handle.receiver;
+        loader.request_root_mapping();
+        assert!(matches!(events.try_recv(), Ok(Task::MappingRequested)));
+        assert!(loader.apply_mappings(loader.take_mapping_job().unwrap().run()));
+        loader.prefetch_direct_dependencies();
+        assert!(matches!(events.try_recv(), Ok(Task::MappingRequested)));
+        assert!(!loader.apply_mappings(loader.take_mapping_job().unwrap().run()));
+        assert!(events.is_empty(), "speculative misses stay quiet");
+        assert!(!loader.has_mapping_failures());
+        assert!(loader.repository_mapping("empty+").unwrap().is_empty());
+        assert!(events.is_empty(), "a valid empty mapping is a success");
+        loader.repository_mapping("wanted+");
+        assert!(
+            matches!(events.try_recv(), Ok(Task::MappingFailed(generation))
+            if generation == loader.mapping_generation())
+        );
+        assert!(loader.has_mapping_failures());
+        loader.repository_mapping("wanted+");
+        assert!(events.is_empty(), "do not retry on every request");
+        fs::write(base.join("fake-bazel.online"), "").unwrap();
+        fs::write(base.join("fake-bazel.calls"), "").unwrap();
+        loader.retry_failed_mappings();
+        assert!(matches!(events.try_recv(), Ok(Task::MappingRequested)));
+        assert!(loader.apply_mappings(loader.take_mapping_job().unwrap().run()));
+        assert!(!loader.has_mapping_failures());
+        assert_eq!(
+            loader.repository_mapping("wanted+").unwrap()["dep"],
+            "available+"
+        );
+        assert!(loader.repository_mapping("empty+").unwrap().is_empty());
+        assert!(loader.repository_mapping("").is_some());
+        assert!(events.is_empty());
+        assert_eq!(
+            fs::read_to_string(base.join("fake-bazel.calls")).unwrap(),
+            "mod dump_repo_mapping wanted+\n"
+        );
+        // A previously failed speculative entry can now be read on demand.
+        assert!(loader.repository_mapping("unused+").is_none());
+        assert!(matches!(events.try_recv(), Ok(Task::MappingRequested)));
+        assert!(loader.apply_mappings(loader.take_mapping_job().unwrap().run()));
+        assert_eq!(
+            loader.repository_mapping("unused+").unwrap()["dep"],
+            "available+"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn editor_mapping_queue_limits_outstanding_work_and_retries_after_drain() {
         let base = make_temp_dir("bounded_mappings");
         let server = offline_server(&base, Arc::new(NestedMockBazelClient));
@@ -1761,7 +1842,9 @@ case "$1" in
         echo "starlark-semantics: default"
         echo "workspace: $PWD"
         ;;
-    mod) echo '{"dep":"nested_dep+"}' ;;
+    mod)
+        if [ ! -f mapped ]; then touch mapped; exit 1; fi
+        echo '{"dep":"nested_dep+"}' ;;
     *) exit 2 ;;
 esac
 "#,
@@ -1790,14 +1873,22 @@ esac
             "failed lookup must not trigger a retry loop"
         );
 
-        // A module change should allow a retry using this root's own mapping.
+        // A module change retries the info failure. The first mapping fails
+        // separately and should be recoverable without another file change.
+        assert!(loader.has_mapping_failures());
         let dep = nested.join("out/external/nested_dep+");
         fs::create_dir_all(&dep).unwrap();
         fs::write(dep.join("defs.bzl"), "X = 2\n").unwrap();
         loader.clear_repo_map_cache();
+        assert!(!loader.has_mapping_failures());
         assert!(loader.load_file("@dep//:defs.bzl", from).unwrap().is_none());
         assert!(matches!(events.try_recv(), Ok(Task::MappingRequested)));
         assert!(loader.apply_mappings(loader.take_mapping_job().unwrap().run()));
+        assert!(loader.has_mapping_failures());
+        loader.retry_failed_mappings();
+        assert!(matches!(events.try_recv(), Ok(Task::MappingRequested)));
+        assert!(loader.apply_mappings(loader.take_mapping_job().unwrap().run()));
+        assert!(!loader.has_mapping_failures());
         let loaded = loader.load_file("@dep//:defs.bzl", from).unwrap().unwrap();
         assert_eq!(loaded.contents.as_deref(), Some("X = 2\n"));
         assert!(loader.load_file("@dep//:defs", from).is_err());

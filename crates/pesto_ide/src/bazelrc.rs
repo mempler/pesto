@@ -1824,7 +1824,7 @@ pub(crate) fn semantic_tokens(
     for item in &parsed.items {
         match item {
             BazelrcItem::Import(imp) => {
-                push(imp.keyword_span, SemanticTokenType::Macro, 0);
+                push(imp.keyword_span, SemanticTokenType::Keyword, 0);
             }
             BazelrcItem::OptionLine(line) => {
                 push(line.command_span, SemanticTokenType::Namespace, 0);
@@ -1850,13 +1850,33 @@ pub(crate) fn semantic_tokens(
                             push(full_flag_span, SemanticTokenType::Property, mods);
                         }
                         BazelrcArgKind::StarlarkFlag { label_span, .. } => {
-                            push(*label_span, SemanticTokenType::Namespace, 0);
+                            push(
+                                Span::new(arg.span.start, label_span.end),
+                                SemanticTokenType::Namespace,
+                                0,
+                            );
                         }
-                        BazelrcArgKind::ShortFlag { name_span, .. } => {
+                        BazelrcArgKind::ShortFlag {
+                            abbrev,
+                            name_span,
+                            eq_span,
+                            value,
+                            ..
+                        } => {
+                            // Without flag metadata a compiler value like -fsanitize can
+                            // look like a short option with an attached argument.
+                            let flag = catalog.lookup_abbrev(abbrev);
+                            if flag.is_none() && eq_span.is_none() && value.is_some() {
+                                continue;
+                            }
                             push(
                                 Span::new(arg.span.start, name_span.end),
                                 SemanticTokenType::Property,
-                                0,
+                                if flag.is_some_and(BazelFlag::is_deprecated) {
+                                    semantic_token_modifier::DEPRECATED
+                                } else {
+                                    0
+                                },
                             );
                         }
                         _ => {}
@@ -2582,6 +2602,33 @@ build --config='ci' --config "ci"
             src.replace("build:ci", "build:release")
                 .replace("'ci'", "'release'")
                 .replace("\"ci\"", "\"release\"")
+        );
+    }
+
+    #[test]
+    fn semantic_tokens_do_not_split_compiler_values_or_build_settings() {
+        let src = "try-import %workspace%/config\nbuild:asan --copt -fsanitize=address --no//pkg:setting -c opt -- --ignored\n";
+        let (analysis, ids) = make_analysis(&[(".bazelrc", src)]);
+        let tokens = analysis
+            .snapshot()
+            .semantic_tokens(ids[0], None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tokens[0].token_type, crate::SemanticTokenType::Keyword);
+        let names: Vec<_> = tokens
+            .iter()
+            .map(|t| &src[std::ops::Range::<usize>::from(t.range)])
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "try-import",
+                "build",
+                "asan",
+                "--copt",
+                "--no//pkg:setting",
+                "-c"
+            ]
         );
     }
 

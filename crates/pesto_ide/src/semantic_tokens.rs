@@ -1,5 +1,6 @@
 use pesto_common::Db as _;
 use pesto_common::FileId;
+use pesto_hir::BuiltinTarget;
 use pesto_hir::Name;
 use pesto_hir::ScopeDef;
 use pesto_hir::Semantics;
@@ -8,6 +9,7 @@ use pesto_syntax::SyntaxNode;
 use pesto_syntax::TextRange;
 use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
+use rustc_hash::FxHashSet;
 
 use crate::Database;
 
@@ -21,6 +23,8 @@ pub enum SemanticTokenType {
     Type = 4,
     Macro = 5,
     Namespace = 6,
+    Method = 7,
+    Keyword = 8,
 }
 
 pub mod semantic_token_modifier {
@@ -28,6 +32,7 @@ pub mod semantic_token_modifier {
     pub const READONLY: u32 = 1 << 1;
     pub const DEFAULT_LIBRARY: u32 = 1 << 2;
     pub const DEPRECATED: u32 = 1 << 3;
+    pub const BAZEL_RULE: u32 = 1 << 4;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,30 +74,91 @@ fn is_screaming_snake(name: &str) -> bool {
     has_upper
 }
 
-fn classify_type_and_def(name: &str, def: &ScopeDef, ty: &Type) -> (SemanticTokenType, u32) {
-    let mut modifiers = 0;
-    if !def.is_user_defined() {
-        modifiers |= semantic_token_modifier::DEFAULT_LIBRARY;
-    }
-    if is_screaming_snake(name) {
-        modifiers |= semantic_token_modifier::READONLY;
+fn is_callee(node: &SyntaxNode) -> bool {
+    node.parent()
+        .and_then(ast::CallExpr::cast)
+        .and_then(|call| call.callee())
+        .is_some_and(|callee| callee.syntax() == node)
+}
+
+enum Symbol<'a> {
+    Binding(&'a ScopeDef),
+    Member,
+}
+
+struct Classifier<'a> {
+    db: &'a Database,
+    native_rules: FxHashSet<&'a str>,
+}
+
+impl<'a> Classifier<'a> {
+    fn new(db: &'a Database) -> Self {
+        // Bazel lists native rules as ordinary functions in the builtin environment.
+        let native_rules = db
+            .builtin_defs
+            .into_iter()
+            .flat_map(|defs| &defs.rules(db).global)
+            .map(|rule| rule.name.as_str())
+            .collect();
+        Self { db, native_rules }
     }
 
-    let token_type = match def {
-        ScopeDef::Parameter(_) => SemanticTokenType::Parameter,
-        ScopeDef::Callable(_) if ty.is_provider() => SemanticTokenType::Type,
-        ScopeDef::Callable(_) if ty.is_macro_or_rule() || ty.is_subrule() => {
-            SemanticTokenType::Macro
+    fn is_native_rule(&self, symbol: Symbol<'_>, name: &str, ty: &Type) -> bool {
+        if !ty.is_function() || !self.native_rules.contains(name) {
+            return false;
         }
-        ScopeDef::Callable(_) => SemanticTokenType::Function,
-        _ if ty.is_provider() => SemanticTokenType::Type,
-        _ if ty.is_macro_or_rule() || ty.is_subrule() => SemanticTokenType::Macro,
-        _ if ty.is_builtin_namespace() => SemanticTokenType::Namespace,
-        _ if ty.is_callable() => SemanticTokenType::Function,
-        _ => SemanticTokenType::Variable,
-    };
+        // Only a builtin global or a method on native can be a native rule.
+        match symbol {
+            Symbol::Binding(def) => !def.is_user_defined(),
+            Symbol::Member => matches!(
+                ty.builtin_type_target(self.db),
+                Some(BuiltinTarget::Type { name, .. }) if name == "native"
+            ),
+        }
+    }
 
-    (token_type, modifiers)
+    fn classify(
+        &self,
+        symbol: Symbol<'_>,
+        name: &str,
+        ty: &Type,
+        expr: Option<&SyntaxNode>,
+    ) -> (SemanticTokenType, u32) {
+        use SemanticTokenType::*;
+        use semantic_token_modifier::BAZEL_RULE;
+        use semantic_token_modifier::DEFAULT_LIBRARY;
+        use semantic_token_modifier::READONLY;
+
+        let (value, callable, builtin) = match symbol {
+            Symbol::Binding(ScopeDef::Parameter(_)) => return (Parameter, 0),
+            Symbol::Binding(def) => (Variable, Function, !def.is_user_defined()),
+            Symbol::Member => (
+                Property,
+                Method,
+                ty.is_function() && !ty.is_user_defined_function(),
+            ),
+        };
+        let mut modifiers = if builtin { DEFAULT_LIBRARY } else { 0 };
+        let kind = if ty.is_provider_constructor() {
+            Type
+        } else if ty.is_rule() || ty.is_subrule() || self.is_native_rule(symbol, name, ty) {
+            modifiers |= BAZEL_RULE;
+            Function
+        } else if ty.is_macro() {
+            Macro
+        } else if builtin && ty.is_builtin_namespace() {
+            Namespace
+        } else if ty.is_callable() || (ty.is_unknown_or_any() && expr.is_some_and(is_callee)) {
+            // An unavailable external load still has call syntax. Do not guess its rule kind.
+            callable
+        } else {
+            if value == Variable && is_screaming_snake(name) {
+                modifiers |= READONLY;
+            }
+            value
+        };
+        (kind, modifiers)
+    }
 }
 
 pub(crate) fn semantic_tokens(
@@ -111,6 +177,7 @@ pub(crate) fn semantic_tokens(
         _ => {}
     }
     let sema = Semantics::new(db);
+    let classifier = Classifier::new(db);
     let parse = sema.parse(file);
     let root = parse.syntax(db);
     let mut tokens = Vec::new();
@@ -149,7 +216,7 @@ pub(crate) fn semantic_tokens(
                         .and_then(|item| sema.def_for_load_item(&item))
                         .map_or((SemanticTokenType::Variable, 0), |def| {
                             let ty = def.ty(db);
-                            classify_type_and_def(name_str, &def, &ty)
+                            classifier.classify(Symbol::Binding(&def), name_str, &ty, None)
                         });
                     modifiers |= semantic_token_modifier::DECLARATION;
                     tokens.push(SemanticToken {
@@ -159,24 +226,16 @@ pub(crate) fn semantic_tokens(
                     });
                 }
             } else if let Some(dot) = ast::DotExpr::cast(parent.clone()) {
-                let token_type = sema.type_of_expr(file, &ast::Expression::Dot(dot)).map_or(
-                    SemanticTokenType::Property,
-                    |ty| {
-                        if ty.is_provider() {
-                            SemanticTokenType::Type
-                        } else if ty.is_macro_or_rule() || ty.is_subrule() {
-                            SemanticTokenType::Macro
-                        } else if ty.is_callable() {
-                            SemanticTokenType::Function
-                        } else {
-                            SemanticTokenType::Property
-                        }
-                    },
-                );
+                let expr = ast::Expression::Dot(dot);
+                let (token_type, modifiers) = sema
+                    .type_of_expr(file, &expr)
+                    .map_or((SemanticTokenType::Property, 0), |ty| {
+                        classifier.classify(Symbol::Member, name_str, &ty, Some(expr.syntax()))
+                    });
                 tokens.push(SemanticToken {
                     range: tok_range,
                     token_type,
-                    modifiers: 0,
+                    modifiers,
                 });
             } else if ast::KeywordArgument::can_cast(parent.kind()) {
                 tokens.push(SemanticToken {
@@ -200,7 +259,8 @@ pub(crate) fn semantic_tokens(
                 continue;
             };
             let ty = sema.type_of_expr(file, &expr).unwrap_or_else(|| def.ty(db));
-            let (token_type, mut modifiers) = classify_type_and_def(name_str, &def, &ty);
+            let (token_type, mut modifiers) =
+                classifier.classify(Symbol::Binding(&def), name_str, &ty, Some(expr.syntax()));
             if is_declaration(expr.syntax()) {
                 modifiers |= semantic_token_modifier::DECLARATION;
             }
@@ -330,6 +390,137 @@ helper(param = 1)
     }
 
     #[test]
+    fn semantic_tokens_distinguish_rule_calls_from_variables() {
+        use pesto_test_util::FixtureType;
+        use pesto_test_util::make_test_builtins;
+
+        use super::SemanticTokenType::*;
+        use super::semantic_token_modifier::BAZEL_RULE;
+        use super::semantic_token_modifier::DECLARATION;
+        use super::semantic_token_modifier::DEFAULT_LIBRARY;
+
+        let code = r#"load("@offline//:defs.bzl", "rust_binary")
+def impl(ctx):
+    return []
+local_rule = rule(implementation = impl)
+local_rule(name = "local")
+local_repo = repository_rule(implementation = impl)
+helper = subrule(implementation = impl)
+tools = struct(run = local_rule)
+tools.run(name = "member")
+rust_binary(name = "loaded")
+saved = rust_binary
+native_rule(name = "global")
+native.native_rule(name = "builtin")
+handle = native
+def shadow(native_rule, ARG):
+    return native_rule(ARG), ARG.member(), ARG.value
+invalid = 1
+invalid()
+"#;
+        let (mut analysis, fixture) = Analysis::from_single_file_fixture(code);
+        analysis.set_builtin_defs(
+            make_test_builtins(
+                vec!["rule", "struct", "repository_rule", "subrule"],
+                vec![("native", "native")],
+                vec![FixtureType::new("native", vec![], vec![])],
+            ),
+            make_test_builtins(vec!["native_rule"], Vec::<(&str, &str)>::new(), vec![]),
+        );
+        let id = *fixture.path_to_file_id.values().next().unwrap();
+        let tokens = analysis
+            .snapshot()
+            .semantic_tokens(id, None)
+            .unwrap()
+            .unwrap();
+        let occurrences = |name: &str| {
+            tokens
+                .iter()
+                .filter(|t| &code[std::ops::Range::<usize>::from(t.range)] == name)
+                .map(|t| (t.token_type, t.modifiers))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(occurrences("rust_binary"), [(Function, 0), (Variable, 0)]);
+        assert_eq!(occurrences("rule"), [(Function, DEFAULT_LIBRARY)]);
+        assert_eq!(occurrences("handle"), [(Variable, DECLARATION)]);
+        assert_eq!(
+            occurrences("ARG"),
+            [
+                (Parameter, DECLARATION),
+                (Parameter, 0),
+                (Parameter, 0),
+                (Parameter, 0)
+            ]
+        );
+        assert_eq!(
+            occurrences("invalid"),
+            [(Variable, DECLARATION), (Variable, 0)]
+        );
+        assert_eq!(occurrences("value"), [(Property, 0)]);
+        assert_eq!(occurrences("member"), [(Method, 0)]);
+        assert_eq!(
+            occurrences("local_rule"),
+            [
+                (Function, DECLARATION | BAZEL_RULE),
+                (Function, BAZEL_RULE),
+                (Function, BAZEL_RULE)
+            ]
+        );
+        for name in ["local_repo", "helper"] {
+            assert_eq!(occurrences(name), [(Function, DECLARATION | BAZEL_RULE)]);
+        }
+        assert_eq!(occurrences("run"), [(Parameter, 0), (Function, BAZEL_RULE)]);
+        assert_eq!(
+            occurrences("native_rule"),
+            [
+                (Function, DEFAULT_LIBRARY | BAZEL_RULE),
+                (Function, DEFAULT_LIBRARY | BAZEL_RULE),
+                (Parameter, DECLARATION),
+                (Parameter, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn semantic_tokens_keep_loaded_rule_aliases_and_range_requests_consistent() {
+        use super::semantic_token_modifier::BAZEL_RULE;
+        use super::semantic_token_modifier::DECLARATION;
+        let (mut analysis, loader) = Analysis::new_for_test();
+        let mut fixture = pesto_hir::Fixture::new(&mut analysis.db);
+        fixture.add_file(
+            &mut analysis.db,
+            "//:defs.bzl",
+            "def impl(ctx):\n    return []\nimage = rule(implementation = impl)\n",
+        );
+        let text = "load('//:defs.bzl', local = 'image')\nlocal(name = 'disk')\n";
+        let id = fixture.add_file(&mut analysis.db, "//:BUILD", text);
+        loader.add_files_from_fixture(&analysis.db, &fixture);
+        analysis.set_builtin_defs(
+            pesto_test_util::make_test_builtins(vec!["rule"], Vec::<(&str, &str)>::new(), vec![]),
+            pesto_bazel::Builtins::default(),
+        );
+        let snap = analysis.snapshot();
+        let full = snap.semantic_tokens(id, None).unwrap().unwrap();
+        let aliases: Vec<_> = full
+            .iter()
+            .filter(|t| &text[std::ops::Range::<usize>::from(t.range)] == "local")
+            .collect();
+        assert_eq!(aliases.len(), 2);
+        for (alias, flags) in aliases
+            .into_iter()
+            .zip([DECLARATION | BAZEL_RULE, BAZEL_RULE])
+        {
+            assert_eq!(alias.token_type, SemanticTokenType::Function);
+            assert_eq!(alias.modifiers, flags);
+            let one = snap
+                .semantic_tokens(id, Some(alias.range))
+                .unwrap()
+                .unwrap();
+            assert_eq!(one, std::slice::from_ref(alias));
+        }
+    }
+
+    #[test]
     fn semantic_tokens_bazel_declarations_and_references() {
         use super::SemanticTokenType::*;
         use super::semantic_token_modifier::DECLARATION;
@@ -372,6 +563,10 @@ obj.field
         assert_eq!(
             classifications("field"),
             [(Parameter, 0), (Property, 0), (Property, 0)]
+        );
+        assert_eq!(
+            classifications("obj"),
+            [(Variable, DECLARATION), (Variable, 0)]
         );
         assert_eq!(classifications("FooInfo"), [(Type, DECLARATION), (Type, 0)]);
         assert_eq!(

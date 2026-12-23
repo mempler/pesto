@@ -630,6 +630,7 @@ pub(crate) fn semantic_tokens(
         });
     };
 
+    // Leave version numbers, booleans, URL placeholders and paths to the grammar.
     for item in &parsed.items {
         let BazeliskrcItem::Entry(entry) = item else {
             continue;
@@ -643,7 +644,6 @@ pub(crate) fn semantic_tokens(
         } else {
             push(entry.key_span, SemanticTokenType::Variable, 0);
         }
-        push(entry.value_span, SemanticTokenType::Variable, 0);
     }
 
     tokens.sort_by_key(|t| (t.range.start(), t.range.end()));
@@ -954,11 +954,16 @@ BAZELISK_FORMAT_URL=https://mirror.example.com/%
     }
 
     #[test]
-    fn semantic_tokens_exclude_the_assignment_operator() {
-        let (analysis, id) = make_file("USE_BAZEL_VERSION=8.0.0\r\n");
+    fn semantic_tokens_leave_values_and_operators_to_the_grammar() {
+        let src = "USE_BAZEL_VERSION=8.0.0\r\nBAZELISK_NOJDK=true\nCUSTOM=/a/path\n";
+        let (analysis, id) = make_file(src);
         let snapshot = analysis.snapshot();
         let full = snapshot.semantic_tokens(id, None).unwrap().unwrap();
-        assert_eq!(full.len(), 2);
+        let names: Vec<_> = full
+            .iter()
+            .map(|token| &src[std::ops::Range::<usize>::from(token.range)])
+            .collect();
+        assert_eq!(names, ["USE_BAZEL_VERSION", "BAZELISK_NOJDK", "CUSTOM"]);
         let operator = TextRange::new(full[0].range.end(), full[1].range.start());
         assert!(
             snapshot

@@ -101,7 +101,7 @@ where
     let to_lsp_location = |location: LocationLink| -> Option<lsp_types::Location> {
         let location = match location {
             LocationLink::Local {
-                target_range,
+                target_selection_range,
                 target_file_id,
                 ..
             } => {
@@ -109,7 +109,8 @@ where
                     .analysis_snapshot
                     .line_index(target_file_id)
                     .ok()??;
-                let range = convert::lsp_range_from_text_range(target_range, target_line_index);
+                let range =
+                    convert::lsp_range_from_text_range(target_selection_range, target_line_index);
                 lsp_types::Location {
                     uri: snapshot.document_manager.read().uri(target_file_id)?,
                     range: range?,
@@ -140,20 +141,25 @@ where
             LocationLink::Local {
                 origin_selection_range,
                 target_range,
+                target_selection_range,
                 target_file_id,
-                ..
             } => {
                 let target_line_index = snapshot
                     .analysis_snapshot
                     .line_index(target_file_id)
                     .ok()??;
-                let range = convert::lsp_range_from_text_range(target_range, target_line_index);
                 lsp_types::LocationLink {
                     origin_selection_range: origin_selection_range.and_then(|range| {
                         convert::lsp_range_from_text_range(range, source_line_index)
                     }),
-                    target_range: range?,
-                    target_selection_range: range?,
+                    target_range: convert::lsp_range_from_text_range(
+                        target_range,
+                        target_line_index,
+                    )?,
+                    target_selection_range: convert::lsp_range_from_text_range(
+                        target_selection_range,
+                        target_line_index,
+                    )?,
                     target_uri: snapshot.document_manager.read().uri(target_file_id)?,
                 }
             }

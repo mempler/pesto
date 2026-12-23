@@ -1720,22 +1720,36 @@ impl Callable {
         matches!(self.0, CallableInner::HirDef(_))
     }
 
-    /// Whether a rule or symbolic macro declares this argument as a label
-    /// or list of labels. Other callables do not expose an attribute schema.
-    pub fn is_label_attribute(&self, db: &dyn Db, name: &str) -> Option<bool> {
-        use typeck::AttributeKind;
+    fn attribute_kind(&self, db: &dyn Db, name: &str) -> Option<typeck::AttributeKind> {
         let (_, attr) = match &self.0 {
             CallableInner::Rule(rule) => rule.attrs(db).find(|(n, _)| n.as_str() == name)?,
             CallableInner::Macro(mac) => mac.attrs().find(|(n, _)| n.as_str() == name)?,
             _ => return None,
         };
+        Some(attr.kind.clone())
+    }
+
+    /// Whether a rule or symbolic macro declares this argument as a label
+    /// or list of labels. Other callables do not expose an attribute schema.
+    pub fn is_label_attribute(&self, db: &dyn Db, name: &str) -> Option<bool> {
+        use typeck::AttributeKind;
         Some(matches!(
-            attr.kind,
+            self.attribute_kind(db, name)?,
             AttributeKind::Label
                 | AttributeKind::LabelList
                 | AttributeKind::DormantLabel
                 | AttributeKind::DormantLabelList
         ))
+    }
+
+    /// Only one side of a label/string dictionary denotes a dependency.
+    pub fn is_label_dict_entry(&self, db: &dyn Db, name: &str, key: bool) -> bool {
+        use typeck::AttributeKind;
+        matches!(
+            (self.attribute_kind(db, name), key),
+            (Some(AttributeKind::LabelKeyedStringDict), true)
+                | (Some(AttributeKind::StringKeyedLabelDict), false)
+        )
     }
 
     pub fn is_rule(&self) -> bool {

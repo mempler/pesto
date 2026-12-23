@@ -111,17 +111,17 @@ fn configuration_saved(server: &mut Server, path: &std::path::PathBuf) {
             server.refresh_package(path);
             return;
         }
-        Some(name) if name == ".bazelversion" || pesto_bazel::is_bazeliskrc_file_name(name) => {
-            if server.bazel_ready {
-                server.refresh_flag_catalog();
-            } else {
-                server.retry_bazel_init();
-            }
+        Some(name)
+            if name == ".bazelversion"
+                || pesto_bazel::is_bazeliskrc_file_name(name)
+                || pesto_bazel::is_bazelrc_file_name(name) =>
+        {
+            server.reload_bazel_configuration();
             return;
         }
         Some(
             "MODULE.bazel" | "MODULE.bazel.lock" | "REPO.bazel" | "VENDOR.bazel" | "WORKSPACE"
-            | "WORKSPACE.bazel" | "WORKSPACE.bzlmod" | ".bazelrc",
+            | "WORKSPACE.bazel" | "WORKSPACE.bzlmod",
         ) => {}
         _ if is_module_bazel_path(path) => {}
         _ => return,
@@ -130,12 +130,11 @@ fn configuration_saved(server: &mut Server, path: &std::path::PathBuf) {
     server.bazel_client.clear_repo_mappings();
     server.loader.clear_repo_map_cache();
     server.analysis.invalidate_type_inference();
-    server.fetched_repos.clear();
-    server.pending_repos.clear();
-    server.pending_files.clear();
+    server.reset_fetches();
     let open_ids = server.document_manager.read().open_file_ids();
     server.force_analysis_for_files.extend(open_ids);
     if server.bazel_ready {
+        server.update_bazel_status();
         server.spawn_repo_mapping_prefetch();
         server.refresh_all_workspace_targets();
     } else {
