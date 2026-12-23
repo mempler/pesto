@@ -47,6 +47,7 @@ pub(crate) struct Module {
     pub(crate) exprs: Arena<Expr>,
     pub(crate) stmts: Arena<Stmt>,
     pub(crate) params: Arena<Param>,
+    functions: Vec<FunctionMetadata>,
     pub(crate) load_items: Arena<LoadItem>,
     pub(crate) top_level: Box<[StmtId]>,
     pub(crate) type_ignore_comment_lines: HashSet<u32>,
@@ -476,23 +477,70 @@ pub(crate) struct InternedString {
     pub(crate) value: Box<str>,
 }
 
-/// Used for both function definitions and lambda expressions.
-#[salsa::tracked]
+/// A definition or lambda in a lowered module. A cached type can reach this
+/// handle before its file has been visited in the current revision. Looking
+/// up metadata through the owning module lets Salsa validate it on demand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Function {
     pub(crate) file: File,
-    pub(crate) name: Name,
-    pub(crate) ret_type_ref: Option<TypeRef>,
-    pub(crate) doc: Option<Box<str>>,
+    index: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FunctionMetadata {
+    // Statement IDs belong to one lowering. Resolve them here instead of
+    // carrying an arena ID in a type that can survive an edit.
+    stmt: Option<StmtId>,
+    name: Name,
+    ret_type_ref: Option<TypeRef>,
+    doc: Option<Box<str>>,
     ptr: SyntaxNodePtr,
-    #[return_ref]
-    pub(crate) params: Box<[ParamId]>,
+    params: Box<[ParamId]>,
 }
 
 impl Function {
+    fn index(self) -> usize {
+        self.index as usize
+    }
+
+    fn metadata(self, db: &dyn Db) -> &FunctionMetadata {
+        &crate::module(db, self.file).functions[self.index()]
+    }
+
+    pub(crate) fn file(self, _db: &dyn Db) -> File {
+        self.file
+    }
+
+    pub(crate) fn def_stmt(self, db: &dyn Db) -> InFile<StmtId> {
+        InFile {
+            file: self.file,
+            value: self
+                .metadata(db)
+                .stmt
+                .expect("named function has a statement"),
+        }
+    }
+
+    pub(crate) fn name(self, db: &dyn Db) -> Name {
+        self.metadata(db).name.clone()
+    }
+
+    pub(crate) fn ret_type_ref(self, db: &dyn Db) -> Option<TypeRef> {
+        self.metadata(db).ret_type_ref.clone()
+    }
+
+    pub(crate) fn doc(self, db: &dyn Db) -> Option<&str> {
+        self.metadata(db).doc.as_deref()
+    }
+
+    pub(crate) fn params(self, db: &dyn Db) -> &[ParamId] {
+        &self.metadata(db).params
+    }
+
     pub(crate) fn syntax_node_ptr(self, db: &dyn Db) -> InFile<SyntaxNodePtr> {
         InFile {
-            file: self.file(db),
-            value: self.ptr(db),
+            file: self.file,
+            value: self.metadata(db).ptr,
         }
     }
 }

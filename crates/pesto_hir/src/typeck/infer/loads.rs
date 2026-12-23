@@ -12,7 +12,6 @@ use crate::def::resolver::Export;
 use crate::def::resolver::Resolver;
 use crate::module;
 use crate::source_map;
-use crate::typeck::FileExprId;
 use crate::typeck::FileLoadItemId;
 use crate::typeck::FileLoadStmt;
 use crate::typeck::Ty;
@@ -25,14 +24,12 @@ impl TyContext<'_> {
     pub(super) fn export_summary(&self, file: File) -> rustc_hash::FxHashMap<Name, Ty> {
         let resolver = Resolver::new_for_module(self.db, file);
         let memo = &self.cx.memo;
+        let exprs = &memo.file(file).type_of_expr;
         resolver
             .exports()
             .filter_map(|(name, export)| {
                 let ty = match export {
-                    Export::Variable(def) => memo
-                        .type_of_expr
-                        .get(&FileExprId::new(file, def.expr))?
-                        .clone(),
+                    Export::Variable(def) => exprs.get(&def.expr)?.clone(),
                     Export::Function(def) => TyKind::Function(def).intern(),
                     Export::LoadItem(item) => memo
                         .type_of_load_item
@@ -96,6 +93,7 @@ impl TyContext<'_> {
                         message.push('\n');
 
                         // Use a range here to avoid having to allocate.
+                        self.retry_cycle(file);
                         for i in 0..self.cx.load_resolution_stack.len() {
                             let (file, load_stmt) = self.cx.load_resolution_stack[i];
                             self.add_diagnostic_for_range(
@@ -119,8 +117,8 @@ impl TyContext<'_> {
                         self.unknown_ty()
                     } else {
                         // Add the current file to the load resolution stack.
-                        self.push_load_resolution(file, *load_stmt, |tcx| {
-                            let symbol = Name::from_str(name);
+                        let symbol = Name::from_str(name);
+                        let result = self.push_load_resolution(file, *load_stmt, |tcx| {
                             if let Some(ty) = tcx
                                 .cx
                                 .memo
@@ -156,7 +154,9 @@ impl TyContext<'_> {
                                     tcx.unknown_ty()
                                 }
                             }
-                        })
+                        });
+                        self.record_symbol(file, loaded_file, symbol, &result);
+                        result
                     }
                 } else {
                     self.unknown_ty()
@@ -179,7 +179,7 @@ impl TyContext<'_> {
         }
 
         let module = load_stmt.module(self.db);
-        let res = match self.db.load_file(module, file.id(self.db)) {
+        let res = match self.load_module(file, module) {
             Ok(Some(loaded_file)) => Some(loaded_file),
             Ok(None) => return None,
             Err(err) => {

@@ -282,7 +282,7 @@ impl BuiltinFunction {
 
                 let path = path?;
                 let name = symbol_name?;
-                let loaded_file = db.load_file(path, file.id(db)).ok()??;
+                let loaded_file = tcx.load_dependency(file, path).ok()??;
 
                 Some(
                     match Resolver::resolve_export_in_file(db, loaded_file, &Name::from_str(name))?

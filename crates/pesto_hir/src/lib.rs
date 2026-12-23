@@ -90,7 +90,6 @@ pub(crate) struct ModuleInfo {
 pub struct Jar(
     lower,
     ModuleInfo,
-    Function,
     def::LoadStmt,
     def::InternedString,
     def::codeflow::CodeFlowGraphResult,
@@ -774,13 +773,7 @@ impl<'a> Semantics<'a> {
         let ptr = AstPtr::new(&ast::Statement::cast(node.syntax().clone())?);
         let stmt = source_map(self.db, file).stmt_map.get(&ptr)?;
         match &module(self.db, file)[*stmt] {
-            Stmt::Def { func, .. } => Some(
-                FunctionDef::Def {
-                    func: *func,
-                    stmt: InFile { file, value: *stmt },
-                }
-                .into(),
-            ),
+            Stmt::Def { func, .. } => Some(FunctionDef::Def { func: *func }.into()),
             _ => None,
         }
     }
@@ -866,16 +859,38 @@ impl<'a> Semantics<'a> {
         let Stmt::Def { func, .. } = module[*stmt] else {
             return None;
         };
-        Some(Callable(CallableInner::HirDef(FunctionDef::Def {
-            func,
-            stmt: InFile { file, value: *stmt },
-        })))
+        Some(Callable(CallableInner::HirDef(FunctionDef::Def { func })))
     }
 
     pub fn type_of_expr(&self, file: File, expr: &ast::Expression) -> Option<Type> {
         let ptr = AstPtr::new(expr);
         let expr = source_map(self.db, file).expr_map.get(&ptr)?;
         Some(with_tcx(self.db, |tcx| tcx.infer_expr(file, *expr).into()))
+    }
+
+    /// Resolve expressions in input order. Release the writer between batches
+    /// and keep a slot for missing expressions so callers can zip the results.
+    pub fn types_of_exprs<'expr>(
+        &self,
+        file: File,
+        expressions: impl Iterator<Item = &'expr ast::Expression>,
+    ) -> Vec<Option<Type>> {
+        const BATCH_SIZE: usize = 64;
+        let map = &source_map(self.db, file).expr_map;
+        let ids: SmallVec<[Option<ExprId>; BATCH_SIZE]> = expressions
+            .map(|expr| map.get(&AstPtr::new(expr)).copied())
+            .collect();
+        let mut result = Vec::with_capacity(ids.len());
+        for batch in ids.chunks(BATCH_SIZE) {
+            let types: SmallVec<[Option<Type>; BATCH_SIZE]> = with_tcx(self.db, |tcx| {
+                batch
+                    .iter()
+                    .map(|id| id.map(|id| tcx.infer_expr(file, id).into()))
+                    .collect()
+            });
+            result.extend(types);
+        }
+        result
     }
 
     pub fn resolve_param(&self, file: File, param: &ast::Parameter) -> Option<(Param, Type)> {
@@ -1045,7 +1060,7 @@ impl Type {
                     TyKind::BuiltinType(bt, _) => Some(bt.doc(db).clone()),
                     _ => None,
                 }),
-            TyKind::Function(def) => def.func().doc(db).map(|doc| doc.to_string()),
+            TyKind::Function(def) => def.func().doc(db).map(str::to_owned),
             TyKind::IntrinsicFunction(func, _) => Some(func.doc(db).clone()),
             TyKind::Rule(rule) => rule.doc.as_ref().map(Box::to_string),
             TyKind::Provider(provider) | TyKind::ProviderInstance(provider) => provider.doc(db),
@@ -1537,7 +1552,7 @@ impl Type {
                     value: ptr,
                 })
             }
-            TyKind::Subrule(subrule) => subrule.implementation.as_ref()?.stmt().map(|stmt| {
+            TyKind::Subrule(subrule) => subrule.implementation.as_ref()?.stmt(db).map(|stmt| {
                 let ptr = source_map(db, stmt.file)
                     .stmt_map_back
                     .get(&stmt.value)
@@ -1690,7 +1705,7 @@ impl Callable {
 
     pub fn doc(&self, db: &dyn Db) -> Option<String> {
         match &self.0 {
-            CallableInner::HirDef(def) => def.func().doc(db).map(|doc| doc.to_string()),
+            CallableInner::HirDef(def) => def.func().doc(db).map(str::to_owned),
             CallableInner::BuiltinFunction(func) => Some(func.doc(db).clone()),
             CallableInner::IntrinsicFunction(func, _) => Some(func.doc(db).clone()),
             CallableInner::Rule(rule) => rule.doc.as_ref().map(Box::to_string),
@@ -1711,7 +1726,7 @@ impl Callable {
 
     pub fn file(&self) -> Option<File> {
         match &self.0 {
-            CallableInner::HirDef(def) => def.stmt().map(|stmt| stmt.file),
+            CallableInner::HirDef(def) => def.def_file(),
             _ => None,
         }
     }

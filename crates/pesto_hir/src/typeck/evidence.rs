@@ -3,7 +3,6 @@
 //! request renders them, after leaving the type-checking context.
 use smallvec::SmallVec;
 
-use super::FileParamId;
 use super::Struct;
 use super::Ty;
 use super::TyKind;
@@ -27,6 +26,10 @@ pub enum ConstraintSource {
 pub(crate) struct ParamEvidence(SmallVec<[(ConstraintSource, Ty); 2]>);
 
 impl ParamEvidence {
+    pub(super) fn all_types(&self, safe: impl Fn(&Ty) -> bool) -> bool {
+        self.0.iter().all(|(_, ty)| safe(ty))
+    }
+
     pub(crate) fn record(&mut self, source: ConstraintSource, ty: &Ty) {
         if !self.0.iter().any(|(s, t)| *s == source && t == ty) {
             self.0.push((source, ty.clone()));
@@ -53,14 +56,14 @@ impl Param {
         };
         let file = func.file(db);
         let param = func.params(db)[index];
-        let key = FileParamId::new(file, param);
         Some(with_tcx(db, |tcx| {
             let inferred = tcx.infer_param(file, param);
             let constraints = tcx
                 .cx
                 .memo
+                .file(file)
                 .param_evidence
-                .get(&key)
+                .get(&param)
                 .map_or_else(Vec::new, |ev| {
                     ev.0.iter()
                         .map(|(source, ty)| (*source, ty.clone().into()))

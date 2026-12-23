@@ -12,6 +12,9 @@ use crate::FilePosition;
 use crate::LoadFileResult;
 use crate::SimpleFileLoader;
 
+mod concurrency;
+mod incremental;
+
 fn info(api_context: APIContext) -> FileInfo {
     FileInfo {
         api_context,

@@ -43,6 +43,7 @@ pub(crate) fn build_diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnosti
     }
 
     let mut diags = Vec::new();
+    let mut visibility_inputs = rustc_hash::FxHashSet::default();
     let current_pkg = db.resolve_build_file(file_id).unwrap_or_default();
 
     // 1. Duplicate target names.
@@ -121,16 +122,20 @@ pub(crate) fn build_diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnosti
                     });
                 }
 
-                if check_vis
-                    && let Some((target_pkg, target_name)) =
-                        build_targets::parse_workspace_label(&value, &current_pkg)
-                    && target_pkg != current_pkg
-                    && let Some((_, vis)) = build_targets::find_target_in_workspace(
-                        db,
-                        file_id,
-                        &target_pkg,
-                        &target_name,
-                    )
+                if !check_vis {
+                    continue;
+                }
+                let Some((target_pkg, target_name)) =
+                    build_targets::parse_workspace_label(&value, &current_pkg)
+                else {
+                    continue;
+                };
+                if target_pkg == current_pkg {
+                    continue;
+                }
+                visibility_inputs.insert(target_pkg.clone());
+                if let Some((_, vis)) =
+                    build_targets::find_target_in_workspace(db, file_id, &target_pkg, &target_name)
                     && let Some(labels) = vis.labels()
                     && !build_targets::is_visible_to(&target_pkg, labels, &current_pkg)
                 {
@@ -150,6 +155,8 @@ pub(crate) fn build_diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnosti
         }
     }
 
+    db.workspace_index
+        .checked_visibility(file_id, visibility_inputs);
     diags
 }
 

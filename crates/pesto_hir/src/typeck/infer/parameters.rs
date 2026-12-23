@@ -3,20 +3,23 @@
 
 use std::sync::Arc;
 
-use either::Either;
+pub(super) use merge::concrete_candidates;
+pub(super) use merge::is_concrete_ty;
+pub(super) use merge::merge_inferred_param_ty;
+use merge::needs_outer_fallback;
+use merge::refine_inner_with_outer;
+pub(super) use merge::ty_contains_unknown_any_or_union;
+pub(super) use merge::ty_contains_unknown_or_any;
 use pesto_common::File;
 use pesto_common::InFile;
 use pesto_common::Severity;
-use pesto_syntax::ast::ArithAssignOp;
-use pesto_syntax::ast::ArithOp;
-use pesto_syntax::ast::AssignOp;
-use pesto_syntax::ast::BinaryOp;
-use pesto_syntax::ast::BitwiseOp;
-use pesto_syntax::ast::LogicOp;
 use rustc_hash::FxHashSet;
+pub(super) use usage::infer_param_from_add_operand;
+pub(super) use usage::infer_param_from_binary_op;
+pub(super) use usage::is_name_expr;
 
-use super::kwargs::collect_kwargs_body_keys;
-use super::kwargs::collect_kwargs_forwarding_calls;
+use super::kwargs::KwargsBody;
+use super::kwargs::MAX_FORWARDING_DEPTH;
 use crate::ConstraintSource;
 use crate::Name;
 use crate::ParamEvidence;
@@ -28,14 +31,12 @@ use crate::def::ParamId;
 use crate::def::Stmt;
 use crate::def::StmtId;
 use crate::def::resolver::Resolver;
-use crate::def::scope::FunctionDef;
 use crate::def::scope::ParameterDef;
 use crate::def::scope::ScopeDef;
 use crate::def::scope::ScopeHirId;
 use crate::module;
 use crate::source_map;
 use crate::typeck::FileParamId;
-use crate::typeck::Protocol;
 use crate::typeck::RuleKind;
 use crate::typeck::Tuple;
 use crate::typeck::Ty;
@@ -48,10 +49,13 @@ use crate::typeck::resolve_builtin_type_ref;
 use crate::typeck::resolve_builtin_type_ref_opt;
 use crate::typeck::resolve_type_ref;
 
+mod merge;
+mod usage;
+
 impl TyContext<'_> {
     pub(crate) fn infer_param(&mut self, file: File, param: ParamId) -> Ty {
         let key = FileParamId::new(file, param);
-        if let Some(ty) = self.cx.memo.type_of_param.get(&key) {
+        if let Some(ty) = self.cx.memo.file(file).type_of_param.get(&param) {
             return ty.clone();
         }
         if self.cx.active_params.contains(&key) {
@@ -61,8 +65,9 @@ impl TyContext<'_> {
         let mut evidence = ParamEvidence::default();
         let finish = |tcx: &mut Self, ty: Ty, evidence: ParamEvidence| {
             if !nested {
-                tcx.cx.memo.type_of_param.insert(key, ty.clone());
-                tcx.cx.memo.param_evidence.insert(key, evidence);
+                let memo = tcx.cx.memo.file_mut(file);
+                memo.type_of_param.insert(param, ty.clone());
+                memo.param_evidence.insert(param, evidence);
             }
             ty
         };
@@ -134,58 +139,20 @@ impl TyContext<'_> {
                         }
                     }
 
-                    let mut body_tys = Vec::new();
-                    if (stardoc_ty.is_none() || stardoc_needs_refinement)
-                        && !param_name.is_missing()
-                    {
-                        if let Some(stmt_id) = def_stmt {
-                            if let Stmt::Def { func, stmts } = &module[stmt_id] {
-                                let other_param_names: FxHashSet<Name> = func
-                                    .params(self.db)
-                                    .iter()
-                                    .map(|pid| module[*pid].name().clone())
-                                    .collect();
-                                let mut visited_names = FxHashSet::default();
-                                let mut queue = vec![(param_name.clone(), 0usize)];
-                                visited_names.insert(param_name.clone());
-                                while let Some((cur_name, depth)) = queue.pop() {
-                                    self.collect_param_usage_tys(
-                                        file,
-                                        module,
-                                        &cur_name,
-                                        has_none_default && cur_name == param_name,
-                                        stmts,
-                                        &mut body_tys,
-                                    );
-                                    if depth < 3 {
-                                        let mut aliases = Vec::new();
-                                        collect_local_aliases(
-                                            module,
-                                            stmts,
-                                            &cur_name,
-                                            &other_param_names,
-                                            &mut aliases,
-                                        );
-                                        for alias in aliases {
-                                            if visited_names.insert(alias.clone()) {
-                                                queue.push((alias, depth + 1));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } else if let Some(lambda_id) = module.param_to_lambda_expr.get(&param)
-                            && let Expr::Lambda { body, .. } = &module[*lambda_id]
-                        {
-                            self.collect_param_usage_tys_expr(
-                                file,
-                                module,
-                                &param_name,
-                                *body,
-                                &mut body_tys,
-                            );
-                        }
-                    }
+                    let infer_from_usage = (stardoc_ty.is_none() || stardoc_needs_refinement)
+                        && !param_name.is_missing();
+                    let body_tys = if infer_from_usage {
+                        self.param_body_tys(
+                            file,
+                            module,
+                            param,
+                            &param_name,
+                            def_stmt,
+                            has_none_default,
+                        )
+                    } else {
+                        Vec::new()
+                    };
 
                     if !nested {
                         if let Some(ty) = &stardoc_ty {
@@ -201,39 +168,30 @@ impl TyContext<'_> {
 
                     let inner_ty = merge_inferred_param_ty(
                         self.db,
-                        stardoc_ty.clone(),
+                        stardoc_ty,
                         default_ty,
                         has_none_default,
                         body_tys,
                     );
 
-                    let final_ty = if (stardoc_ty.is_none() || stardoc_needs_refinement)
-                        && !param_name.is_missing()
+                    let final_ty = if infer_from_usage
                         && needs_outer_fallback(self.db, &inner_ty)
+                        && let (Some(stmt_id), Some(p_idx)) = (def_stmt, param_idx)
                     {
-                        if let (Some(stmt_id), Some(p_idx)) = (def_stmt, param_idx) {
-                            let (outer_tys, caller_passed_none) = self.collect_caller_arg_tys(
-                                file,
-                                module,
-                                stmt_id,
-                                p_idx,
-                                &param_name,
-                            );
-                            if !nested {
-                                evidence.sample(ConstraintSource::Caller, &outer_tys);
-                                if caller_passed_none {
-                                    evidence.record(ConstraintSource::Caller, &self.none_ty());
-                                }
+                        let (outer_tys, caller_passed_none) =
+                            self.collect_caller_arg_tys(file, module, stmt_id, p_idx, &param_name);
+                        if !nested {
+                            evidence.sample(ConstraintSource::Caller, &outer_tys);
+                            if caller_passed_none {
+                                evidence.record(ConstraintSource::Caller, &self.none_ty());
                             }
-                            refine_inner_with_outer(
-                                self.db,
-                                inner_ty,
-                                outer_tys,
-                                has_none_default || caller_passed_none,
-                            )
-                        } else {
-                            inner_ty
                         }
+                        refine_inner_with_outer(
+                            self.db,
+                            inner_ty,
+                            outer_tys,
+                            has_none_default || caller_passed_none,
+                        )
                     } else {
                         inner_ty
                     };
@@ -350,358 +308,6 @@ impl TyContext<'_> {
         found
     }
 
-    pub(super) fn collect_param_usage_tys(
-        &mut self,
-        file: File,
-        module: &crate::def::Module,
-        param_name: &Name,
-        has_none_default: bool,
-        stmts: &[StmtId],
-        out: &mut Vec<Ty>,
-    ) {
-        for stmt_id in stmts {
-            match &module[*stmt_id] {
-                Stmt::Assign { lhs, rhs, op, .. } => {
-                    if let Expr::Name { name } = &module[*lhs]
-                        && name == param_name
-                    {
-                        match op {
-                            Some(AssignOp::Arith(ArithAssignOp::Add)) => {
-                                if !self.expr_references_active_param(file, module, *rhs) {
-                                    let rhs_ty = self.infer_expr(file, *rhs);
-                                    if let Some(ty) = infer_param_from_add_operand(rhs_ty.kind()) {
-                                        out.push(ty);
-                                    }
-                                }
-                            }
-                            Some(AssignOp::Normal)
-                                if has_none_default
-                                    && !self.expr_references_active_param(file, module, *rhs) =>
-                            {
-                                let rhs_ty = self.infer_expr(file, *rhs);
-                                if !matches!(rhs_ty.kind(), TyKind::None)
-                                    && !rhs_ty.is_unknown()
-                                    && !rhs_ty.is_any()
-                                    && !matches!(rhs_ty.kind(), TyKind::Never)
-                                {
-                                    out.push(rhs_ty.widen());
-                                }
-                            }
-                            _ => {}
-                        }
-                    } else if matches!(op, Some(AssignOp::Arith(ArithAssignOp::Add)))
-                        && is_name_expr(module, *rhs, param_name)
-                        && !self.expr_references_active_param(file, module, *lhs)
-                    {
-                        let lhs_ty = self.infer_expr(file, *lhs);
-                        if let Some(ty) = infer_param_from_add_operand(lhs_ty.kind()) {
-                            out.push(ty);
-                        }
-                    }
-                    self.collect_param_usage_tys_expr(file, module, param_name, *rhs, out);
-                }
-                Stmt::Expr { expr } => {
-                    self.collect_param_usage_tys_expr(file, module, param_name, *expr, out);
-                }
-                Stmt::Return { expr: Some(expr) } => {
-                    self.collect_param_usage_tys_expr(file, module, param_name, *expr, out);
-                }
-                Stmt::If {
-                    test,
-                    if_stmts,
-                    elif_or_else_stmts,
-                } => {
-                    self.collect_param_usage_tys_expr(file, module, param_name, *test, out);
-                    self.collect_param_usage_tys(
-                        file,
-                        module,
-                        param_name,
-                        has_none_default,
-                        if_stmts,
-                        out,
-                    );
-                    match elif_or_else_stmts {
-                        Some(Either::Left(elif_stmt)) => {
-                            self.collect_param_usage_tys(
-                                file,
-                                module,
-                                param_name,
-                                has_none_default,
-                                &[*elif_stmt],
-                                out,
-                            );
-                        }
-                        Some(Either::Right(else_stmts)) => {
-                            self.collect_param_usage_tys(
-                                file,
-                                module,
-                                param_name,
-                                has_none_default,
-                                else_stmts,
-                                out,
-                            );
-                        }
-                        None => {}
-                    }
-                }
-                Stmt::For {
-                    iterable,
-                    targets,
-                    stmts,
-                } => {
-                    if matches!(&module[*iterable], Expr::Name { name } if name == param_name) {
-                        out.push(TyKind::Protocol(Protocol::Iterable(self.unknown_ty())).intern());
-                    } else {
-                        self.collect_param_usage_tys_expr(file, module, param_name, *iterable, out);
-                    }
-                    if !targets
-                        .iter()
-                        .any(|t| expr_binds_name(module, *t, param_name))
-                    {
-                        self.collect_param_usage_tys(
-                            file,
-                            module,
-                            param_name,
-                            has_none_default,
-                            stmts,
-                            out,
-                        );
-                    }
-                }
-                // Do not descend into nested `def` bodies.
-                _ => {}
-            }
-        }
-    }
-
-    fn collect_param_usage_tys_expr(
-        &mut self,
-        file: File,
-        module: &crate::def::Module,
-        param_name: &Name,
-        expr: ExprId,
-        out: &mut Vec<Ty>,
-    ) {
-        match &module[expr] {
-            Expr::Call { callee, args } => {
-                // Method calls directly on the parameter, e.g. `param.startswith(...)`, `param.append(...)`.
-                if let Expr::Dot {
-                    expr: receiver,
-                    field,
-                } = &module[*callee]
-                    && matches!(&module[*receiver], Expr::Name { name } if name == param_name)
-                    && let Some(ty) =
-                        self.infer_param_from_method_call(file, module, field.as_str(), args)
-                {
-                    out.push(ty);
-                }
-
-                // Argument forwarding to typed callables (walking down compound expressions).
-                let mut pos_idx = 0usize;
-                let mut forwarded: Vec<(ParamArgKey<'_>, ExprId)> = Vec::new();
-                let mut can_forward = true;
-                for arg in args {
-                    match arg {
-                        Argument::Simple { expr: arg_expr } => {
-                            if can_forward
-                                && expr_contains_param_name(module, *arg_expr, param_name)
-                            {
-                                forwarded.push((ParamArgKey::Positional(pos_idx), *arg_expr));
-                            }
-                            pos_idx += 1;
-                        }
-                        Argument::Keyword {
-                            name: kw_name,
-                            expr: arg_expr,
-                        } => {
-                            can_forward = false;
-                            if expr_contains_param_name(module, *arg_expr, param_name) {
-                                forwarded.push((ParamArgKey::Keyword(kw_name), *arg_expr));
-                            }
-                        }
-                        Argument::UnpackedList { .. } | Argument::UnpackedDict { .. } => {
-                            can_forward = false;
-                        }
-                    }
-                }
-
-                if !forwarded.is_empty()
-                    && !self.expr_references_active_param(file, module, *callee)
-                {
-                    let callee_ty = self.infer_expr(file, *callee);
-                    for (arg_key, arg_expr) in forwarded {
-                        let mut visited = FxHashSet::default();
-                        if let Some(expected_ty) =
-                            self.expected_param_ty_for_call(&callee_ty, arg_key, 0, &mut visited)
-                        {
-                            propagate_expected_ty_to_param(
-                                module,
-                                arg_expr,
-                                param_name,
-                                &expected_ty,
-                                out,
-                            );
-                        }
-                    }
-                }
-
-                self.collect_param_usage_tys_expr(file, module, param_name, *callee, out);
-                for arg in args {
-                    let arg_expr = match arg {
-                        Argument::Simple { expr }
-                        | Argument::Keyword { expr, .. }
-                        | Argument::UnpackedList { expr }
-                        | Argument::UnpackedDict { expr } => *expr,
-                    };
-                    self.collect_param_usage_tys_expr(file, module, param_name, arg_expr, out);
-                }
-            }
-            Expr::Dot {
-                expr: receiver,
-                field,
-            } => {
-                if self.shared_state.options.infer_ctx_attributes
-                    && is_name_expr(module, *receiver, param_name)
-                {
-                    let ctx_name = match field.as_str() {
-                        "actions" | "runfiles" | "bin_dir" | "genfiles_dir" | "build_file_path"
-                        | "expand_location" | "resolve_command" | "resolve_tools"
-                        | "split_attr" => Some("ctx"),
-                        "download_and_extract"
-                        | "report_progress"
-                        | "which"
-                        | "watch"
-                        | "watch_tree"
-                        | "getenv" => Some("repository_ctx"),
-                        "modules"
-                        | "extension_metadata"
-                        | "root_module_has_non_dev_dependency"
-                        | "is_dev_dependency"
-                        | "is_isolated" => Some("module_ctx"),
-                        _ => None,
-                    };
-                    if let Some(ctx_name) = ctx_name
-                        && let Some(ty) =
-                            builtin_types(self.db).types(self.db).get(ctx_name).cloned()
-                    {
-                        out.push(ty);
-                    }
-                }
-                self.collect_param_usage_tys_expr(file, module, param_name, *receiver, out);
-            }
-            Expr::Binary { lhs, rhs, op } => {
-                if let Some(op) = op {
-                    let lhs_is_param = is_name_expr(module, *lhs, param_name);
-                    let rhs_is_param = is_name_expr(module, *rhs, param_name);
-                    if lhs_is_param && !self.expr_references_active_param(file, module, *rhs) {
-                        let rhs_ty = self.infer_expr(file, *rhs);
-                        if let Some(ty) =
-                            infer_param_from_binary_op(op.clone(), true, rhs_ty.kind(), self.db)
-                        {
-                            out.push(ty);
-                        }
-                    } else if rhs_is_param && !self.expr_references_active_param(file, module, *lhs)
-                    {
-                        let lhs_ty = self.infer_expr(file, *lhs);
-                        if let Some(ty) =
-                            infer_param_from_binary_op(op.clone(), false, lhs_ty.kind(), self.db)
-                        {
-                            out.push(ty);
-                        }
-                    }
-                }
-                self.collect_param_usage_tys_expr(file, module, param_name, *lhs, out);
-                self.collect_param_usage_tys_expr(file, module, param_name, *rhs, out);
-            }
-            Expr::ListComp {
-                expr: body,
-                comp_clauses,
-            } => {
-                let mut shadowed = false;
-                for clause in comp_clauses {
-                    match clause {
-                        crate::def::CompClause::For { iterable, targets } => {
-                            if !shadowed && is_name_expr(module, *iterable, param_name) {
-                                out.push(
-                                    TyKind::Protocol(Protocol::Iterable(self.unknown_ty()))
-                                        .intern(),
-                                );
-                            } else if !shadowed {
-                                self.collect_param_usage_tys_expr(
-                                    file, module, param_name, *iterable, out,
-                                );
-                            }
-                            if targets
-                                .iter()
-                                .any(|t| expr_binds_name(module, *t, param_name))
-                            {
-                                shadowed = true;
-                            }
-                        }
-                        crate::def::CompClause::If { test } => {
-                            if !shadowed {
-                                self.collect_param_usage_tys_expr(
-                                    file, module, param_name, *test, out,
-                                );
-                            }
-                        }
-                    }
-                }
-                if !shadowed {
-                    self.collect_param_usage_tys_expr(file, module, param_name, *body, out);
-                }
-            }
-            Expr::DictComp {
-                entry,
-                comp_clauses,
-            } => {
-                let mut shadowed = false;
-                for clause in comp_clauses {
-                    match clause {
-                        crate::def::CompClause::For { iterable, targets } => {
-                            if !shadowed && is_name_expr(module, *iterable, param_name) {
-                                out.push(
-                                    TyKind::Protocol(Protocol::Iterable(self.unknown_ty()))
-                                        .intern(),
-                                );
-                            } else if !shadowed {
-                                self.collect_param_usage_tys_expr(
-                                    file, module, param_name, *iterable, out,
-                                );
-                            }
-                            if targets
-                                .iter()
-                                .any(|t| expr_binds_name(module, *t, param_name))
-                            {
-                                shadowed = true;
-                            }
-                        }
-                        crate::def::CompClause::If { test } => {
-                            if !shadowed {
-                                self.collect_param_usage_tys_expr(
-                                    file, module, param_name, *test, out,
-                                );
-                            }
-                        }
-                    }
-                }
-                if !shadowed {
-                    self.collect_param_usage_tys_expr(file, module, param_name, entry.key, out);
-                    self.collect_param_usage_tys_expr(file, module, param_name, entry.value, out);
-                }
-            }
-            // Do not descend into lambdas.
-            Expr::Lambda { .. } => {}
-            other => {
-                let mut children = Vec::new();
-                other.walk_child_exprs(|child| children.push(child));
-                for child in children {
-                    self.collect_param_usage_tys_expr(file, module, param_name, child, out);
-                }
-            }
-        }
-    }
-
     pub(super) fn infer_param_from_method_call(
         &mut self,
         file: File,
@@ -715,23 +321,11 @@ impl TyContext<'_> {
             | "rfind" | "partition" | "rpartition" | "join" | "format" | "elems"
             | "removeprefix" | "removesuffix" | "isdigit" | "isalpha" | "isalnum" | "isspace"
             | "isupper" | "islower" => Some(self.string_ty()),
-            "append" => {
+            "append" | "insert" => {
+                // insert(index, value) and append(value) constrain the same element type.
+                let index = usize::from(method == "insert");
                 let elem_ty = args
-                    .first()
-                    .and_then(|arg| match arg {
-                        Argument::Simple { expr }
-                            if !self.expr_references_active_param(file, module, *expr) =>
-                        {
-                            Some(self.infer_expr(file, *expr).widen())
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| self.unknown_ty());
-                Some(Ty::list(elem_ty))
-            }
-            "insert" => {
-                let elem_ty = args
-                    .get(1)
+                    .get(index)
                     .and_then(|arg| match arg {
                         Argument::Simple { expr }
                             if !self.expr_references_active_param(file, module, *expr) =>
@@ -861,13 +455,13 @@ impl TyContext<'_> {
                 }
 
                 // Follow **kwargs forwarding into inner rule/macro/function calls.
-                if depth >= 4 {
+                if depth >= MAX_FORWARDING_DEPTH {
                     return None;
                 }
                 let ParamArgKey::Keyword(kw) = arg_key else {
                     return None;
                 };
-                let stmt = callee_def.stmt()?;
+                let stmt = callee_def.stmt(db)?;
                 if !visited_stmts.insert(stmt) {
                     return None;
                 }
@@ -876,10 +470,9 @@ impl TyContext<'_> {
                     _ => None,
                 })?;
                 if let Stmt::Def { stmts, .. } = &callee_mod[stmt.value] {
-                    let body_keys = collect_kwargs_body_keys(self.db, callee_mod, stmts, &kw_name);
-                    let mut inner_calls = Vec::new();
-                    collect_kwargs_forwarding_calls(callee_mod, stmts, &kw_name, &mut inner_calls);
-                    for call in inner_calls {
+                    let body = KwargsBody::new(callee_mod, stmts, &kw_name);
+                    let body_keys = body.keys(self.db);
+                    for call in body.forwarding_calls() {
                         if call.explicit_kws.contains(kw) && !body_keys.accessed_keys.contains(kw) {
                             continue;
                         }
@@ -913,10 +506,6 @@ impl TyContext<'_> {
         let Stmt::Def { func, .. } = &module[def_stmt_id] else {
             return (Vec::new(), false);
         };
-        let func_name = func.name(self.db);
-        if func_name.is_missing() {
-            return (Vec::new(), false);
-        }
         let params = func.params(self.db);
         let is_keyword_only = params
             .iter()
@@ -924,17 +513,29 @@ impl TyContext<'_> {
             .any(|pid| !matches!(module[*pid], Param::Simple { .. }));
 
         let mut arg_exprs = Vec::new();
-        self.collect_caller_arg_exprs_stmts(
-            file,
-            module,
-            &module.top_level,
-            def_stmt_id,
-            &func_name,
-            param_idx,
-            param_name,
-            is_keyword_only,
-            &mut arg_exprs,
-        );
+        self.for_each_caller(file, module, def_stmt_id, |args| {
+            let mut allow_positional = !is_keyword_only;
+            let mut positional = 0;
+            for arg in args {
+                match arg {
+                    Argument::Simple { expr } => {
+                        if allow_positional && positional == param_idx {
+                            arg_exprs.push(*expr);
+                        }
+                        positional += 1;
+                    }
+                    Argument::Keyword { name, expr } => {
+                        allow_positional = false;
+                        if name == param_name {
+                            arg_exprs.push(*expr);
+                        }
+                    }
+                    Argument::UnpackedList { .. } | Argument::UnpackedDict { .. } => {
+                        allow_positional = false;
+                    }
+                }
+            }
+        });
 
         let mut outer_tys = Vec::new();
         let mut saw_none = false;
@@ -953,223 +554,6 @@ impl TyContext<'_> {
             }
         }
         (outer_tys, saw_none)
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    fn collect_caller_arg_exprs_stmts(
-        &self,
-        file: File,
-        module: &crate::def::Module,
-        stmts: &[StmtId],
-        target_stmt_id: StmtId,
-        target_name: &Name,
-        param_idx: usize,
-        param_name: &Name,
-        is_keyword_only: bool,
-        out: &mut Vec<ExprId>,
-    ) {
-        for stmt_id in stmts {
-            if *stmt_id == target_stmt_id {
-                continue;
-            }
-            match &module[*stmt_id] {
-                Stmt::Def { stmts, .. } => {
-                    self.collect_caller_arg_exprs_stmts(
-                        file,
-                        module,
-                        stmts,
-                        target_stmt_id,
-                        target_name,
-                        param_idx,
-                        param_name,
-                        is_keyword_only,
-                        out,
-                    );
-                }
-                Stmt::If {
-                    test,
-                    if_stmts,
-                    elif_or_else_stmts,
-                } => {
-                    self.collect_caller_arg_exprs_expr(
-                        file,
-                        module,
-                        *test,
-                        target_stmt_id,
-                        target_name,
-                        param_idx,
-                        param_name,
-                        is_keyword_only,
-                        out,
-                    );
-                    self.collect_caller_arg_exprs_stmts(
-                        file,
-                        module,
-                        if_stmts,
-                        target_stmt_id,
-                        target_name,
-                        param_idx,
-                        param_name,
-                        is_keyword_only,
-                        out,
-                    );
-                    match elif_or_else_stmts {
-                        Some(Either::Left(elif_stmt)) => {
-                            self.collect_caller_arg_exprs_stmts(
-                                file,
-                                module,
-                                &[*elif_stmt],
-                                target_stmt_id,
-                                target_name,
-                                param_idx,
-                                param_name,
-                                is_keyword_only,
-                                out,
-                            );
-                        }
-                        Some(Either::Right(else_stmts)) => {
-                            self.collect_caller_arg_exprs_stmts(
-                                file,
-                                module,
-                                else_stmts,
-                                target_stmt_id,
-                                target_name,
-                                param_idx,
-                                param_name,
-                                is_keyword_only,
-                                out,
-                            );
-                        }
-                        None => {}
-                    }
-                }
-                Stmt::For {
-                    iterable, stmts, ..
-                } => {
-                    self.collect_caller_arg_exprs_expr(
-                        file,
-                        module,
-                        *iterable,
-                        target_stmt_id,
-                        target_name,
-                        param_idx,
-                        param_name,
-                        is_keyword_only,
-                        out,
-                    );
-                    self.collect_caller_arg_exprs_stmts(
-                        file,
-                        module,
-                        stmts,
-                        target_stmt_id,
-                        target_name,
-                        param_idx,
-                        param_name,
-                        is_keyword_only,
-                        out,
-                    );
-                }
-                Stmt::Assign { rhs, .. } => {
-                    self.collect_caller_arg_exprs_expr(
-                        file,
-                        module,
-                        *rhs,
-                        target_stmt_id,
-                        target_name,
-                        param_idx,
-                        param_name,
-                        is_keyword_only,
-                        out,
-                    );
-                }
-                Stmt::Expr { expr } | Stmt::Return { expr: Some(expr) } => {
-                    self.collect_caller_arg_exprs_expr(
-                        file,
-                        module,
-                        *expr,
-                        target_stmt_id,
-                        target_name,
-                        param_idx,
-                        param_name,
-                        is_keyword_only,
-                        out,
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    fn collect_caller_arg_exprs_expr(
-        &self,
-        file: File,
-        module: &crate::def::Module,
-        expr: ExprId,
-        target_stmt_id: StmtId,
-        target_name: &Name,
-        param_idx: usize,
-        param_name: &Name,
-        is_keyword_only: bool,
-        out: &mut Vec<ExprId>,
-    ) {
-        if let Expr::Call { callee, args } = &module[expr]
-            && let Expr::Name { name } = &module[*callee]
-            && name == target_name
-        {
-            let resolver =
-                Resolver::new_for_hir_execution_scope(self.db, file, ScopeHirId::Expr(*callee));
-            let expr_scope = resolver.scope_for_hir_id(ScopeHirId::Expr(*callee));
-            let matches_target = resolver.resolve_name(name).is_some_and(|(_, defs)| {
-                for def in defs {
-                    if expr_scope.is_some_and(|s| def.scope > s) {
-                        continue;
-                    }
-                    return matches!(
-                        &def.def,
-                        ScopeDef::Function(FunctionDef::Def { stmt, .. })
-                            if stmt.file == file && stmt.value == target_stmt_id
-                    );
-                }
-                false
-            });
-            if matches_target {
-                let mut pos_idx = 0usize;
-                let mut allow_positional = !is_keyword_only;
-                for arg in args {
-                    match arg {
-                        Argument::Simple { expr } => {
-                            if allow_positional && pos_idx == param_idx {
-                                out.push(*expr);
-                            }
-                            pos_idx += 1;
-                        }
-                        Argument::Keyword { name: kw, expr } => {
-                            allow_positional = false;
-                            if kw == param_name {
-                                out.push(*expr);
-                            }
-                        }
-                        Argument::UnpackedList { .. } | Argument::UnpackedDict { .. } => {
-                            allow_positional = false;
-                        }
-                    }
-                }
-            }
-        }
-        module[expr].walk_child_exprs(|child| {
-            self.collect_caller_arg_exprs_expr(
-                file,
-                module,
-                child,
-                target_stmt_id,
-                target_name,
-                param_idx,
-                param_name,
-                is_keyword_only,
-                out,
-            );
-        });
     }
 
     fn infer_param_from_rule_usage(&mut self, file: File, param: ParamId) -> Option<Ty> {
@@ -1292,595 +676,74 @@ impl TyContext<'_> {
         ty
     }
 }
+
 #[derive(Clone, Copy)]
 pub(super) enum ParamArgKey<'a> {
     Positional(usize),
     Keyword(&'a Name),
 }
 
-pub(super) fn is_name_expr(module: &crate::def::Module, expr: ExprId, target: &Name) -> bool {
-    matches!(&module[expr], Expr::Name { name } if name == target)
-}
-fn expr_contains_param_name(module: &crate::def::Module, expr: ExprId, target: &Name) -> bool {
-    match &module[expr] {
-        Expr::Name { name } => name == target,
-        Expr::Paren { expr } => expr_contains_param_name(module, *expr, target),
-        Expr::Binary {
-            lhs,
-            rhs,
-            op: Some(BinaryOp::Arith(ArithOp::Add) | BinaryOp::Logic(LogicOp::Or)),
-        } => {
-            expr_contains_param_name(module, *lhs, target)
-                || expr_contains_param_name(module, *rhs, target)
-        }
-        Expr::If {
-            if_expr, else_expr, ..
-        } => {
-            expr_contains_param_name(module, *if_expr, target)
-                || expr_contains_param_name(module, *else_expr, target)
-        }
-        Expr::List { exprs } => exprs
-            .iter()
-            .any(|e| expr_contains_param_name(module, *e, target)),
-        Expr::Call { callee, args } => {
-            if matches!(&module[*callee], Expr::Name { name } if name.as_str() == "list")
-                && args.len() == 1
-                && let Argument::Simple { expr } = &args[0]
-            {
-                return expr_contains_param_name(module, *expr, target);
-            }
-            false
-        }
-        _ => false,
-    }
-}
+#[cfg(test)]
+mod tests {
+    use pesto_common::Db as _;
 
-fn propagate_expected_ty_to_param(
-    module: &crate::def::Module,
-    expr: ExprId,
-    target: &Name,
-    expected_ty: &Ty,
-    out: &mut Vec<Ty>,
-) {
-    if expected_ty.is_unknown() || expected_ty.is_any() {
-        return;
-    }
-    match &module[expr] {
-        Expr::Name { name } if name == target => {
-            out.push(expected_ty.clone());
-        }
-        Expr::Paren { expr } => {
-            propagate_expected_ty_to_param(module, *expr, target, expected_ty, out);
-        }
-        Expr::Binary {
-            lhs,
-            rhs,
-            op: Some(BinaryOp::Arith(ArithOp::Add)),
-        } => {
-            let add_ty = match expected_ty.kind() {
-                TyKind::String(_)
-                | TyKind::List(_)
-                | TyKind::Int(_)
-                | TyKind::Float
-                | TyKind::Bytes => Some(expected_ty.clone()),
-                TyKind::Protocol(Protocol::Sequence(e) | Protocol::Iterable(e)) => {
-                    Some(Ty::list(e.clone()))
-                }
-                _ => None,
-            };
-            if let Some(add_ty) = add_ty {
-                propagate_expected_ty_to_param(module, *lhs, target, &add_ty, out);
-                propagate_expected_ty_to_param(module, *rhs, target, &add_ty, out);
-            }
-        }
-        Expr::Binary {
-            lhs,
-            rhs,
-            op: Some(BinaryOp::Logic(LogicOp::Or)),
-        } => {
-            propagate_expected_ty_to_param(module, *lhs, target, expected_ty, out);
-            propagate_expected_ty_to_param(module, *rhs, target, expected_ty, out);
-        }
-        Expr::If {
-            if_expr, else_expr, ..
-        } => {
-            propagate_expected_ty_to_param(module, *if_expr, target, expected_ty, out);
-            propagate_expected_ty_to_param(module, *else_expr, target, expected_ty, out);
-        }
-        Expr::List { exprs } => {
-            let elem_ty = match expected_ty.kind() {
-                TyKind::List(elem)
-                | TyKind::Protocol(Protocol::Sequence(elem) | Protocol::Iterable(elem))
-                    if !elem.is_unknown() && !elem.is_any() =>
-                {
-                    Some(elem.clone())
-                }
-                _ => None,
-            };
-            if let Some(elem_ty) = elem_ty {
-                for elem_expr in exprs {
-                    propagate_expected_ty_to_param(module, *elem_expr, target, &elem_ty, out);
-                }
-            }
-        }
-        Expr::Call { callee, args }
-            if matches!(&module[*callee], Expr::Name { name } if name.as_str() == "list")
-                && args.len() == 1
-                && matches!(expected_ty.kind(), TyKind::List(_)) =>
-        {
-            if let Argument::Simple { expr } = &args[0] {
-                propagate_expected_ty_to_param(module, *expr, target, expected_ty, out);
-            }
-        }
-        _ => {}
-    }
-}
+    use crate::Fixture;
+    use crate::def::Stmt;
+    use crate::module;
+    use crate::test_database::TestDatabaseBuilder;
+    use crate::typeck::Ty;
+    use crate::typeck::TyKind;
 
-fn is_alias_rhs(module: &crate::def::Module, expr: ExprId, target: &Name) -> bool {
-    match &module[expr] {
-        Expr::Name { name } => name == target,
-        Expr::Paren { expr } => is_alias_rhs(module, *expr, target),
-        Expr::Binary {
-            lhs,
-            op: Some(BinaryOp::Logic(LogicOp::Or)),
-            ..
-        } => is_alias_rhs(module, *lhs, target),
-        Expr::Call { callee, args } => {
-            if matches!(&module[*callee], Expr::Name { name } if name.as_str() == "list")
-                && args.len() == 1
-                && let Argument::Simple { expr } = &args[0]
-            {
-                return is_alias_rhs(module, *expr, target);
-            }
-            false
-        }
-        _ => false,
-    }
-}
+    #[test]
+    fn caller_evidence_skips_recursion_and_shadowing_and_tracks_nested_calls() {
+        let mut db = TestDatabaseBuilder::default().build();
+        let (_, file) = Fixture::from_single_file(
+            &mut db,
+            r#"
+def collect(value, *, mode, **kwargs):
+    collect(False, mode=1, recursive="skip")
 
-fn collect_local_aliases(
-    module: &crate::def::Module,
-    stmts: &[StmtId],
-    target: &Name,
-    param_names: &FxHashSet<Name>,
-    out: &mut Vec<Name>,
-) {
-    for stmt_id in stmts {
-        match &module[*stmt_id] {
-            Stmt::Assign {
-                lhs,
-                rhs,
-                op: Some(AssignOp::Normal),
-                ..
-            } => {
-                if let Expr::Name { name: alias } = &module[*lhs]
-                    && alias != target
-                    && !param_names.contains(alias)
-                    && is_alias_rhs(module, *rhs, target)
-                {
-                    out.push(alias.clone());
-                }
-            }
-            Stmt::If {
-                if_stmts,
-                elif_or_else_stmts,
-                ..
-            } => {
-                collect_local_aliases(module, if_stmts, target, param_names, out);
-                match elif_or_else_stmts {
-                    Some(Either::Left(elif_stmt)) => {
-                        collect_local_aliases(module, &[*elif_stmt], target, param_names, out);
-                    }
-                    Some(Either::Right(else_stmts)) => {
-                        collect_local_aliases(module, else_stmts, target, param_names, out);
-                    }
-                    None => {}
-                }
-            }
-            Stmt::For { stmts, .. } => {
-                collect_local_aliases(module, stmts, target, param_names, out);
-            }
-            _ => {}
-        }
-    }
-}
+def shadow(collect):
+    collect(False, mode=1, shadowed="skip")
 
-fn expr_binds_name(module: &crate::def::Module, expr: ExprId, target: &Name) -> bool {
-    match &module[expr] {
-        Expr::Name { name } => name == target,
-        Expr::Tuple { exprs } | Expr::List { exprs } => {
-            exprs.iter().any(|e| expr_binds_name(module, *e, target))
-        }
-        Expr::Paren { expr } => expr_binds_name(module, *expr, target),
-        _ => false,
-    }
-}
-
-pub(super) fn infer_param_from_add_operand(other: &TyKind) -> Option<Ty> {
-    match other {
-        TyKind::String(_) => Some(Ty::string()),
-        TyKind::List(t) | TyKind::Protocol(Protocol::Sequence(t) | Protocol::Iterable(t)) => {
-            Some(Ty::list(t.widen()))
-        }
-        TyKind::Int(_) => Some(Ty::int()),
-        TyKind::Float => Some(TyKind::Float.intern()),
-        TyKind::Bytes => Some(TyKind::Bytes.intern()),
-        _ => None,
-    }
-}
-
-pub(super) fn infer_param_from_binary_op(
-    op: BinaryOp,
-    param_on_lhs: bool,
-    other: &TyKind,
-    db: &dyn crate::Db,
-) -> Option<Ty> {
-    match op {
-        BinaryOp::Arith(ArithOp::Add) => infer_param_from_add_operand(other),
-        BinaryOp::Arith(ArithOp::Sub | ArithOp::Div | ArithOp::Flr) => match other {
-            TyKind::Int(_) => Some(Ty::int()),
-            TyKind::Float => Some(TyKind::Float.intern()),
-            _ => None,
-        },
-        BinaryOp::Arith(ArithOp::Mod) => {
-            if param_on_lhs {
-                match other {
-                    TyKind::String(_) | TyKind::Tuple(_) | TyKind::Dict(_, _, _) => {
-                        Some(Ty::string())
-                    }
-                    _ => None,
-                }
-            } else if let TyKind::String(Some(fmt)) = other {
-                infer_param_from_percent_rhs(fmt.value(db))
-            } else {
-                None
-            }
-        }
-        BinaryOp::Bitwise(BitwiseOp::Or) => match other {
-            TyKind::Dict(k, v, _) => Some(Ty::dict(k.widen(), v.widen(), None)),
-            TyKind::Int(_) => Some(Ty::int()),
-            _ => None,
-        },
-        BinaryOp::Logic(LogicOp::Or) if param_on_lhs => match other {
-            TyKind::None | TyKind::Unknown | TyKind::Any | TyKind::Unbound | TyKind::Never => None,
-            _ => Some(other.clone().intern().widen()),
-        },
-        _ => None,
-    }
-}
-
-fn infer_param_from_percent_rhs(fmt: &str) -> Option<Ty> {
-    if fmt.contains("%(") {
-        return Some(Ty::dict(Ty::string(), Ty::unknown(), None));
-    }
-    let bytes = fmt.as_bytes();
-    let mut i = 0;
-    let mut spec: Option<u8> = None;
-    let mut count = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'%' {
-                i += 2;
-                continue;
-            }
-            let mut j = i + 1;
-            while j < bytes.len()
-                && matches!(bytes[j], b'-' | b'+' | b' ' | b'#' | b'0'..=b'9' | b'.')
-            {
-                j += 1;
-            }
-            if j < bytes.len() {
-                spec = Some(bytes[j]);
-                count += 1;
-                i = j + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    if count != 1 {
-        return None;
-    }
-    match spec? {
-        b'd' | b'i' | b'x' | b'X' | b'o' => Some(Ty::int()),
-        b'e'..=b'g' => Some(TyKind::Float.intern()),
-        _ => None,
-    }
-}
-pub(super) fn is_concrete_ty(ty: &Ty) -> bool {
-    !ty.is_unknown() && !ty.is_any()
-}
-
-pub(super) fn merge_inferred_param_ty(
-    db: &dyn crate::Db,
-    stardoc_ty: Option<Ty>,
-    default_ty: Option<Ty>,
-    has_none_default: bool,
-    body_tys: Vec<Ty>,
-) -> Ty {
-    if let Some(ty) = stardoc_ty {
-        let ty = ty.widen();
-        if needs_outer_fallback(db, &ty) {
-            let hints: Vec<Ty> = default_ty.into_iter().chain(body_tys).collect();
-            if !hints.is_empty() {
-                return refine_inner_with_outer(db, ty, hints, has_none_default);
-            }
-        }
-        return attach_none_if_needed(ty, has_none_default);
-    }
-
-    let mut candidates = Vec::new();
-    for ty in default_ty.into_iter().chain(body_tys) {
-        let ty = ty.widen();
-        if matches!(
-            ty.kind(),
-            TyKind::Unknown | TyKind::Any | TyKind::Unbound | TyKind::Never | TyKind::None
-        ) {
-            continue;
-        }
-        candidates.push(ty);
-    }
-
-    if candidates.is_empty() {
-        return Ty::unknown();
-    }
-
-    let has_concrete_list = candidates
-        .iter()
-        .any(|t| matches!(t.kind(), TyKind::List(elem) if is_concrete_ty(elem)));
-    let has_concrete_depset = candidates
-        .iter()
-        .any(|t| matches!(t.kind(), TyKind::Depset(elem) if is_concrete_ty(elem)));
-    let has_concrete_dict = candidates.iter().any(|t| {
-        matches!(
-            t.kind(),
-            TyKind::Dict(k, v, _) if is_concrete_ty(k) || is_concrete_ty(v)
-        )
-    });
-    let has_concrete_iterable = candidates.iter().any(|t| {
-        matches!(
-            t.kind(),
-            TyKind::List(_)
-                | TyKind::Dict(_, _, _)
-                | TyKind::Tuple(_)
-                | TyKind::String(_)
-                | TyKind::Bytes
-                | TyKind::Range
-        ) || matches!(
-            t.kind(),
-            TyKind::Protocol(Protocol::Iterable(elem) | Protocol::Sequence(elem))
-                if is_concrete_ty(elem)
-        )
-    });
-
-    let mut refined = Vec::new();
-    for ty in &candidates {
-        match ty.kind() {
-            TyKind::List(elem) if !is_concrete_ty(elem) && has_concrete_list => {}
-            TyKind::Depset(elem) if !is_concrete_ty(elem) && has_concrete_depset => {}
-            TyKind::Dict(k, v, _)
-                if !is_concrete_ty(k) && !is_concrete_ty(v) && has_concrete_dict => {}
-            TyKind::Dict(k, v, _)
-                if !is_concrete_ty(v)
-                    && candidates.iter().any(|other| {
-                        matches!(
-                            other.kind(),
-                            TyKind::Dict(ok, ov, _) if ok == k && is_concrete_ty(ov)
-                        )
-                    }) => {}
-            TyKind::Protocol(Protocol::Iterable(elem) | Protocol::Sequence(elem))
-                if !is_concrete_ty(elem) && has_concrete_iterable => {}
-            TyKind::Protocol(Protocol::Iterable(elem) | Protocol::Sequence(elem))
-                if candidates
-                    .iter()
-                    .any(|other| matches!(other.kind(), TyKind::List(le) if le == elem)) => {}
-            _ => refined.push(ty.clone()),
-        }
-    }
-
-    if refined.is_empty() {
-        return Ty::unknown();
-    }
-
-    let merged = Ty::union(refined.into_iter());
-    if has_none_default {
-        let already_nullable = match merged.kind() {
-            TyKind::None => true,
-            TyKind::Union(tys) => tys.iter().any(|t| matches!(t.kind(), TyKind::None)),
-            _ => false,
-        };
-        if already_nullable {
-            merged
-        } else {
-            Ty::union([merged, Ty::none()].into_iter())
-        }
-    } else {
-        merged
-    }
-}
-
-pub(super) fn ty_contains_unknown_or_any(ty: &Ty) -> bool {
-    match ty.kind() {
-        TyKind::Unknown | TyKind::Any | TyKind::Unbound => true,
-        TyKind::List(t)
-        | TyKind::Depset(t)
-        | TyKind::Tuple(Tuple::Variable(t))
-        | TyKind::Protocol(Protocol::Iterable(t) | Protocol::Sequence(t)) => {
-            ty_contains_unknown_or_any(t)
-        }
-        TyKind::Dict(k, v, _) => ty_contains_unknown_or_any(k) || ty_contains_unknown_or_any(v),
-        TyKind::Tuple(Tuple::Simple(ts)) | TyKind::Union(ts) => {
-            ts.iter().any(ty_contains_unknown_or_any)
-        }
-        _ => false,
-    }
-}
-
-pub(super) fn ty_contains_unknown_any_or_union(ty: &Ty) -> bool {
-    match ty.kind() {
-        TyKind::Unknown | TyKind::Any | TyKind::Unbound | TyKind::Union(_) => true,
-        TyKind::List(t)
-        | TyKind::Depset(t)
-        | TyKind::Tuple(Tuple::Variable(t))
-        | TyKind::Protocol(Protocol::Iterable(t) | Protocol::Sequence(t)) => {
-            ty_contains_unknown_any_or_union(t)
-        }
-        TyKind::Dict(k, v, _) => {
-            ty_contains_unknown_any_or_union(k) || ty_contains_unknown_any_or_union(v)
-        }
-        TyKind::Tuple(Tuple::Simple(ts)) => ts.iter().any(ty_contains_unknown_any_or_union),
-        _ => false,
-    }
-}
-
-fn needs_outer_fallback(db: &dyn crate::Db, ty: &Ty) -> bool {
-    if ty.is_unknown() {
-        return true;
-    }
-    if let Some(inner) = ty.unwrap_optional() {
-        return needs_outer_fallback(db, &inner);
-    }
-    match ty.kind() {
-        TyKind::List(elem) | TyKind::Depset(elem) => elem.is_unknown(),
-        TyKind::Dict(k, v, _) => k.is_unknown() || v.is_unknown(),
-        TyKind::Protocol(Protocol::Iterable(elem) | Protocol::Sequence(elem)) => elem.is_unknown(),
-        TyKind::BuiltinType(bt, None) => {
-            matches!(bt.name(db).as_str(), "ctx" | "repository_ctx")
-        }
-        _ => false,
-    }
-}
-
-fn attach_none_if_needed(ty: Ty, nullable: bool) -> Ty {
-    if !nullable {
-        return ty;
-    }
-    let already_nullable = match ty.kind() {
-        TyKind::None => true,
-        TyKind::Union(tys) => tys.iter().any(|t| matches!(t.kind(), TyKind::None)),
-        _ => false,
-    };
-    if already_nullable {
-        ty
-    } else {
-        Ty::union([ty, Ty::none()].into_iter())
-    }
-}
-
-fn refine_inner_with_outer(
-    db: &dyn crate::Db,
-    inner_ty: Ty,
-    outer_tys: Vec<Ty>,
-    nullable: bool,
-) -> Ty {
-    if outer_tys.is_empty() {
-        return inner_ty;
-    }
-    if let Some(inner) = inner_ty.unwrap_optional() {
-        return attach_none_if_needed(refine_inner_with_outer(db, inner, outer_tys, false), true);
-    }
-    let outer_ty = merge_inferred_param_ty(db, None, None, false, outer_tys);
-    if outer_ty.is_unknown() {
-        return inner_ty;
-    }
-    if inner_ty.is_unknown() {
-        return attach_none_if_needed(outer_ty, nullable);
-    }
-    match (inner_ty.kind(), outer_ty.kind()) {
-        (TyKind::List(ie), TyKind::List(oe)) if ie.is_unknown() && is_concrete_ty(oe) => {
-            attach_none_if_needed(Ty::list(oe.clone()), nullable)
-        }
-        (TyKind::List(ie), TyKind::Union(variants))
-            if ie.is_unknown() && variants.iter().all(|v| matches!(v.kind(), TyKind::List(_))) =>
-        {
-            let elems: Vec<Ty> = variants
-                .iter()
-                .filter_map(|v| match v.kind() {
-                    TyKind::List(oe) if is_concrete_ty(oe) => Some(oe.clone()),
-                    _ => None,
-                })
-                .collect();
-            if elems.is_empty() {
-                inner_ty
-            } else {
-                attach_none_if_needed(Ty::list(Ty::union(elems.into_iter())), nullable)
-            }
-        }
-        (TyKind::Depset(ie), TyKind::Depset(oe)) if ie.is_unknown() && is_concrete_ty(oe) => {
-            attach_none_if_needed(Ty::depset(oe.clone()), nullable)
-        }
-        (TyKind::Depset(ie), TyKind::Union(variants))
-            if ie.is_unknown()
-                && variants
-                    .iter()
-                    .all(|v| matches!(v.kind(), TyKind::Depset(_))) =>
-        {
-            let elems: Vec<Ty> = variants
-                .iter()
-                .filter_map(|v| match v.kind() {
-                    TyKind::Depset(oe) if is_concrete_ty(oe) => Some(oe.clone()),
-                    _ => None,
-                })
-                .collect();
-            if elems.is_empty() {
-                inner_ty
-            } else {
-                attach_none_if_needed(Ty::depset(Ty::union(elems.into_iter())), nullable)
-            }
-        }
-        (TyKind::Dict(ik, iv, _), TyKind::Dict(ok, ov, _))
-            if (ik.is_unknown() || iv.is_unknown())
-                && (is_concrete_ty(ok) || is_concrete_ty(ov)) =>
-        {
-            let k = if ik.is_unknown() { ok } else { ik };
-            let v = if iv.is_unknown() { ov } else { iv };
-            attach_none_if_needed(Ty::dict(k.clone(), v.clone(), None), nullable)
-        }
-        (TyKind::Dict(ik, iv, _), TyKind::Union(variants))
-            if (ik.is_unknown() || iv.is_unknown())
-                && variants
-                    .iter()
-                    .all(|v| matches!(v.kind(), TyKind::Dict(_, _, _))) =>
-        {
-            let mut ks = Vec::new();
-            let mut vs = Vec::new();
-            for v in variants {
-                if let TyKind::Dict(ok, ov, _) = v.kind() {
-                    if is_concrete_ty(ok) {
-                        ks.push(ok.clone());
-                    }
-                    if is_concrete_ty(ov) {
-                        vs.push(ov.clone());
-                    }
-                }
-            }
-            if ks.is_empty() && vs.is_empty() {
-                inner_ty
-            } else {
-                let k = if ik.is_unknown() && !ks.is_empty() {
-                    Ty::union(ks.into_iter())
-                } else {
-                    ik.clone()
+def callers(flag):
+    if flag:
+        result = collect(1, mode="a", first=True)
+    elif collect(value=2, mode="b", second=False):
+        return [collect(3, mode="c", third=True)]
+    else:
+        for item in collect(4, mode="d", fourth=False):
+            collect(5, mode="e", **{"extra": True})
+"#,
+        );
+        let file = db.get_file(file).unwrap();
+        for _ in 0..2 {
+            db.gcx.with_tcx(&db, |tcx| {
+                let module = module(tcx.db, file);
+                let Stmt::Def { func, .. } = &module[module.top_level[0]] else {
+                    unreachable!()
                 };
-                let v = if iv.is_unknown() && !vs.is_empty() {
-                    Ty::union(vs.into_iter())
-                } else {
-                    iv.clone()
+                let param = |name| {
+                    *func
+                        .params(tcx.db)
+                        .iter()
+                        .find(|id| module[**id].name().as_str() == name)
+                        .unwrap()
                 };
-                attach_none_if_needed(Ty::dict(k, v, None), nullable)
-            }
+                assert_eq!(tcx.infer_param(file, param("value")), Ty::int());
+                assert_eq!(tcx.infer_param(file, param("mode")), Ty::string());
+                let kwargs = tcx.infer_param(file, param("kwargs"));
+                let TyKind::Dict(_, value, Some(literal)) = kwargs.kind() else {
+                    panic!("expected caller keys, got {kwargs:?}")
+                };
+                assert_eq!(*value, Ty::bool());
+                let keys: Vec<_> = literal
+                    .known_keys
+                    .iter()
+                    .map(|(key, _)| key.value(tcx.db).as_ref())
+                    .collect();
+                assert_eq!(keys, ["first", "second", "third", "fourth", "extra"]);
+            });
         }
-        (
-            TyKind::Protocol(Protocol::Iterable(ie) | Protocol::Sequence(ie)),
-            TyKind::List(_)
-            | TyKind::Dict(_, _, _)
-            | TyKind::Tuple(_)
-            | TyKind::String(_)
-            | TyKind::Bytes
-            | TyKind::Range
-            | TyKind::Protocol(Protocol::Iterable(_) | Protocol::Sequence(_)),
-        ) if ie.is_unknown() => attach_none_if_needed(outer_ty, nullable),
-        (TyKind::BuiltinType(it, None), TyKind::BuiltinType(ot, Some(_))) if it == ot => outer_ty,
-        _ => inner_ty,
     }
 }

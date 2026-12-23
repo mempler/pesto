@@ -172,51 +172,53 @@ pub(crate) fn inlay_hints(
             {
                 continue;
             }
-            let Some(callable) = sema.resolve_call_expr(file, &call) else {
-                continue;
-            };
-            let params = callable.params(db);
             let Some(args) = call.arguments() else {
                 continue;
             };
-
-            let mut positional_idx = 0usize;
-            for arg in args.arguments() {
-                match arg {
-                    ast::Argument::Simple(simple) => {
-                        let Some((param, _)) = params.get(positional_idx) else {
-                            break;
-                        };
-                        positional_idx += 1;
-                        if param.is_args_list(db) || param.is_kwargs_dict(db) {
-                            break;
-                        }
-                        let Some(param_name) = param.name(db) else {
-                            continue;
-                        };
-                        let name_str = param_name.as_str();
-                        if param_name.is_missing() || name_str.len() <= 1 {
-                            continue;
-                        }
-                        let arg_range = simple.syntax().text_range();
-                        if arg_range.end() < range.start() || arg_range.start() > range.end() {
-                            continue;
-                        }
-                        if let Some(expr) = simple.expr()
-                            && expr_matches_param_name(&expr, name_str)
-                        {
-                            continue;
-                        }
-                        hints.push(InlayHint {
-                            position: arg_range.start(),
-                            label: format!("{name_str}="),
-                            kind: InlayHintKind::Parameter,
-                            padding_left: false,
-                            padding_right: true,
-                        });
-                    }
-                    _ => break,
+            // Only a positional prefix can produce parameter labels. Find its
+            // first visible argument before doing any type inference.
+            let mut positional = args
+                .arguments()
+                .map_while(|arg| match arg {
+                    ast::Argument::Simple(simple) => Some(simple),
+                    _ => None,
+                })
+                .take_while(|arg| arg.syntax().text_range().start() <= range.end())
+                .enumerate()
+                .skip_while(|(_, arg)| arg.syntax().text_range().end() < range.start())
+                .peekable();
+            let Some(&(first, _)) = positional.peek() else {
+                continue;
+            };
+            let Some(callable) = sema.resolve_call_expr(file, &call) else {
+                continue;
+            };
+            // A *args boundary can itself be outside the visible range.
+            let params = callable
+                .params(db)
+                .into_iter()
+                .take_while(|(param, _)| !param.is_args_list(db) && !param.is_kwargs_dict(db))
+                .skip(first);
+            for ((_, simple), (param, _)) in positional.zip(params) {
+                let Some(param_name) = param.name(db) else {
+                    continue;
+                };
+                let name_str = param_name.as_str();
+                if param_name.is_missing() || name_str.len() <= 1 {
+                    continue;
                 }
+                if let Some(expr) = simple.expr()
+                    && expr_matches_param_name(&expr, name_str)
+                {
+                    continue;
+                }
+                hints.push(InlayHint {
+                    position: simple.syntax().text_range().start(),
+                    label: format!("{name_str}="),
+                    kind: InlayHintKind::Parameter,
+                    padding_left: false,
+                    padding_right: true,
+                });
             }
         } else if let Some(def_stmt) = ast::DefStmt::cast(node.clone()) {
             if def_stmt.suite().and_then(|s| s.type_comment()).is_some() {
@@ -299,6 +301,69 @@ mod tests {
 
     use super::InlayHintKind;
     use crate::Analysis;
+
+    #[test]
+    fn calls_without_visible_positional_arguments_skip_inference() {
+        let code = r#"
+def emit(first = 0, second = 0):
+    return first
+
+emit()
+emit(first = 1, second = 2)
+emit(*values)
+emit(**options)
+emit(11, second = 22)
+"#;
+        let (analysis, fixture) = Analysis::from_single_file_fixture(code);
+        let id = *fixture.path_to_file_id.values().next().unwrap();
+        let snapshot = analysis.snapshot();
+        let before = analysis.inference_stats();
+        let offset = |needle| TextSize::of(&code[..code.find(needle).unwrap()]);
+        for range in [
+            TextRange::new(offset("emit()"), offset("(11")),
+            TextRange::new(offset("second = 22"), TextSize::of(code)),
+        ] {
+            assert!(snapshot.inlay_hints(id, range).unwrap().unwrap().is_empty());
+        }
+        assert_eq!(analysis.inference_stats(), before);
+    }
+
+    #[test]
+    fn positional_hints_keep_their_parameter_index_at_range_boundaries() {
+        let code = r#"
+def emit(first, second, *args, extra = 0):
+    pass
+
+emit(11, 22, 33, 44)
+emit(first = emit(55, 66), second = 0)
+"#;
+        let (analysis, fixture) = Analysis::from_single_file_fixture(code);
+        let id = *fixture.path_to_file_id.values().next().unwrap();
+        let snapshot = analysis.snapshot();
+        for (number, expected) in [
+            ("22", Some("second=")),
+            ("44", None),
+            ("55", Some("first=")),
+        ] {
+            let start = TextSize::of(&code[..code.find(number).unwrap()]);
+            for boundary in [start, start + TextSize::of(number)] {
+                let hints = snapshot
+                    .inlay_hints(id, TextRange::empty(boundary))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    hints
+                        .iter()
+                        .map(|h| (h.label.as_str(), h.position))
+                        .collect::<Vec<_>>(),
+                    expected
+                        .map(|label| (label, start))
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_parameter_name_inlay_hints() {

@@ -45,6 +45,31 @@ pub struct LoadItemCandidate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FileId(pub u32);
 
+/// A resolved module path that was absent at read time. This allows a
+/// subsequent revision to recheck its existence without resolving the label
+/// again or scheduling another repository fetch. Keep diagnostics unchanged.
+#[derive(Debug)]
+pub struct MissingModule {
+    pub path: PathBuf,
+    message: String,
+}
+
+impl MissingModule {
+    pub fn load_error(path: PathBuf, error: std::io::Error) -> anyhow::Error {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return error.into();
+        }
+        let message = error.to_string();
+        anyhow::Error::new(error).context(Self { path, message })
+    }
+}
+
+impl std::fmt::Display for MissingModule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 pub enum ResolvedPath {
     Source {
         path: PathBuf,

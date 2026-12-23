@@ -3,10 +3,10 @@
 
 use crate::typeck::Ty;
 use crate::typeck::TyContext;
-use crate::typeck::TypecheckCancelled;
 use crate::typeck::intrinsics::IntrinsicTypes;
 
 mod assignments;
+mod callers;
 mod containers;
 mod expressions;
 mod flow;
@@ -19,9 +19,7 @@ mod statements;
 
 impl TyContext<'_> {
     pub(super) fn unwind_if_cancelled(&self) {
-        if self.shared_state.cancelled.load() {
-            TypecheckCancelled.throw();
-        }
+        self.shared_state.check_cancelled();
     }
 
     fn types(&self) -> &IntrinsicTypes {

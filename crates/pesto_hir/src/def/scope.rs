@@ -96,7 +96,6 @@ pub(crate) struct LoadItemDef {
 pub(crate) enum FunctionDef {
     Def {
         func: Function,
-        stmt: InFile<StmtId>,
     },
     Lambda {
         func: Function,
@@ -107,14 +106,20 @@ pub(crate) enum FunctionDef {
 impl FunctionDef {
     pub(crate) fn func(&self) -> Function {
         match self {
-            Self::Def { func, .. } => *func,
-            Self::Lambda { func, .. } => *func,
+            Self::Def { func } | Self::Lambda { func, .. } => *func,
         }
     }
 
-    pub(crate) fn stmt(&self) -> Option<InFile<StmtId>> {
+    pub(crate) fn def_file(&self) -> Option<File> {
         match self {
-            Self::Def { stmt, .. } => Some(*stmt),
+            Self::Def { func } => Some(func.file),
+            Self::Lambda { .. } => None,
+        }
+    }
+
+    pub(crate) fn stmt(&self, db: &dyn Db) -> Option<InFile<StmtId>> {
+        match self {
+            Self::Def { func } => Some(func.def_stmt(db)),
             Self::Lambda { .. } => None,
         }
     }
@@ -157,14 +162,7 @@ pub(crate) struct Scopes {
 
 struct DeferredScope {
     parent: ScopeId,
-    data: FunctionData,
-}
-
-struct FunctionData {
     def_stmt: StmtId,
-    func: Function,
-    params: Box<[ParamId]>,
-    stmts: Box<[StmtId]>,
 }
 
 impl Scopes {
@@ -256,28 +254,15 @@ impl ScopeCollector<'_> {
             .scopes_by_hir_id
             .insert(ScopeHirId::Module, root);
 
-        // Compute deferred scopes. This mainly applies to function definitions.
-        while let Some(DeferredScope { parent, data }) = self.deferred.pop_front() {
-            self.curr_execution_scope = ExecutionScopeId::Def(data.def_stmt);
+        // Resolve function bodies after all definitions in their parent scope.
+        while let Some(DeferredScope { parent, def_stmt }) = self.deferred.pop_front() {
+            let Stmt::Def { func, stmts } = &self.module[def_stmt] else {
+                unreachable!("only function definitions are deferred");
+            };
+            self.curr_execution_scope = ExecutionScopeId::Def(def_stmt);
             let scope = self.alloc_scope(parent);
-            for (index, param) in data.params.iter().copied().enumerate() {
-                match &self.module.params[param] {
-                    Param::Simple { name, .. }
-                    | Param::ArgsList { name, .. }
-                    | Param::KwargsDict { name, .. } => {
-                        self.scopes.add_decl(
-                            scope,
-                            name.clone(),
-                            ScopeDef::Parameter(ParameterDef {
-                                index,
-                                func: data.func,
-                            }),
-                        );
-                    }
-                }
-            }
-
-            self.collect_stmts_defer(&data.stmts, scope);
+            self.declare_params(*func, scope);
+            self.collect_stmts_defer(stmts, scope);
         }
 
         self.scopes
@@ -288,10 +273,10 @@ impl ScopeCollector<'_> {
         for stmt in stmts.iter().copied() {
             self.collect_stmt(&mut deferred, stmt, &mut current);
         }
-        while let Some(data) = deferred.pop_front() {
+        while let Some(def_stmt) = deferred.pop_front() {
             self.deferred.push_back(DeferredScope {
                 parent: current,
-                data,
+                def_stmt,
             });
         }
         self.finish_execution_scope(current);
@@ -300,7 +285,7 @@ impl ScopeCollector<'_> {
 
     fn collect_stmts(
         &mut self,
-        deferred: &mut VecDeque<FunctionData>,
+        deferred: &mut VecDeque<StmtId>,
         stmts: &[StmtId],
         current: &mut ScopeId,
     ) {
@@ -311,31 +296,21 @@ impl ScopeCollector<'_> {
 
     fn collect_stmt(
         &mut self,
-        deferred: &mut VecDeque<FunctionData>,
+        deferred: &mut VecDeque<StmtId>,
         stmt: StmtId,
         current: &mut ScopeId,
     ) {
         match &self.module.stmts[stmt] {
-            Stmt::Def { func, stmts } => {
-                self.collect_params(func.params(self.db), *current);
+            Stmt::Def { func, .. } => {
+                let metadata = &self.module.functions[func.index()];
+                self.collect_params(&metadata.params, *current);
                 *current = self.alloc_scope(*current);
                 self.scopes.add_decl(
                     *current,
-                    func.name(self.db),
-                    ScopeDef::Function(FunctionDef::Def {
-                        stmt: InFile {
-                            file: self.file,
-                            value: stmt,
-                        },
-                        func: *func,
-                    }),
+                    metadata.name.clone(),
+                    ScopeDef::Function(FunctionDef::Def { func: *func }),
                 );
-                deferred.push_back(FunctionData {
-                    def_stmt: stmt,
-                    params: func.params(self.db).clone(),
-                    stmts: stmts.clone(),
-                    func: *func,
-                });
+                deferred.push_back(stmt);
             }
             Stmt::If {
                 if_stmts,
@@ -463,19 +438,7 @@ impl ScopeCollector<'_> {
                 Expr::Lambda { func, body } => {
                     self.with_execution_scope(ExecutionScopeId::Lambda(expr), |this| {
                         let scope = this.alloc_scope(current);
-                        for (index, param) in func.params(self.db).iter().copied().enumerate() {
-                            match &this.module.params[param] {
-                                Param::Simple { name, .. }
-                                | Param::ArgsList { name, .. }
-                                | Param::KwargsDict { name, .. } => {
-                                    this.scopes.add_decl(
-                                        scope,
-                                        name.clone(),
-                                        ScopeDef::Parameter(ParameterDef { func: *func, index }),
-                                    );
-                                }
-                            }
-                        }
+                        this.declare_params(*func, scope);
                         this.collect_expr(*body, scope, None);
                         this.finish_execution_scope(scope);
                         this.record_expr_scope(expr, current);
@@ -550,6 +513,17 @@ impl ScopeCollector<'_> {
                     self.collect_expr(*test, *current, None);
                 }
             }
+        }
+    }
+
+    fn declare_params(&mut self, func: Function, scope: ScopeId) {
+        let params = &self.module.functions[func.index()].params;
+        for (index, &param) in params.iter().enumerate() {
+            self.scopes.add_decl(
+                scope,
+                self.module[param].name().clone(),
+                ScopeDef::Parameter(ParameterDef { index, func }),
+            );
         }
     }
 

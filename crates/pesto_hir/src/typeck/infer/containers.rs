@@ -49,7 +49,11 @@ impl TyContext<'_> {
         }
         // Temporarily cache the empty container type so self-referential mutations
         // (e.g. `xs.append(xs[0])`) read `list[Unknown]` instead of looping.
-        self.cx.memo.type_of_expr.insert(key, source_ty.clone());
+        self.cx
+            .memo
+            .file_mut(file)
+            .type_of_expr
+            .insert(expr, source_ty.clone());
 
         let mod_info = module(self.db, file);
         let stmts: &[StmtId] = match execution_scope {
@@ -59,13 +63,13 @@ impl TyContext<'_> {
                     stmts
                 } else {
                     self.cx.active_container_refinements.remove(&key);
-                    self.cx.memo.type_of_expr.remove(&key);
+                    self.cx.memo.file_mut(file).type_of_expr.remove(&expr);
                     return source_ty;
                 }
             }
             ExecutionScopeId::Comp(_) | ExecutionScopeId::Lambda(_) => {
                 self.cx.active_container_refinements.remove(&key);
-                self.cx.memo.type_of_expr.remove(&key);
+                self.cx.memo.file_mut(file).type_of_expr.remove(&expr);
                 return source_ty;
             }
         };
@@ -85,7 +89,7 @@ impl TyContext<'_> {
             &mut dict_vals,
         );
         self.cx.active_container_refinements.remove(&key);
-        self.cx.memo.type_of_expr.remove(&key);
+        self.cx.memo.file_mut(file).type_of_expr.remove(&expr);
 
         let is_concrete = |ty: &Ty| {
             !matches!(
@@ -353,7 +357,7 @@ pub(super) fn try_eval_dict_merge_call(
     if !has_dict_or_kw {
         return None;
     }
-    let stmt = def.stmt()?;
+    let stmt = def.stmt(db)?;
     let def_file = def.func().file(db);
     let mod_info = module(db, def_file);
     let mut args_param: Option<&Name> = None;

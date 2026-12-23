@@ -1,4 +1,5 @@
 use pesto_common::Db as _;
+use pesto_common::File;
 use pesto_common::FileId;
 use pesto_hir::BuiltinTarget;
 use pesto_hir::Name;
@@ -6,6 +7,7 @@ use pesto_hir::ScopeDef;
 use pesto_hir::Semantics;
 use pesto_hir::Type;
 use pesto_syntax::SyntaxNode;
+use pesto_syntax::SyntaxToken;
 use pesto_syntax::TextRange;
 use pesto_syntax::ast;
 use pesto_syntax::ast::AstNode;
@@ -86,6 +88,15 @@ enum Symbol<'a> {
     Member,
 }
 
+// Keep one small batch of typed tokens. Declarations and keywords can be
+// emitted immediately. Only resolved bindings and member accesses need HIR.
+struct PendingToken {
+    range: TextRange,
+    name: SyntaxToken,
+    expr: ast::Expression,
+    binding: Option<ScopeDef>,
+}
+
 struct Classifier<'a> {
     db: &'a Database,
     native_rules: FxHashSet<&'a str>,
@@ -96,6 +107,7 @@ impl<'a> Classifier<'a> {
         // Bazel lists native rules as ordinary functions in the builtin environment.
         let native_rules = db
             .builtin_defs
+            .get()
             .into_iter()
             .flat_map(|defs| &defs.rules(db).global)
             .map(|rule| rule.name.as_str())
@@ -114,6 +126,34 @@ impl<'a> Classifier<'a> {
                 ty.builtin_type_target(self.db),
                 Some(BuiltinTarget::Type { name, .. }) if name == "native"
             ),
+        }
+    }
+
+    fn flush(&self, file: File, pending: &mut Vec<PendingToken>, tokens: &mut Vec<SemanticToken>) {
+        if pending.is_empty() {
+            return;
+        }
+        let types = Semantics::new(self.db).types_of_exprs(file, pending.iter().map(|t| &t.expr));
+        for (token, ty) in pending.drain(..).zip(types) {
+            let expr = token.expr.syntax();
+            let name = token.name.text();
+            let (token_type, modifiers) = if let Some(def) = token.binding {
+                let ty = ty.unwrap_or_else(|| def.ty(self.db));
+                let (kind, mut flags) = self.classify(Symbol::Binding(&def), name, &ty, Some(expr));
+                if is_declaration(expr) {
+                    flags |= semantic_token_modifier::DECLARATION;
+                }
+                (kind, flags)
+            } else {
+                ty.map_or((SemanticTokenType::Property, 0), |ty| {
+                    self.classify(Symbol::Member, name, &ty, Some(expr))
+                })
+            };
+            tokens.push(SemanticToken {
+                range: token.range,
+                token_type,
+                modifiers,
+            });
         }
     }
 
@@ -181,6 +221,7 @@ pub(crate) fn semantic_tokens(
     let parse = sema.parse(file);
     let root = parse.syntax(db);
     let mut tokens = Vec::new();
+    let mut pending = Vec::new();
 
     for node in root.descendants() {
         if !in_range(node.text_range(), range) {
@@ -211,6 +252,8 @@ pub(crate) fn semantic_tokens(
                 });
             } else if let Some(aliased) = ast::AliasedLoadItem::cast(parent.clone()) {
                 if aliased.alias().is_some_and(|a| a.syntax() == name.syntax()) {
+                    // Alias resolution can itself infer types. Preserve query order.
+                    classifier.flush(file, &mut pending, &mut tokens);
                     let (token_type, mut modifiers) = sema
                         .resolve_load_item(file, &ast::LoadItem::Aliased(aliased))
                         .and_then(|item| sema.def_for_load_item(&item))
@@ -226,16 +269,11 @@ pub(crate) fn semantic_tokens(
                     });
                 }
             } else if let Some(dot) = ast::DotExpr::cast(parent.clone()) {
-                let expr = ast::Expression::Dot(dot);
-                let (token_type, modifiers) = sema
-                    .type_of_expr(file, &expr)
-                    .map_or((SemanticTokenType::Property, 0), |ty| {
-                        classifier.classify(Symbol::Member, name_str, &ty, Some(expr.syntax()))
-                    });
-                tokens.push(SemanticToken {
+                pending.push(PendingToken {
                     range: tok_range,
-                    token_type,
-                    modifiers,
+                    name: name_tok,
+                    expr: ast::Expression::Dot(dot),
+                    binding: None,
                 });
             } else if ast::KeywordArgument::can_cast(parent.kind()) {
                 tokens.push(SemanticToken {
@@ -249,7 +287,6 @@ pub(crate) fn semantic_tokens(
             let Some(name_tok) = name_ref.name() else {
                 continue;
             };
-            let name_str = name_tok.text();
             let name = Name::from_ast_name_ref(name_ref.clone());
             let expr = ast::Expression::Name(name_ref);
             let Some(scope) = sema.scope_for_expr(file, &expr) else {
@@ -258,19 +295,18 @@ pub(crate) fn semantic_tokens(
             let Some(def) = scope.resolve_name(&name).into_iter().next() else {
                 continue;
             };
-            let ty = sema.type_of_expr(file, &expr).unwrap_or_else(|| def.ty(db));
-            let (token_type, mut modifiers) =
-                classifier.classify(Symbol::Binding(&def), name_str, &ty, Some(expr.syntax()));
-            if is_declaration(expr.syntax()) {
-                modifiers |= semantic_token_modifier::DECLARATION;
-            }
-            tokens.push(SemanticToken {
+            pending.push(PendingToken {
                 range: tok_range,
-                token_type,
-                modifiers,
+                name: name_tok,
+                expr,
+                binding: Some(def),
             });
         }
+        if pending.len() == 64 {
+            classifier.flush(file, &mut pending, &mut tokens);
+        }
     }
+    classifier.flush(file, &mut pending, &mut tokens);
 
     tokens.sort_by_key(|t| (t.range.start(), t.range.end()));
     let mut deduped: Vec<SemanticToken> = Vec::with_capacity(tokens.len());
@@ -292,6 +328,57 @@ mod tests {
     use super::SemanticTokenType;
     use super::semantic_token_modifier;
     use crate::Analysis;
+
+    #[test]
+    fn token_types_are_inferred_in_bounded_batches_only_inside_the_range() {
+        use pesto_syntax::TextRange;
+
+        use super::SemanticTokenType::*;
+
+        let code = format!("x = \"😀\"\r\n{}", "len(x.strip())\r\n".repeat(66));
+        let (analysis, fixture) = Analysis::from_single_file_fixture(&code);
+        let id = *fixture.path_to_file_id.values().next().unwrap();
+        let snapshot = analysis.snapshot();
+        let queries = || {
+            analysis
+                .inference_stats()
+                .split_whitespace()
+                .find_map(|field| field.strip_prefix("queries="))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        };
+        let start = code.rfind("len").unwrap() as u32;
+        // Intersect just the ends of the first and last names in one line.
+        let range = TextRange::new((start + 2).into(), (start + 7).into());
+        let before = queries();
+        let last = snapshot.semantic_tokens(id, Some(range)).unwrap().unwrap();
+        let after_range = queries();
+        let full = snapshot.semantic_tokens(id, None).unwrap().unwrap();
+        let after_full = queries();
+        let warm = snapshot.semantic_tokens(id, None).unwrap().unwrap();
+        assert_eq!(full, warm);
+        assert_eq!(full.len(), 199);
+        assert_eq!(last, full[196..]);
+        for line in full[1..].as_chunks::<3>().0 {
+            let actual: Vec<_> = line
+                .iter()
+                .map(|t| (&code[std::ops::Range::<usize>::from(t.range)], t.token_type))
+                .collect();
+            assert_eq!(
+                actual,
+                [("len", Function), ("x", Variable), ("strip", Method)]
+            );
+        }
+        assert_eq!(
+            (
+                after_range - before,
+                after_full - after_range,
+                queries() - after_full
+            ),
+            (1, 4, 4)
+        );
+    }
 
     #[test]
     fn semantic_tokens_augmented_assignment_is_not_a_declaration() {

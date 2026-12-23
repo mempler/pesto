@@ -155,6 +155,8 @@ impl Candidate {
 #[derive(Default)]
 struct FileData {
     repository: String,
+    package: Option<String>,
+    visibility_inputs: FxHashSet<String>,
     build: Option<Arc<BuildFileTargets>>,
     incomplete: bool,
     touched: FxHashSet<Key>,
@@ -185,6 +187,7 @@ impl Contribution {
             let resolved = db.resolve_build_file(id);
             result.data.incomplete = resolved.is_none();
             package = resolved.unwrap_or_default();
+            result.data.package = Some(package.clone());
             if let Some(build) = super::parse_targets(db, id, &package, &mut result.data.incomplete)
             {
                 for (i, target) in build.targets.iter().enumerate() {
@@ -270,6 +273,8 @@ struct Entry {
 struct State {
     dirty: FxHashSet<FileId>,
     files: FxHashMap<FileId, FileData>,
+    visibility_readers: FxHashMap<(String, String), FxHashSet<FileId>>,
+    visibility_dirty: FxHashSet<FileId>,
     entries: FxHashMap<Key, Entry>,
     declared: BTreeSet<Key>,
     loads: FxHashMap<String, Vec<Location>>,
@@ -286,6 +291,16 @@ impl State {
             self.rebuilds += 1;
         }
         if let Some(old) = self.files.remove(&id) {
+            for package in old.visibility_inputs {
+                let key = (old.repository.clone(), package);
+                if let Some(readers) = self.visibility_readers.get_mut(&key) {
+                    readers.remove(&id);
+                    if readers.is_empty() {
+                        self.visibility_readers.remove(&key);
+                    }
+                }
+            }
+            self.visibility_dirty.remove(&id);
             for key in old.touched {
                 let Some(entry) = self.entries.get_mut(&key) else {
                     continue;
@@ -384,6 +399,34 @@ pub(crate) struct WorkspaceIndex {
 }
 
 impl WorkspaceIndex {
+    // Visibility checks read packages even if the requested targets are
+    // absent. Only actual visibility lookups create these dependencies.
+    pub(crate) fn checked_visibility(&self, reader: FileId, packages: FxHashSet<String>) {
+        let mut state = self.lock();
+        state.visibility_dirty.remove(&reader);
+        let Some(data) = state.files.get_mut(&reader) else {
+            return;
+        };
+        let repository = data.repository.clone();
+        let added: Vec<_> = packages
+            .difference(&data.visibility_inputs)
+            .cloned()
+            .collect();
+        data.visibility_inputs = packages;
+        for package in added {
+            state
+                .visibility_readers
+                .entry((repository.clone(), package))
+                .or_default()
+                .insert(reader);
+        }
+    }
+
+    pub(crate) fn filter_visibility(&self, files: &mut Vec<FileId>) {
+        let state = self.lock();
+        files.retain(|id| !state.visibility_dirty.contains(id));
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state
             .lock()
@@ -421,6 +464,17 @@ impl WorkspaceIndex {
 
     pub(crate) fn mark_dirty(&self, id: FileId) {
         let mut state = self.lock();
+        // The last indexed package identity is stable for content edits.
+        // Creation, removal and repository changes already invalidate all checks.
+        if let Some(data) = state.files.get(&id)
+            && let Some(package) = &data.package
+            && let Some(readers) = state
+                .visibility_readers
+                .get(&(data.repository.clone(), package.clone()))
+        {
+            let readers: Vec<_> = readers.iter().copied().collect();
+            state.visibility_dirty.extend(readers);
+        }
         state.dirty.insert(id);
         state.proofs.clear();
         state.generation += 1;

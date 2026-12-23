@@ -2,6 +2,8 @@ use std::fmt::Debug;
 use std::panic;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
@@ -106,12 +108,12 @@ pub type FileEdits = Vec<(FileId, Vec<TextEdit>)>;
 
 #[salsa::db(pesto_common::Jar, pesto_hir::Jar)]
 pub(crate) struct Database {
-    builtin_defs: Option<BuiltinDefs>,
+    builtin_defs: Arc<OnceLock<BuiltinDefs>>,
     storage: salsa::Storage<Self>,
     files: Arc<DashMap<FileId, File>>,
     workspace_index: Arc<build_targets::index::WorkspaceIndex>,
     loader: Arc<dyn FileLoader>,
-    gcx: Arc<GlobalContext>,
+    gcx: GlobalContext,
     prelude_file: Option<FileId>,
     all_workspace_targets: Arc<build_targets::index::QueryTargets>,
     module_registry: Arc<dyn ModuleRegistry>,
@@ -119,9 +121,43 @@ pub(crate) struct Database {
 }
 
 impl Database {
-    fn advance_inference_revision(&mut self) -> Arc<GlobalContext> {
+    /// Path interning precedes publication. A second worker may receive an ID
+    /// without text before the first worker has inserted its Salsa input.
+    fn publish_loaded_file(
+        &self,
+        id: FileId,
+        contents: &mut Option<String>,
+        info: impl FnOnce() -> FileInfo,
+    ) -> anyhow::Result<File> {
+        if let Some(file) = self.get_file(id) {
+            return Ok(file);
+        }
+
+        // Keep disk access and loader callbacks outside the shard lock.
+        // A concurrent publication wins even when the fallback read failed.
+        let contents = match contents.take() {
+            Some(text) => Ok(text),
+            None => self
+                .loader
+                .file_path(id)
+                .ok_or_else(|| anyhow::anyhow!("No contents or path for {id:?}"))
+                .and_then(|path| std::fs::read_to_string(path).map_err(Into::into)),
+        };
+        let info = info();
+        match self.files.entry(id) {
+            Entry::Occupied(entry) => Ok(*entry.get()),
+            Entry::Vacant(entry) => {
+                let file = File::new(self, id, info, contents?);
+                entry.insert(file);
+                self.workspace_index.mark_dirty(id);
+                Ok(file)
+            }
+        }
+    }
+
+    fn advance_inference_revision(&mut self) -> GlobalContext {
         let next = self.gcx.next_revision();
-        std::mem::replace(&mut self.gcx, Arc::new(next))
+        std::mem::replace(&mut self.gcx, next)
     }
 
     // Stub and Bazel refreshes finish independently. Each updates only the
@@ -130,25 +166,24 @@ impl Database {
         let previous = self.advance_inference_revision();
         let _guard = previous.cancel();
         self.workspace_index.invalidate_proofs();
-        if let Some(defs) = self.builtin_defs {
-            if let Some(builtins) = builtins {
-                defs.set_builtins(self).to(builtins);
-            }
-            if let Some(rules) = rules {
-                defs.set_rules(self).to(rules);
-            }
-        } else {
-            self.builtin_defs = Some(BuiltinDefs::new(
-                self,
-                builtins.unwrap_or_default(),
-                rules.unwrap_or_default(),
-            ));
+        let defs = self.get_builtin_defs();
+        if let Some(builtins) = builtins {
+            defs.set_builtins(self).to(builtins);
+        }
+        if let Some(rules) = rules {
+            defs.set_rules(self).to(rules);
         }
     }
 
     fn apply_file_changes(&mut self, changes: Vec<(FileId, FileChange)>) {
-        let gcx = self.advance_inference_revision();
-        let _guard = gcx.cancel();
+        if changes.is_empty() {
+            return;
+        }
+        // Creating even a previously loaded overlay can replace a Salsa
+        // input or change how a symlink resolves. Reuse only on updates.
+        let mut edits = Some(Vec::new());
+        let gcx = self.gcx.clone();
+        let guard = gcx.cancel();
         let mut stale_packages = std::collections::BTreeSet::new();
         for (file_id, change) in changes {
             if !self.all_workspace_targets.labels.is_empty()
@@ -162,12 +197,24 @@ impl Database {
             }
             match change {
                 FileChange::Create { info, contents } => {
+                    edits = None;
                     self.create_file(file_id, info, contents);
                 }
                 FileChange::Update { contents } => {
-                    self.update_file(file_id, contents);
+                    if let Some(file) = self.get_file(file_id) {
+                        if file.contents(self) == &contents {
+                            continue;
+                        }
+                        if let Some(edited) = &mut edits {
+                            edited.push(file);
+                        }
+                        self.update_file(file_id, contents);
+                    } else {
+                        edits = None;
+                    }
                 }
                 FileChange::Remove => {
+                    edits = None;
                     // Invalidate readers of the old Salsa input before forgetting its identity.
                     self.update_file(file_id, String::new());
                     self.files.remove(&file_id);
@@ -180,6 +227,13 @@ impl Database {
         if !stale_packages.is_empty() {
             Arc::make_mut(&mut self.all_workspace_targets).invalidate(&stale_packages);
         }
+        self.gcx = match edits {
+            Some(edited) => guard.next_revision_after_edits(
+                &edited,
+                self.prelude_file.and_then(|id| self.get_file(id)),
+            ),
+            None => gcx.next_revision(),
+        };
     }
 }
 
@@ -187,11 +241,17 @@ impl salsa::Database for Database {}
 
 impl ParallelDatabase for Database {
     fn snapshot(&self) -> salsa::Snapshot<Self> {
+        self.snapshot_with_context(self.gcx.clone())
+    }
+}
+
+impl Database {
+    fn snapshot_with_context(&self, gcx: GlobalContext) -> salsa::Snapshot<Self> {
         salsa::Snapshot::new(Self {
-            builtin_defs: self.builtin_defs,
+            builtin_defs: Arc::clone(&self.builtin_defs),
             files: Arc::clone(&self.files),
             workspace_index: Arc::clone(&self.workspace_index),
-            gcx: Arc::clone(&self.gcx),
+            gcx,
             loader: Arc::clone(&self.loader),
             storage: self.storage.snapshot(),
             prelude_file: self.prelude_file,
@@ -218,23 +278,11 @@ impl Db for Database {
     }
 
     fn load_file(&self, path: &str, from: FileId) -> anyhow::Result<Option<File>> {
-        let Some(res) = self.loader.load_file(path, from)? else {
+        let Some(mut res) = self.loader.load_file(path, from)? else {
             return Ok(None);
         };
-        Ok(Some(match self.files.entry(res.file_id) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                let file = File::new(
-                    self,
-                    res.file_id,
-                    res.info,
-                    res.contents.unwrap_or_default(),
-                );
-                entry.insert(file);
-                self.workspace_index.mark_dirty(res.file_id);
-                file
-            }
-        }))
+        self.publish_loaded_file(res.file_id, &mut res.contents, || res.info)
+            .map(Some)
     }
 
     fn get_file(&self, file_id: FileId) -> Option<File> {
@@ -259,23 +307,15 @@ impl Db for Database {
             contents,
             ..
         } = &mut resolved_path
-            && let Entry::Vacant(entry) = self.files.entry(*build_file)
         {
-            let is_external = self
-                .loader
-                .workspace_root()
-                .zip(self.loader.file_path(*build_file))
-                .is_some_and(|(workspace, path)| !path.starts_with(workspace));
-            entry.insert(File::new(
-                self,
-                *build_file,
-                FileInfo {
-                    api_context: APIContext::Build,
-                    is_external,
-                },
-                contents.take().unwrap_or_default(),
-            ));
-            self.workspace_index.mark_dirty(*build_file);
+            self.publish_loaded_file(*build_file, contents, || FileInfo {
+                api_context: APIContext::Build,
+                is_external: self
+                    .loader
+                    .workspace_root()
+                    .zip(self.loader.file_path(*build_file))
+                    .is_some_and(|(workspace, path)| !path.starts_with(workspace)),
+            })?;
         }
 
         Ok(Some(resolved_path))
@@ -300,8 +340,11 @@ impl pesto_hir::Db for Database {
     }
 
     fn get_builtin_defs(&self) -> BuiltinDefs {
-        self.builtin_defs
-            .unwrap_or_else(|| BuiltinDefs::new(self, Builtins::default(), Builtins::default()))
+        // Retained types must refer to the same Salsa input even before
+        // the first Bazel metadata or stub refresh.
+        *self
+            .builtin_defs
+            .get_or_init(|| BuiltinDefs::new(self, Builtins::default(), Builtins::default()))
     }
 
     fn set_bazel_prelude_file(&mut self, file_id: FileId) {
@@ -363,13 +406,20 @@ pub struct Analysis {
     db: Database,
 }
 
+/// Match the type inference writer to the server's admission decision.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RequestClass {
+    Interactive,
+    Scan,
+}
+
 impl Analysis {
     pub fn new(loader: Arc<dyn FileLoader>, options: InferenceOptions) -> Self {
         Self {
             db: Database {
-                builtin_defs: None,
+                builtin_defs: Default::default(),
                 files: Default::default(),
-                gcx: Arc::new(GlobalContext::new(options)),
+                gcx: GlobalContext::new(options),
                 storage: Default::default(),
                 loader,
                 prelude_file: None,
@@ -388,6 +438,32 @@ impl Analysis {
     pub fn snapshot(&self) -> AnalysisSnapshot {
         AnalysisSnapshot {
             db: self.db.snapshot(),
+        }
+    }
+
+    /// Preserve request cancellation and the selected writer across all IDE
+    /// queries, including type lookups in dependencies.
+    pub fn request_snapshot(
+        &self,
+        class: RequestClass,
+        cancelled: Arc<AtomicBool>,
+    ) -> AnalysisSnapshot {
+        let gcx = match class {
+            RequestClass::Interactive => self.db.gcx.interactive(),
+            RequestClass::Scan => self.db.gcx.clone(),
+        };
+        AnalysisSnapshot {
+            db: self
+                .db
+                .snapshot_with_context(gcx.with_cancellation(cancelled)),
+        }
+    }
+
+    /// Latency-sensitive reads share inputs and cancellation with file checks,
+    /// but do not queue behind their type inference.
+    pub fn interactive_snapshot(&self) -> AnalysisSnapshot {
+        AnalysisSnapshot {
+            db: self.db.snapshot_with_context(self.db.gcx.interactive()),
         }
     }
 
@@ -502,6 +578,27 @@ impl AnalysisSnapshot {
         allow_snippets: bool,
     ) -> Cancellable<Option<Vec<CompletionItem>>> {
         self.query(|db| completions::completions(db, pos, trigger_character, allow_snippets))
+    }
+
+    /// Query the primary writer after revision validation. Files that never
+    /// receive a type check (such as rc files) take the conservative path.
+    pub fn reusable_diagnostics(
+        &self,
+        mut candidates: Vec<FileId>,
+    ) -> Cancellable<rustc_hash::FxHashSet<FileId>> {
+        self.query(move |db| {
+            db.workspace_index.filter_visibility(&mut candidates);
+            let files: Vec<_> = candidates
+                .iter()
+                .filter_map(|&id| Some((id, db.get_file(id)?)))
+                .collect();
+            db.gcx.with_tcx(db, |tcx| {
+                files
+                    .iter()
+                    .filter_map(|&(id, file)| tcx.has_checked_file(file).then_some(id))
+                    .collect()
+            })
+        })
     }
 
     pub fn diagnostics(&self, file_id: FileId) -> Cancellable<Vec<Diagnostic>> {

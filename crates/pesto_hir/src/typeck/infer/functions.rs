@@ -16,7 +16,9 @@ use crate::def::Param;
 use crate::def::ParamId;
 use crate::def::Stmt;
 use crate::def::StmtId;
+use crate::def::scope::ExecutionScopeId;
 use crate::def::scope::FunctionDef;
+use crate::def::scope::module_scopes;
 use crate::module;
 use crate::source_map;
 use crate::typeck::FileParamId;
@@ -29,25 +31,22 @@ use crate::typeck::call::SlotProvider;
 use crate::typeck::call::Slots;
 use crate::typeck::resolve_type_ref;
 
-// Bound both retained shapes and the approximate amount of body work
-// per definition in a revision. Reusing an existing shape is free.
-const MAX_SPECIALIZATIONS: usize = 16;
-const MAX_SPECIALIZED_BYTES: usize = 128 * 1024;
-
 impl TyContext<'_> {
     pub(super) fn infer_func_call_ret_ty(
         &mut self,
+        caller: File,
         def: &FunctionDef,
         slots: &Slots,
         arg_tys: &[Ty],
     ) -> Ty {
         let base_ret_ty = self.infer_func_ret_ty(def);
-        let FunctionDef::Def { stmt, func } = def else {
+        let FunctionDef::Def { func } = def else {
             return base_ret_ty;
         };
+        let stmt = func.def_stmt(self.db);
         if func.ret_type_ref(self.db).is_some()
             || self.cx.specialization_depth >= 3
-            || self.cx.active_func_ret_ty.contains(stmt)
+            || self.cx.active_func_ret_ty.contains(&stmt)
         {
             return base_ret_ty;
         }
@@ -99,8 +98,36 @@ impl TyContext<'_> {
             return base_ret_ty;
         }
 
+        // The same inner arguments can be evaluated under different outer
+        // parameter bindings. Seed the child and key the shape by both. Use
+        // lexical parameter positions so the key contains no arena IDs.
+        if !self.cx.specialized_params.is_empty() {
+            let scopes = module_scopes(self.db, def_file).scopes(self.db);
+            let mut current = stmt.value;
+            let mut offset = func.params(self.db).len();
+            while let Some(ExecutionScopeId::Def(parent)) =
+                scopes.execution_scope_for_hir_id(current)
+            {
+                let Stmt::Def { func: owner, .. } = def_module[parent] else {
+                    break;
+                };
+                for &param in owner.params(self.db) {
+                    if self
+                        .cx
+                        .specialized_params
+                        .contains(&FileParamId::new(def_file, param))
+                        && let Some(ty) = self.cx.memo.file(def_file).type_of_param.get(&param)
+                    {
+                        bound_params.push((offset, param, ty.clone()));
+                    }
+                    offset += 1;
+                }
+                current = parent;
+            }
+        }
+        self.link_specialization(caller, *func);
         let cache_key = (
-            *stmt,
+            *func,
             bound_params
                 .iter()
                 .map(|(idx, _, ty)| (*idx, ty.clone()))
@@ -116,25 +143,24 @@ impl TyContext<'_> {
             .map_or(0, |ptr| {
                 usize::from(ptr.syntax_node_ptr().text_range().len())
             });
-        let count = self.cx.memo.specialization_counts.entry(*stmt).or_default();
-        if *count >= MAX_SPECIALIZATIONS
-            || body_bytes.saturating_mul(*count + 1) > MAX_SPECIALIZED_BYTES
-        {
+        let Some(cache_key) =
+            self.shared_state
+                .reserve_shape(cache_key, body_bytes, &mut self.cx.memo)
+        else {
             self.cx.stats.budget_fallbacks += 1;
             return base_ret_ty;
-        }
-        *count += 1;
+        };
 
         // A specialization has private expression, flow, evidence and diagnostic
-        // tables. Transfer the budget and completed specializations so nested
-        // calls share one limit without copying every cached call shape.
+        // tables. Transfer completed specializations so nested calls can
+        // reuse this writer's results without copying the cache.
         let memo = &mut self.cx.memo;
         let mut child_cx = crate::typeck::InferenceContext {
             memo: InferenceMemo {
                 resolved_load_stmts: memo.resolved_load_stmts.clone(),
                 type_of_load_item: memo.type_of_load_item.clone(),
                 specialized_func_ret_ty: std::mem::take(&mut memo.specialized_func_ret_ty),
-                specialization_counts: std::mem::take(&mut memo.specialization_counts),
+                fallback_shapes: std::mem::take(&mut memo.fallback_shapes),
                 ..Default::default()
             },
             stats: std::mem::take(&mut self.cx.stats),
@@ -145,7 +171,11 @@ impl TyContext<'_> {
         };
         for (_, param_id, arg_ty) in &bound_params {
             let key = FileParamId::new(def_file, *param_id);
-            child_cx.memo.type_of_param.insert(key, arg_ty.clone());
+            child_cx
+                .memo
+                .file_mut(def_file)
+                .type_of_param
+                .insert(*param_id, arg_ty.clone());
             child_cx.specialized_params.push(key);
         }
 
@@ -157,7 +187,7 @@ impl TyContext<'_> {
         };
         let specialized = child_tcx.infer_func_ret_ty(def);
         memo.specialized_func_ret_ty = child_cx.memo.specialized_func_ret_ty;
-        memo.specialization_counts = child_cx.memo.specialization_counts;
+        memo.fallback_shapes = child_cx.memo.fallback_shapes;
         self.cx.stats = child_cx.stats;
 
         let result = if specialized.is_unknown()
@@ -177,7 +207,7 @@ impl TyContext<'_> {
 
     pub(crate) fn infer_func_ret_ty(&mut self, def: &FunctionDef) -> Ty {
         if let Some(type_ref) = def.func().ret_type_ref(self.db) {
-            return resolve_type_ref(self, &type_ref, def.stmt()).0;
+            return resolve_type_ref(self, &type_ref, def.stmt(self.db)).0;
         }
 
         match def {
@@ -193,11 +223,12 @@ impl TyContext<'_> {
                     raw.widen()
                 }
             }
-            FunctionDef::Def { stmt, .. } => {
-                if let Some(ty) = self.cx.memo.func_ret_ty.get(stmt) {
+            FunctionDef::Def { func } => {
+                let stmt = func.def_stmt(self.db);
+                if let Some(ty) = self.cx.memo.file(stmt.file).func_ret_ty.get(&stmt.value) {
                     return ty.clone();
                 }
-                if !self.cx.active_func_ret_ty.insert(*stmt) {
+                if !self.cx.active_func_ret_ty.insert(stmt) {
                     return self.unknown_ty();
                 }
 
@@ -231,9 +262,13 @@ impl TyContext<'_> {
                     Ty::union(return_tys.into_iter())
                 };
 
-                self.cx.active_func_ret_ty.remove(stmt);
+                self.cx.active_func_ret_ty.remove(&stmt);
                 if self.cx.active_params.is_empty() && self.cx.active_func_ret_ty.is_empty() {
-                    self.cx.memo.func_ret_ty.insert(*stmt, ty.clone());
+                    self.cx
+                        .memo
+                        .file_mut(stmt.file)
+                        .func_ret_ty
+                        .insert(stmt.value, ty.clone());
                 }
                 ty
             }

@@ -126,7 +126,10 @@ pub(crate) fn module_diagnostics(db: &Database, file_id: FileId) -> Vec<Diagnost
         if call.ext_name.is_empty() {
             continue;
         }
-        let Ok(Some(loaded)) = db.load_file(&call.bzl_file, file_id) else {
+        let Ok(Some(loaded)) = db
+            .gcx
+            .with_tcx(db, |tcx| tcx.load_dependency(file, &call.bzl_file))
+        else {
             continue;
         };
         let exported = sema

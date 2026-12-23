@@ -23,6 +23,7 @@ use crate::def::ExprId;
 use crate::def::LoadItem;
 use crate::def::Stmt;
 use crate::def::StmtId;
+use crate::def::resolver::Export;
 use crate::def::resolver::Resolver;
 use crate::def::scope::FunctionDef;
 use crate::def::scope::ScopeDef;
@@ -79,7 +80,11 @@ impl Proof<'_, '_> {
     }
 
     fn check(&mut self, key: Key, depth: usize) -> Option<bool> {
-        if let Some(value) = self.tcx.cx.memo.termination.get(&key) {
+        let file = match key {
+            Key::Call(id) | Key::SpecializedCall(id) => id.file,
+            Key::Definition(stmt) => stmt.file,
+        };
+        if let Some(value) = self.tcx.cx.memo.file(file).termination.get(&key) {
             return Some(*value);
         }
         self.step(depth)?;
@@ -89,7 +94,12 @@ impl Proof<'_, '_> {
         let result = self.compute(key, depth);
         self.tcx.cx.active_termination.remove(&key);
         if let Some(value) = result {
-            self.tcx.cx.memo.termination.insert(key, value);
+            self.tcx
+                .cx
+                .memo
+                .file_mut(file)
+                .termination
+                .insert(key, value);
         }
         result
     }
@@ -146,8 +156,8 @@ impl Proof<'_, '_> {
             ScopeDef::BuiltinFunction(func) => {
                 Some(resolve_builtin_type_ref(db, func.ret_type_ref(db)).0 == Ty::never())
             }
-            ScopeDef::Function(FunctionDef::Def { stmt, .. }) => {
-                self.check(Key::Definition(stmt), depth + 1)
+            ScopeDef::Function(FunctionDef::Def { func }) => {
+                self.check(Key::Definition(func.def_stmt(db)), depth + 1)
             }
             ScopeDef::Function(FunctionDef::Lambda { body, .. }) => {
                 self.check(Key::Call(FileExprId::new(body.file, body.value)), depth + 1)
@@ -160,7 +170,15 @@ impl Proof<'_, '_> {
                 if !self.tcx.cx.specialized_params.contains(&key) {
                     return None;
                 }
-                let bound = match self.tcx.cx.memo.type_of_param.get(&key)?.kind() {
+                let bound = match self
+                    .tcx
+                    .cx
+                    .memo
+                    .file(key.file)
+                    .type_of_param
+                    .get(&key.param)?
+                    .kind()
+                {
                     TyKind::Function(def) => ScopeDef::Function(def.clone()),
                     TyKind::BuiltinFunction(func) => ScopeDef::BuiltinFunction(*func),
                     TyKind::IntrinsicFunction(func, _) => ScopeDef::IntrinsicFunction(*func),
@@ -181,12 +199,23 @@ impl Proof<'_, '_> {
                     // control-flow proof must not load that graph. Normal analysis
                     // still resolves imports when a symbol is actually requested.
                     None if item.file.is_external(db) => return None,
-                    None => db
-                        .load_file(load_stmt.module(db), item.file.id(db))
+                    None => self
+                        .tcx
+                        .load_module(item.file, load_stmt.module(db))
                         .ok()??,
                 };
-                let exported = Resolver::resolve_export_in_file(db, loaded, &Name::from_str(name))?;
-                self.definition(exported.into(), depth + 1)
+                let name = Name::from_str(name);
+                let exported = Resolver::resolve_export_in_file(db, loaded, &name);
+                if let Some(Export::Function(FunctionDef::Def { func })) = &exported {
+                    self.tcx.record_function(item.file, loaded, name, *func);
+                } else if matches!(exported, Some(Export::Variable(_))) {
+                    self.tcx.record_variable(item.file, loaded, name);
+                } else if matches!(exported, Some(Export::LoadItem(_))) {
+                    self.tcx.record_reexport(item.file, loaded, name);
+                } else {
+                    self.tcx.depend_on_file(item.file, loaded);
+                }
+                self.definition(exported?.into(), depth + 1)
             }
             ScopeDef::Variable(var) => {
                 let source = var.source?;

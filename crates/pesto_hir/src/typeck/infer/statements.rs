@@ -298,10 +298,11 @@ impl TyContext<'_> {
             }
 
             if matches!(
-                self.cx.memo.definition_is_used.get(&InFile {
-                    file,
-                    value: Either::Left(expr),
-                }),
+                self.cx
+                    .memo
+                    .file(file)
+                    .definition_is_used
+                    .get(&Either::Left(expr)),
                 Some(false)
             ) {
                 self.add_expr_diagnostic_warning(
@@ -328,10 +329,13 @@ impl TyContext<'_> {
                 _ => None,
             })
         {
-            if !self.cx.memo.definition_is_used.contains_key(&InFile {
-                file,
-                value: Either::Right(stmt),
-            }) {
+            if !self
+                .cx
+                .memo
+                .file(file)
+                .definition_is_used
+                .contains_key(&Either::Right(stmt))
+            {
                 fn maybe_add_diagnostic(
                     tcx: &mut TyContext<'_>,
                     file: File,
@@ -363,6 +367,12 @@ impl TyContext<'_> {
         }
     }
 
+    /// A complete check is published together with its export summary.
+    /// A hover or a partially inferred file alone cannot satisfy this test.
+    pub fn has_checked_file(&self, file: File) -> bool {
+        self.cx.memo.file(file).exports.is_some()
+    }
+
     pub fn diagnostics_for_file(&mut self, file: File) -> Vec<Diagnostic> {
         let module = module(self.db, file);
 
@@ -383,6 +393,7 @@ impl TyContext<'_> {
             if !self.shared_state.options.allow_unused_definitions {
                 self.report_unused_definitions(file);
             }
+            self.remember_bindings(file);
             let exports = self.export_summary(file);
             self.cx.memo.files.entry(file).or_default().exports = Some(exports.into());
         }

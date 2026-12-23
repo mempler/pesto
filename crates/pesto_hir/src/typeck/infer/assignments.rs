@@ -35,12 +35,7 @@ impl TyContext<'_> {
         expected_ty: Option<Ty>,
         execution_scope: ExecutionScopeId,
     ) -> Ty {
-        let cached_ty = self
-            .cx
-            .memo
-            .type_of_expr
-            .get(&FileExprId::new(file, expr))
-            .cloned();
+        let cached_ty = self.cx.memo.file(file).type_of_expr.get(&expr).cloned();
         cached_ty.unwrap_or_else(|| {
             source
                 .and_then(|source| {
@@ -51,13 +46,7 @@ impl TyContext<'_> {
                         execution_scope,
                         Some(expr),
                     );
-                    transient.or_else(|| {
-                        self.cx
-                            .memo
-                            .type_of_expr
-                            .get(&FileExprId::new(file, expr))
-                            .cloned()
-                    })
+                    transient.or_else(|| self.cx.memo.file(file).type_of_expr.get(&expr).cloned())
                 })
                 .unwrap_or_else(|| self.unknown_ty())
         })
@@ -72,7 +61,7 @@ impl TyContext<'_> {
         target: Option<ExprId>,
     ) -> Option<Ty> {
         let key = FileExprId::new(file, source);
-        if self.cx.memo.source_assign_done.contains(&key) {
+        if self.cx.memo.file(file).source_assign_done.contains(&source) {
             return None;
         }
         if !self.cx.source_assign_in_progress.insert(key) {
@@ -82,7 +71,11 @@ impl TyContext<'_> {
             self.infer_source_expr_assign_inner(file, source, expected_ty, execution_scope, target);
         self.cx.source_assign_in_progress.remove(&key);
         if self.cx.active_params.is_empty() && self.cx.flow_node_in_progress.is_empty() {
-            self.cx.memo.source_assign_done.insert(key);
+            self.cx
+                .memo
+                .file_mut(file)
+                .source_assign_done
+                .insert(source);
         }
         target_ty
     }
@@ -183,6 +176,15 @@ impl TyContext<'_> {
             }
             return target.map(|_| self.unknown_ty());
         };
+        // A list can contain an unbound name even though the iterable
+        // itself is bound. The source already reports the error. Assigning
+        // Unbound to the loop target would also flag its definition and
+        // each later read, depending on which expression was queried first.
+        let sub_ty = if sub_ty.is_unbound() {
+            self.unknown_ty()
+        } else {
+            sub_ty
+        };
         if targets.len() == 1 {
             self.assign_expr_source_ty(
                 file,
@@ -244,11 +246,9 @@ impl TyContext<'_> {
                 if execution_scope != ExecutionScopeId::Module || name.as_str().starts_with('_') {
                     self.cx
                         .memo
+                        .file_mut(file)
                         .definition_is_used
-                        .entry(InFile {
-                            file,
-                            value: Either::Left(expr),
-                        })
+                        .entry(Either::Left(expr))
                         .or_insert(false);
                 }
                 // If we have an expected type from a type comment, use that.
@@ -498,11 +498,9 @@ impl TyContext<'_> {
             {
                 self.cx
                     .memo
+                    .file_mut(file)
                     .definition_is_used
-                    .entry(InFile {
-                        file,
-                        value: Either::Left(expr),
-                    })
+                    .entry(Either::Left(expr))
                     .or_insert(false);
             }
             _ => node.walk_child_exprs(|expr| {

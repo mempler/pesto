@@ -23,6 +23,7 @@ use crate::def::Expr;
 use crate::def::ExprId;
 use crate::def::ExprPtr;
 use crate::def::Function;
+use crate::def::FunctionMetadata;
 use crate::def::Literal;
 use crate::def::LoadItem;
 use crate::def::LoadItemId;
@@ -116,17 +117,17 @@ impl LoweringContext<'_> {
                     .map(Self::lower_type)
                     .or_else(|| spec.map(|spec| spec.1));
                 let stmts = self.lower_suite_opt(node.suite());
-                let func = Function::new(
-                    self.db,
-                    self.file,
+                let func = self.alloc_function(FunctionMetadata {
+                    stmt: Some(self.module.stmts.next_id()),
                     name,
                     ret_type_ref,
                     doc,
-                    ptr.syntax_node_ptr(),
+                    ptr: ptr.syntax_node_ptr(),
                     params,
-                );
+                });
                 let stmt = self.alloc_stmt(Stmt::Def { func, stmts }, ptr);
-                for (i, param) in func.params(self.db).iter().enumerate() {
+                let params = &self.module.functions[func.index()].params;
+                for (i, param) in params.iter().enumerate() {
                     self.module.param_to_def_stmt.insert(*param, (stmt, i));
                 }
                 return stmt;
@@ -247,18 +248,17 @@ impl LoweringContext<'_> {
             }
             ast::Expression::Lambda(node) => {
                 let params = self.lower_params_opt(node.parameters(), &[], None);
-                let func = Function::new(
-                    self.db,
-                    self.file,
-                    Name::new_inline("lambda"),
-                    None,
-                    None,
-                    ptr.syntax_node_ptr(),
+                let func = self.alloc_function(FunctionMetadata {
+                    stmt: None,
+                    name: Name::new_inline("lambda"),
+                    ret_type_ref: None,
+                    doc: None,
+                    ptr: ptr.syntax_node_ptr(),
                     params,
-                );
+                });
                 let body = self.lower_expr_opt(node.body());
                 let expr = self.alloc_expr(Expr::Lambda { func, body }, ptr);
-                for param in func.params(self.db) {
+                for param in &self.module.functions[func.index()].params {
                     self.module.param_to_lambda_expr.insert(*param, expr);
                 }
                 return expr;
@@ -706,6 +706,15 @@ impl LoweringContext<'_> {
 
     fn lower_type_opt(node: Option<ast::Type>) -> TypeRef {
         node.map_or(TypeRef::Unknown, Self::lower_type)
+    }
+
+    fn alloc_function(&mut self, metadata: FunctionMetadata) -> Function {
+        let index = u32::try_from(self.module.functions.len()).expect("too many functions");
+        self.module.functions.push(metadata);
+        Function {
+            file: self.file,
+            index,
+        }
     }
 
     fn alloc_stmt(&mut self, stmt: Stmt, ptr: StmtPtr) -> StmtId {
