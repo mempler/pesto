@@ -44,6 +44,12 @@ case "$*" in
         echo '{"versions":["1.0.0"],"homepage":"https://example.invalid/"}'
         exit 0 ;;
 esac
+version=8.0.0
+bzlmod=false
+if test -f .bazelversion; then
+    version=$(cat .bazelversion)
+    bzlmod=true
+fi
 case "$1 $2" in
     "info execution_root")
         if test -f fail; then exit 1; fi
@@ -51,10 +57,27 @@ case "$1 $2" in
             touch waiting
             while test -f block; do sleep .02; done
         fi
-        printf 'execution_root: %s/_main\noutput_base: %s/out\nrelease: release 8.0.0\nstarlark-semantics: enable_bzlmod=false\nworkspace: %s\n' "$PWD" "$PWD" "$PWD"
+        printf 'execution_root: %s/_main\noutput_base: %s/out\nrelease: release %s\nstarlark-semantics: enable_bzlmod=%s\nworkspace: %s\n' "$PWD" "$PWD" "$version" "$bzlmod" "$PWD"
         ;;
+    "mod dump_repo_mapping")
+        # Only the main repository imports demo and missing.
+        if test -n "$3"; then echo '{}'; exit 0; fi
+        case "$version" in
+            8.9.0) repo=old+ ;;
+            9.3.2)
+                touch mapping_waiting
+                while test -f block_mapping; do sleep .02; done
+                repo=middle+ ;;
+            *) repo=new+ ;;
+        esac
+        printf '{"demo":"%s","missing":"missing+"}\n' "$repo" ;;
+    "fetch --repo")
+        test "$3" = "@@missing+" && test -f available || exit 1
+        mkdir -p 'out/external/missing+'
+        echo 'value = 1' > 'out/external/missing+/defs.bzl' ;;
     "info build-language"|"help flags-as-proto") ;;
     "query "*)
+        if test "$2" = "--keep_going" && test -f fail_external_query; then exit 1; fi
         if test -f block_query; then
             touch query_waiting
             while test -f block_query; do sleep .02; done
@@ -135,6 +158,15 @@ impl Client {
     }
 
     fn request(&mut self, id: i32, method: &str, params: Value) -> Value {
+        self.request_result(id, method, params).unwrap()
+    }
+
+    fn request_result(
+        &mut self,
+        id: i32,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, lsp_server::ResponseError> {
         Message::Request(Request::new(id.into(), method.into(), params))
             .write(self.child.stdin.as_mut().unwrap())
             .unwrap();
@@ -147,7 +179,7 @@ impl Client {
             if let Message::Response(response) = message
                 && response.id == id.into()
             {
-                return response.response_result.unwrap();
+                return response.response_result;
             }
         }
     }
@@ -166,6 +198,24 @@ impl Client {
                     .is_some_and(|s| s.contains(&format!("Bazel {state}.")))
             {
                 return;
+            }
+        }
+    }
+
+    fn wait_diagnostics(&self, uri: &str, empty: bool) -> Value {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let msg = self
+                .messages
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("waiting for diagnostics");
+            if let Message::Notification(note) = msg
+                && note.method == "textDocument/publishDiagnostics"
+                && note.params["uri"] == uri
+                && note.params["diagnostics"].as_array().unwrap().is_empty() == empty
+            {
+                assert_eq!(note.params["version"], 1);
+                return note.params;
             }
         }
     }
@@ -421,6 +471,190 @@ fn initial_target_query_does_not_delay_first_build_save() {
     );
 }
 
+fn wait_for_external_definition(client: &mut Client, ws: &Workspace, repo: &str) -> Value {
+    let expected = file_uri(ws, &format!("out/external/{repo}/defs.bzl"));
+    let params = json!({
+        "textDocument":{"uri":file_uri(ws, "sample.bzl")},
+        "position":{"line":0,"character":9}
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    // A read racing both configuration and mapping publication can legitimately
+    // receive ContentModified. Only retry those reads within the same deadline.
+    let read =
+        |client: &mut Client, id, method| match client.request_result(id, method, params.clone()) {
+            Ok(value) => value,
+            Err(err) if err.code == lsp_server::ErrorCode::ContentModified as i32 => Value::Null,
+            Err(err) => panic!("{method}: {err:?}"),
+        };
+    loop {
+        let label = read(client, 10, "pesto/resolveLabel");
+        let definition = read(client, 11, "textDocument/definition");
+        if label["location"]["uri"] == expected
+            && definition[0]["uri"] == expected
+            && client.request(12, "pesto/workspaceStatus", json!({}))["bazel"] == "ready"
+        {
+            return definition;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected {expected}, got {label}, {definition}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn failed_fetch_recovers_on_retry_without_a_configuration_edit() {
+    let ws = Workspace::new("recover_fetch");
+    fs::write(ws.0.join(".bazelversion"), "9.4.0\n").unwrap();
+    let mut client = Client::indexed(&ws, &["--disable_bcr_network"]);
+    client.wait_status("ready");
+    client.open(
+        &file_uri(&ws, "sample.bzl"),
+        "load('@missing//:defs.bzl', 'value')\nresult = value\n",
+    );
+    client.wait_status("partial");
+    let uri = file_uri(&ws, "sample.bzl");
+    let diagnostics = client.wait_diagnostics(&uri, false);
+    assert!(diagnostics.to_string().contains("@missing//:defs.bzl"));
+    let status = client.request(5, "pesto/workspaceStatus", json!({}));
+    assert_eq!(status["bazel"], "partial", "{status}");
+    assert!(
+        status["message"].as_str().unwrap().contains("missing"),
+        "{status}"
+    );
+
+    fs::write(ws.0.join("available"), "").unwrap();
+    client.request(6, "pesto/retryWorkspace", json!({}));
+    client.wait_diagnostics(&uri, true);
+    wait_for_external_definition(&mut client, &ws, "missing+");
+    assert_eq!(
+        client.request(7, "pesto/workspaceStatus", json!({}))["bazel"],
+        "ready"
+    );
+    client.shutdown();
+    let calls = fs::read_to_string(ws.0.join("calls")).unwrap();
+    assert_eq!(
+        calls.matches(" fetch --repo @@missing+").count(),
+        2,
+        "{calls}"
+    );
+}
+
+#[test]
+fn failed_fetch_stays_partial_when_explicit_retry_also_fails() {
+    let ws = Workspace::new("repeat_fetch");
+    fs::write(ws.0.join(".bazelversion"), "9.4.0\n").unwrap();
+    let mut client = Client::indexed(&ws, &["--disable_bcr_network"]);
+    client.wait_status("ready");
+    client.open(
+        &file_uri(&ws, "sample.bzl"),
+        "load('@missing//:defs.bzl', 'value')\nresult = value\n",
+    );
+    client.wait_status("partial");
+    client.request(6, "pesto/retryWorkspace", json!({}));
+    client.wait_status("partial");
+    assert_eq!(
+        client.request(7, "pesto/workspaceStatus", json!({}))["bazel"],
+        "partial"
+    );
+    client.shutdown();
+    let calls = fs::read_to_string(ws.0.join("calls")).unwrap();
+    assert_eq!(
+        calls.matches(" fetch --repo @@missing+").count(),
+        2,
+        "{calls}"
+    );
+}
+
+fn versioned_workspace(name: &str) -> Workspace {
+    let ws = Workspace::new(name);
+    fs::write(ws.0.join(".bazelversion"), "8.9.0\n").unwrap();
+    for repo in ["old+", "middle+", "new+"] {
+        let root = ws.0.join("out/external").join(repo);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("defs.bzl"), format!("value = '{repo}'\n")).unwrap();
+    }
+    ws
+}
+
+fn open_versioned_workspace(ws: &Workspace) -> Client {
+    let mut client = Client::indexed(ws, &["--disable_bcr_network", "--no_fetch"]);
+    client.wait_status("ready");
+    client.open(
+        &file_uri(ws, "sample.bzl"),
+        "load('@demo//:defs.bzl', 'value')\nresult = value\n",
+    );
+    client
+}
+
+fn change_bazel_version(client: &mut Client, ws: &Workspace, version: &str) {
+    fs::write(ws.0.join(".bazelversion"), version).unwrap();
+    client.notify(
+        "workspace/didChangeWatchedFiles",
+        json!({"changes":[{"uri":file_uri(ws, ".bazelversion"),"type":2}]}),
+    );
+}
+
+#[test]
+fn bazel_version_change_resolves_the_same_definition_as_a_fresh_server() {
+    let ws = versioned_workspace("version_change");
+    let mut client = open_versioned_workspace(&ws);
+    wait_for_external_definition(&mut client, &ws, "old+");
+    change_bazel_version(&mut client, &ws, "9.4.0");
+    let live = wait_for_external_definition(&mut client, &ws, "new+");
+    client.shutdown();
+
+    let mut fresh = open_versioned_workspace(&ws);
+    assert_eq!(live, wait_for_external_definition(&mut fresh, &ws, "new+"));
+    fresh.shutdown();
+}
+
+#[test]
+fn rc_changes_reinitialize_bazel_without_losing_the_open_draft() {
+    let ws = versioned_workspace("rc_reload");
+    let mut client = open_versioned_workspace(&ws);
+    wait_for_external_definition(&mut client, &ws, "old+");
+    for (name, version, expected) in [
+        (".bazeliskrc", "9.4.0", "new+"),
+        (".bazelrc", "8.9.0", "old+"),
+        ("ci.bazelrc", "9.4.0", "new+"),
+    ] {
+        // Change the mock tool's answers, then send only the rc event.
+        fs::write(ws.0.join(".bazelversion"), version).unwrap();
+        fs::write(ws.0.join(name), "# updated\n").unwrap();
+        client.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({"changes":[{"uri":file_uri(&ws, name),"type":2}]}),
+        );
+        wait_for_external_definition(&mut client, &ws, expected);
+    }
+    client.shutdown();
+    let calls = fs::read_to_string(ws.0.join("calls")).unwrap();
+    assert_eq!(calls.matches("info execution_root").count(), 4, "{calls}");
+    assert_eq!(calls.matches("info build-language").count(), 4, "{calls}");
+}
+
+#[test]
+fn bazel_version_change_supersedes_a_blocked_mapping_refresh() {
+    let ws = versioned_workspace("version_in_flight");
+    let mut client = open_versioned_workspace(&ws);
+    wait_for_external_definition(&mut client, &ws, "old+");
+    fs::write(ws.0.join("block_mapping"), "").unwrap();
+    change_bazel_version(&mut client, &ws, "9.3.2");
+    let deadline = Instant::now() + TIMEOUT;
+    while !ws.0.join("mapping_waiting").exists() {
+        assert!(Instant::now() < deadline, "mapping refresh never started");
+        thread::sleep(Duration::from_millis(10));
+    }
+    change_bazel_version(&mut client, &ws, "9.4.0");
+    // The owner must see the final version before the superseded tool returns.
+    client.request(5, "pesto/workspaceStatus", json!({}));
+    fs::remove_file(ws.0.join("block_mapping")).unwrap();
+    wait_for_external_definition(&mut client, &ws, "new+");
+    client.shutdown();
+}
+
 #[test]
 fn no_fetch_reports_missing_dependencies_without_querying_them() {
     let ws = Workspace::new("no_fetch");
@@ -600,6 +834,56 @@ fn explicit_coverage_and_no_action_for_computed_names() {
 }
 
 #[test]
+fn rename_rules_rust_lint_config_across_packages_without_external_sources() {
+    let ws = Workspace::new("rename_lint_config");
+    let root = "load('@rules_rust//cargo:defs.bzl', 'extract_cargo_lints')\n\
+                extract_cargo_lints(name='lints', manifest='Cargo.toml')\n";
+    fs::write(ws.0.join("BUILD.bazel"), root).unwrap();
+    fs::create_dir(ws.0.join("app")).unwrap();
+    fs::write(
+        ws.0.join("app/BUILD.bazel"),
+        "load('@rules_rust//rust:defs.bzl', 'rust_binary', 'rust_test')\n\
+         rust_binary(name='app', lint_config='//:lints')\n\
+         rust_test(name='test', lint_config='//:lints', tags=['//:lints'])\n",
+    )
+    .unwrap();
+    let mut client = Client::indexed(&ws, &["--local_only"]);
+    client.wait_index("ready");
+    let uri = file_uri(&ws, "BUILD.bazel");
+    client.open(&uri, root);
+    let edit = client.request(
+        10,
+        "textDocument/rename",
+        json!({
+            "textDocument":{"uri":uri},
+            "position":{"line":1, "character":27},
+            "newName":"strict"
+        }),
+    );
+    let mut edits = Vec::new();
+    for doc in edit["documentChanges"].as_array().unwrap() {
+        for item in doc["edits"].as_array().unwrap() {
+            edits.push((
+                doc["textDocument"]["uri"].as_str().unwrap().to_owned(),
+                item["range"]["start"]["line"].as_u64().unwrap(),
+                item["newText"].as_str().unwrap().to_owned(),
+            ));
+        }
+    }
+    edits.sort();
+    let app = file_uri(&ws, "app/BUILD.bazel");
+    assert_eq!(
+        edits,
+        [
+            (uri, 1, "strict".to_owned()),
+            (app.clone(), 1, "//:strict".to_owned()),
+            (app, 2, "//:strict".to_owned())
+        ]
+    );
+    client.shutdown();
+}
+
+#[test]
 fn edits_keep_the_open_document_uri() {
     let ws = Workspace::new("original_uri");
     let mut c = Client::initialize(
@@ -678,6 +962,151 @@ fn bazel_startup_args_precede_commands_in_check_and_server() {
             .lines()
             .all(|l| l.contains("--batch --output_base=/tmp/test path "))
     );
+}
+
+#[test]
+fn check_requires_a_path_before_starting_bazel() {
+    let ws = Workspace::new("check_missing_path");
+    for args in [&[][..], &["--local_only"]] {
+        let result = ws.command("check").args(args).output().unwrap();
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        let usage = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            usage.contains("Usage:") && usage.contains("<PATHS>"),
+            "{usage}"
+        );
+    }
+    assert!(!ws.0.join("calls").exists());
+
+    let valid = ws.command("check").arg("sample.bzl").output().unwrap();
+    assert!(valid.status.success(), "{valid:?}");
+    assert!(ws.0.join("calls").exists());
+
+    fs::write(ws.0.join("broken.bzl"), "bad(\n").unwrap();
+    let invalid = ws
+        .command("check")
+        .args(["--local_only", "sample.bzl", "broken.bzl"])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(1), "{invalid:?}");
+    assert!(String::from_utf8_lossy(&invalid.stdout).contains("broken.bzl"));
+}
+
+#[test]
+fn check_fetch_failure_warns_once_per_repo_without_retrying_on_reanalysis() {
+    let ws = Workspace::new("check_failed_fetch");
+    fs::write(ws.0.join(".bazelversion"), "9.4.0\n").unwrap();
+    for file in ["sample.bzl", "other.bzl"] {
+        fs::write(
+            ws.0.join(file),
+            "load('@missing//:defs.bzl', 'value')\nresult = value\n",
+        )
+        .unwrap();
+    }
+
+    let output = ws.command("check").arg(".").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let calls = fs::read_to_string(ws.0.join("calls")).unwrap();
+    assert_eq!(
+        calls.matches(" fetch --repo @@missing+").count(),
+        1,
+        "{calls}"
+    );
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        report.matches("Failed to fetch @@missing+").count(),
+        1,
+        "{report}"
+    );
+    assert!(report.contains("incomplete"), "{report}");
+    assert!(report.contains("passed with 3 warnings"), "{report}");
+}
+
+#[test]
+fn check_fetch_policies_and_success_keep_existing_warning_behavior() {
+    let ws = Workspace::new("check_fetch_policy");
+    fs::write(ws.0.join(".bazelversion"), "9.4.0\n").unwrap();
+    fs::write(
+        ws.0.join("sample.bzl"),
+        "load('@missing//:defs.bzl', 'value')\nresult = value\n",
+    )
+    .unwrap();
+    for policy in ["--local_only", "--no_fetch"] {
+        let output = ws
+            .command("check")
+            .args([policy, "sample.bzl"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(!report.contains("Failed to fetch"), "{report}");
+        assert!(report.contains("passed with 1 warning"), "{report}");
+        if policy == "--local_only" {
+            assert!(!ws.0.join("calls").exists());
+        } else {
+            let calls = fs::read_to_string(ws.0.join("calls")).unwrap();
+            assert!(!calls.contains(" fetch "), "{calls}");
+        }
+    }
+
+    fs::write(ws.0.join("available"), "").unwrap();
+    let output = ws.command("check").arg("sample.bzl").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let calls = fs::read_to_string(ws.0.join("calls")).unwrap();
+    assert_eq!(
+        calls.matches(" fetch --repo @@missing+").count(),
+        1,
+        "{calls}"
+    );
+}
+
+#[test]
+fn check_fetch_reports_only_failures_after_batch_fallback() {
+    let ws = Workspace::new("check_partial_fetch");
+    fs::write(ws.0.join(".bazelversion"), "9.4.0\n").unwrap();
+    fs::write(ws.0.join("available"), "").unwrap();
+    fs::write(
+        ws.0.join("sample.bzl"),
+        "load('@missing//:defs.bzl', 'value')\nload('@demo//:defs.bzl', 'other')\nresult = value + other\n",
+    )
+    .unwrap();
+    let output = ws.command("check").arg("sample.bzl").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let calls = fs::read_to_string(ws.0.join("calls")).unwrap();
+    assert_eq!(calls.matches(" fetch --repo=").count(), 1, "{calls}");
+    assert_eq!(calls.matches(" fetch --repo @@new+").count(), 1, "{calls}");
+    assert_eq!(
+        calls.matches(" fetch --repo @@missing+").count(),
+        1,
+        "{calls}"
+    );
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(report.contains("Failed to fetch @@new+"), "{report}");
+    assert!(!report.contains("Failed to fetch @@missing+"), "{report}");
+}
+
+#[test]
+fn check_fetch_via_workspace_query_keeps_real_errors_fatal() {
+    let ws = Workspace::new("check_query_failure");
+    fs::write(ws.0.join("fail_external_query"), "").unwrap();
+    fs::write(ws.0.join("broken.bzl"), "bad(\n").unwrap();
+    fs::write(
+        ws.0.join("sample.bzl"),
+        "load('@missing//:defs.bzl', 'value')\nresult = value\n",
+    )
+    .unwrap();
+    let output = ws.command("check").arg(".").output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let calls = fs::read_to_string(ws.0.join("calls")).unwrap();
+    assert_eq!(
+        calls.matches(" query --keep_going @@missing//...").count(),
+        1,
+        "{calls}"
+    );
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(report.contains("broken.bzl"), "{report}");
+    assert!(report.contains("Failed to fetch @@missing"), "{report}");
 }
 
 #[test]
@@ -914,8 +1343,12 @@ fn watched_build_refreshes_query_evidence_only_for_disk_contents() {
     }
 }
 
+#[path = "workspace_io/build_labels.rs"]
+mod build_labels;
 #[path = "workspace_io/explain.rs"]
 mod explain;
+#[path = "workspace_io/file_rules.rs"]
+mod file_rules;
 #[path = "workspace_io/stubs.rs"]
 mod stubs;
 
