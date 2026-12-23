@@ -1,48 +1,33 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="512" height="512">
-  <defs>
-    <radialGradient id="bg" cx="50%" cy="48%" r="70%">
-      <stop offset="0%" stop-color="#24352B" />
-      <stop offset="65%" stop-color="#18201D" />
-      <stop offset="100%" stop-color="#131916" />
-    </radialGradient>
-  </defs>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">Pesto — basil leaf, mortar and pestle</title>
 
-  <!-- Full-bleed dark slate background -->
-  <rect x="0" y="0" width="256" height="256" fill="url(#bg)" />
+  <g id="foot">
+    <path fill="#008338" d="M76 216H180L196 236H60Z"/>
+    <path fill="#5AC546" d="M76 216H128L108 236H60Z"/>
+    <path fill="#005A32" d="M128 216L148 236H108Z"/>
+  </g>
 
-  <!-- Subtle grounded shadow under pedestal -->
-  <polygon points="74,217 128,225 182,217 128,211" fill="#0D1311" opacity="0.7" />
+  <g id="rim">
+    <path fill="#76D275" d="M24 112L76 96H180L232 112L180 132H76Z"/>
+    <path fill="#004526" d="M38 116L80 104H176L218 116L180 132H76Z"/>
+  </g>
 
-  <!-- Back mortar cavity -->
-  <polygon points="48,126 90,112 166,112 208,126 168,140 88,140" fill="#122E17" />
+  <g id="basil">
+    <path fill="#43A047" d="M16 32L72 44L96 68L108 124L52 112L28 88Z"/>
+    <path fill="#A7E94E" d="M16 32L72 44L96 68L108 124Z"/>
+  </g>
 
-  <!-- Fresh pesto fill inside cavity -->
-  <polygon points="62,128 100,116 156,116 194,128 168,140 88,140" fill="#52B756" />
+  <g id="pestle">
+    <path fill="#00701A" d="M120 128L174 56L170 48L180 24L208 16L236 44L224 68L212 72L170 128Z"/>
+    <path fill="#5AC546" d="M120 128L174 56L170 48L180 24L208 52L151 128Z"/>
+    <path fill="#A7E94E" d="M180 24L208 16L236 44L208 52Z"/>
+  </g>
 
-  <!-- Bazel-style faceted basil leaves (tucked cleanly into bowl) -->
-  <!-- Center sprout diamond -->
-  <polygon points="124,66 124,132 103,94" fill="#81C784" />
-  <polygon points="124,66 145,94 124,132" fill="#43A047" />
-  <!-- Main left leaf split down central vein -->
-  <polygon points="56,54 103,72 118,140" fill="#76D275" />
-  <polygon points="56,54 118,140 70,114" fill="#43A047" />
-
-  <!-- Angled geometric pestle (submerged into bowl behind front rim) -->
-  <polygon points="173,42 185,51 124,142 111,134" fill="#A5D6A7" />
-  <polygon points="185,51 197,60 137,146 124,142" fill="#43A047" />
-  <polygon points="173,42 190,43 197,60 185,51" fill="#DCF2DE" />
-
-  <!-- Front faceted mortar rim bevel -->
-  <polygon points="44,126 88,140 88,150 48,136" fill="#76D275" />
-  <polygon points="88,140 168,140 168,150 88,150" fill="#66BB6A" />
-  <polygon points="168,140 212,126 208,136 168,150" fill="#43A047" />
-
-  <!-- Front faceted mortar bowl body -->
-  <polygon points="48,136 88,150 98,199 72,185" fill="#43A047" />
-  <polygon points="88,150 168,150 158,199 98,199" fill="#2E7D32" />
-  <polygon points="168,150 208,136 184,185 158,199" fill="#1B5E20" />
-
-  <!-- Faceted pedestal base -->
-  <polygon points="98,199 128,199 128,219 84,215" fill="#2E7D32" />
-  <polygon points="128,199 158,199 172,215 128,219" fill="#144519" />
+  <g id="mortar">
+    <path fill="#2FAC47" d="M24 112L76 128H180L232 112V164L180 216H76L24 164Z"/>
+    <path fill="#A7E94E" d="M24 112L76 128H128L76 164Z"/>
+    <path fill="#76D65D" d="M232 112L180 128H128L180 164Z"/>
+    <path fill="#008338" d="M24 164H76L128 216H76Z"/>
+    <path fill="#005A32" d="M232 164H180L128 216H180Z"/>
+  </g>
 </svg>
