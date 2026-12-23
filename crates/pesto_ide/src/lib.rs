@@ -64,6 +64,7 @@ pub use crate::semantic_tokens::semantic_token_modifier;
 pub use crate::signature_help::ParameterInfo;
 pub use crate::signature_help::SignatureHelp;
 pub use crate::signature_help::SignatureInfo;
+pub use crate::type_explanation::TypeExplanation;
 pub use crate::workspace_symbols::WorkspaceSymbol;
 
 mod bazeliskrc;
@@ -95,6 +96,7 @@ mod semantic_tokens;
 mod show_hir;
 mod show_syntax_tree;
 mod signature_help;
+mod type_explanation;
 mod util;
 mod will_rename_files;
 mod workspace_symbols;
@@ -117,8 +119,35 @@ pub(crate) struct Database {
 }
 
 impl Database {
+    fn advance_inference_revision(&mut self) -> Arc<GlobalContext> {
+        let next = self.gcx.next_revision();
+        std::mem::replace(&mut self.gcx, Arc::new(next))
+    }
+
+    // Stub and Bazel refreshes finish independently. Each updates only the
+    // input it owns, preserving the newest version of the other input.
+    fn replace_builtin_inputs(&mut self, builtins: Option<Builtins>, rules: Option<Builtins>) {
+        let previous = self.advance_inference_revision();
+        let _guard = previous.cancel();
+        self.workspace_index.invalidate_proofs();
+        if let Some(defs) = self.builtin_defs {
+            if let Some(builtins) = builtins {
+                defs.set_builtins(self).to(builtins);
+            }
+            if let Some(rules) = rules {
+                defs.set_rules(self).to(rules);
+            }
+        } else {
+            self.builtin_defs = Some(BuiltinDefs::new(
+                self,
+                builtins.unwrap_or_default(),
+                rules.unwrap_or_default(),
+            ));
+        }
+    }
+
     fn apply_file_changes(&mut self, changes: Vec<(FileId, FileChange)>) {
-        let gcx = Arc::clone(&self.gcx);
+        let gcx = self.advance_inference_revision();
         let _guard = gcx.cancel();
         let mut stale_packages = std::collections::BTreeSet::new();
         for (file_id, change) in changes {
@@ -267,13 +296,7 @@ impl Db for Database {
 
 impl pesto_hir::Db for Database {
     fn set_builtin_defs(&mut self, builtins: Builtins, rules: Builtins) {
-        self.workspace_index.invalidate_proofs();
-        if let Some(defs) = self.builtin_defs {
-            defs.set_builtins(self).to(builtins);
-            defs.set_rules(self).to(rules);
-        } else {
-            self.builtin_defs = Some(BuiltinDefs::new(self, builtins, rules));
-        }
+        self.replace_builtin_inputs(Some(builtins), Some(rules));
     }
 
     fn get_builtin_defs(&self) -> BuiltinDefs {
@@ -282,6 +305,8 @@ impl pesto_hir::Db for Database {
     }
 
     fn set_bazel_prelude_file(&mut self, file_id: FileId) {
+        let previous = self.advance_inference_revision();
+        let _guard = previous.cancel();
         self.workspace_index.invalidate_proofs();
         self.prelude_file = Some(file_id);
     }
@@ -370,6 +395,14 @@ impl Analysis {
         self.db.set_builtin_defs(builtins, rules);
     }
 
+    pub fn set_builtin_globals(&mut self, globals: Builtins) {
+        self.db.replace_builtin_inputs(Some(globals), None);
+    }
+
+    pub fn set_rule_defs(&mut self, rules: Builtins) {
+        self.db.replace_builtin_inputs(None, Some(rules));
+    }
+
     pub fn set_bazel_prelude_file(&mut self, file_id: FileId) {
         self.db.set_bazel_prelude_file(file_id);
     }
@@ -386,8 +419,13 @@ impl Analysis {
         self.db.flag_catalog = Arc::new(catalog);
     }
 
+    pub fn inference_stats(&self) -> String {
+        self.db.gcx.inference_stats()
+    }
+
     pub fn invalidate_type_inference(&mut self) {
-        let _guard = self.db.gcx.cancel();
+        let previous = self.db.advance_inference_revision();
+        let _guard = previous.cancel();
         self.db.workspace_index.invalidate_proofs();
     }
 
@@ -536,7 +574,11 @@ impl AnalysisSnapshot {
     }
 
     pub fn inferred_type(&self, pos: FilePosition) -> Cancellable<Option<String>> {
-        self.query(|db| hover::inferred_type(db, pos))
+        self.query(|db| type_explanation::inferred_type(db, pos))
+    }
+
+    pub fn explain_type(&self, pos: FilePosition) -> Cancellable<Option<TypeExplanation>> {
+        self.query(|db| type_explanation::explain_type(db, pos))
     }
 
     pub fn hover(&self, pos: FilePosition) -> Cancellable<Option<Hover>> {
@@ -878,3 +920,9 @@ impl FileLoader for SimpleFileLoader {
         })
     }
 }
+
+#[cfg(test)]
+mod inference_tests;
+
+#[cfg(test)]
+mod type_explanation_tests;

@@ -55,7 +55,44 @@ pub(crate) fn signature_help(
     // Find the argument node containing the current token.
     let expr = token.parent_ancestors().find_map(ast::CallExpr::cast)?;
     let func = sema.resolve_call_expr(file, &expr)?;
-    let params = func.params(db);
+    // Check if token's direct parent is an `Arguments` node. If so, that means we are at a ',', '(', or ')'.
+    // The active parameter index is equal to the number of commas that we see to the left (including ourselves).
+    // If the number of commas is greater than the number of arguments in the CallExpr, then
+    // the active parameter is considered fake.
+    let active_arg = if ast::Arguments::can_cast(token.parent()?.kind()) {
+        token
+            .siblings_with_tokens(Direction::Prev)
+            .filter_map(pesto_syntax::SyntaxElement::into_token)
+            .filter(|token| token.kind() == T![,])
+            .count()
+    } else {
+        // Otherwise, check if there is a parent `Argument` node. If so, the active parameter index
+        // is equal to the number of `Argument`s to the left of us. The active parameter is never fake
+        // in this scenario.
+        let arg = token.parent_ancestors().find_map(ast::Argument::cast)?;
+        arg.syntax()
+            .siblings(Direction::Prev)
+            .skip(1)
+            .filter_map(ast::Argument::cast)
+            .count()
+    };
+
+    let mut params = func.params(db);
+    // Keep broad macro signatures compact. Expand only the active forwarded
+    // keyword, using the same evidence as hover and completion.
+    let forwarded = if let Some(index) = params.iter().position(|(p, _)| p.is_kwargs_dict(db))
+        && let Some(ast::Argument::Keyword(keyword)) = expr.arguments()?.arguments().nth(active_arg)
+        && let Some(name) = keyword.name().and_then(|name| name.name())
+        && let Some(param) = func
+            .forwarded_kwargs_params(db)
+            .into_iter()
+            .find(|(p, _)| p.name(db).is_some_and(|n| n.as_str() == name.text()))
+    {
+        params.insert(index, param);
+        Some(index)
+    } else {
+        None
+    };
     let param_labels: Vec<String> = params
         .iter()
         .map(|(param, ty)| {
@@ -116,36 +153,21 @@ pub(crate) fn signature_help(
         if index > 0 || is_rule_or_tag {
             label.push_str(", ");
         }
+        if forwarded == Some(index)
+            && !params[..index]
+                .iter()
+                .any(|(param, _)| param.is_args_list(db))
+        {
+            label.push_str("*, ");
+        }
         label.push_str(param_label);
     }
 
     label.push_str(") -> ");
     let _ = write!(&mut label, "{}", func.ret_ty(db).display(db));
 
-    // Check if token's direct parent is an `Arguments` node. If so, that means we are at a ',', '(', or ')'.
-    // The active parameter index is equal to the number of commas that we see to the left (including ourselves).
-    // If the number of commas is greater than the number of arguments in the CallExpr, then
-    // the active parameter is considered fake.
-    let active_arg = if ast::Arguments::can_cast(token.parent()?.kind()) {
-        token
-            .siblings_with_tokens(Direction::Prev)
-            .filter_map(pesto_syntax::SyntaxElement::into_token)
-            .filter(|token| token.kind() == T![,])
-            .count()
-    } else {
-        // Otherwise, check if there is a parent `Argument` node. If so, the active parameter index
-        // is equal to the number of `Argument`s to the left of us. The active parameter is never fake
-        // in this scenario.
-        let arg = token.parent_ancestors().find_map(ast::Argument::cast)?;
-        arg.syntax()
-            .siblings(Direction::Prev)
-            .skip(1)
-            .filter_map(ast::Argument::cast)
-            .count()
-    };
-
-    let active_parameter = sema
-        .resolve_call_expr_active_param(file, &expr, active_arg)
+    let active_parameter = forwarded
+        .or_else(|| sema.resolve_call_expr_active_param(file, &expr, active_arg))
         .unwrap_or(DEFAULT_ACTIVE_PARAMETER_INDEX); // active_parameter defaults to 0, so we just add a crazy high value here to avoid a false positive
 
     Some(SignatureHelp {
@@ -192,5 +214,105 @@ greet("wo$0rld")
             help.signatures[0].label,
             "def greet(name: string, prefix: string = \"hi\", **kwargs) -> string"
         );
+    }
+}
+
+#[cfg(test)]
+mod forwarded_tests {
+    use crate::Analysis;
+    use crate::FilePosition;
+
+    #[test]
+    fn forwarded_parameters_have_a_type_and_active_index() {
+        let (analysis, fixture) = Analysis::from_single_file_fixture(
+            r#"
+def cc_binary(name, features, linkstatic, defines):
+    # type: (string, list[string], bool, list[string]) -> None
+    pass
+def kernel_cc_binary(name, linker_script, **kwargs):
+    cc_binary(name = name + "_elf", features = ["dbg"], linkstatic = True, **kwargs)
+
+kernel_cc_binary("kernel", "script.ld", defines = ["$0DEBUG"])
+"#,
+        );
+        let (file_id, pos) = fixture.cursor_pos.unwrap();
+        let snapshot = analysis.snapshot();
+        let help = snapshot
+            .signature_help(FilePosition { file_id, pos })
+            .unwrap()
+            .unwrap();
+        let signature = &help.signatures[0];
+        let index = signature.active_parameter.unwrap();
+        assert_eq!(
+            signature
+                .parameters
+                .as_ref()
+                .unwrap()
+                .get(index)
+                .map(|p| p.label.as_str()),
+            Some("defines: list[string]"),
+            "{signature:?}"
+        );
+        assert!(!signature.label.contains("linkstatic") && !signature.label.contains("features"));
+    }
+
+    #[test]
+    fn loaded_macro_reports_forwarded_keyword_from_inner_function() {
+        let (mut analysis, loader) = Analysis::new_for_test();
+        let mut fixture = pesto_hir::Fixture::new(&mut analysis.db);
+        fixture.add_file(
+            &mut analysis.db,
+            "@aspect_rules_js//js:defs.bzl",
+            r#"
+def _run(name, chdir, args):
+    # type: (string, string, list[string]) -> None
+    pass
+
+def js_run_binary(name, **kwargs):
+    _run(name = name, **kwargs)
+"#,
+        );
+        fixture.add_file(
+            &mut analysis.db,
+            "@crates//:crates.bzl",
+            r#"
+def all_crate_deps():
+    return ["@crates//:anyhow"]
+"#,
+        );
+        fixture.add_file_with_options(
+            &mut analysis.db,
+            "//editors/code:BUILD.bazel",
+            r#"
+load("@crates//:crates.bzl", "all_crate_deps")
+load("@aspect_rules_js//js:defs.bzl", "js_run_binary")
+deps = all_crate_deps() + ["//crates/pesto_ide"]
+js_run_binary(name = "bundle", args = ["$0--production"])
+"#,
+            pesto_common::FileInfo {
+                api_context: pesto_bazel::APIContext::Build,
+                is_external: false,
+            },
+        );
+        loader.add_files_from_fixture(&analysis.db, &fixture);
+        let (file_id, pos) = fixture.cursor_pos.unwrap();
+        let snapshot = analysis.snapshot();
+        let help = snapshot
+            .signature_help(FilePosition { file_id, pos })
+            .unwrap()
+            .unwrap();
+        let signature = &help.signatures[0];
+        let index = signature.active_parameter.unwrap();
+        assert_eq!(
+            signature
+                .parameters
+                .as_ref()
+                .unwrap()
+                .get(index)
+                .map(|p| p.label.as_str()),
+            Some("args: list[string]"),
+            "{signature:?}"
+        );
+        assert_eq!(signature.label.matches("name:").count(), 1);
     }
 }
