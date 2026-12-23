@@ -26,16 +26,18 @@ const registry = new textmate.Registry({
 async function check(language, lines, expected) {
   const grammar = await registry.loadGrammar("source." + language);
   let state = textmate.INITIAL;
+  const entries = Array.isArray(expected) ? expected : Object.entries(expected);
+  const words = new Set(entries.map(([word]) => word));
   const actual = [];
   for (const line of lines) {
     const { tokens, ruleStack } = grammar.tokenizeLine(line, state);
     state = ruleStack;
     for (const { startIndex, endIndex, scopes } of tokens) {
       const word = line.slice(startIndex, endIndex);
-      if (Object.hasOwn(expected, word)) actual.push([word, scopes.at(-1)]);
+      if (words.has(word)) actual.push([word, scopes.at(-1)]);
     }
   }
-  assert.deepEqual(actual, Object.entries(expected).map(([word, scope]) => [word, scope + "." + language]));
+  assert.deepEqual(actual, entries.map(([word, scope]) => [word, scope + "." + language]));
 }
 
 test("Starlark numbers follow the lexer, including signed exponents", async () => {
@@ -126,6 +128,158 @@ test("bazeliskrc versions starting with one are not booleans", async () => {
     "1.2.3": "constant.numeric.version",
     true: "constant.language.boolean",
   });
+});
+
+test("bitwise, shift and augmented operators are single tokens", async () => {
+  await check("starlark", [
+    "mask = (a | b) & ~c ^ (d << 1) >> 2",
+    "a |= b", "a &= b", "a ^= b", "a <<= b", "a >>= b",
+    "ok = a <= b and c > d",
+  ], {
+    "|": "keyword.operator.bitwise",
+    "&": "keyword.operator.bitwise",
+    "~": "keyword.operator.bitwise",
+    "^": "keyword.operator.bitwise",
+    "<<": "keyword.operator.bitwise",
+    ">>": "keyword.operator.bitwise",
+    "|=": "keyword.operator.assignment",
+    "&=": "keyword.operator.assignment",
+    "^=": "keyword.operator.assignment",
+    "<<=": "keyword.operator.assignment",
+    ">>=": "keyword.operator.assignment",
+    "<=": "keyword.operator.comparison",
+    ">": "keyword.operator.comparison",
+  });
+});
+
+test("byte prefixes belong to strings and raw bytes preserve backslashes", async () => {
+  await check("starlark", [
+    'a = b"\\x41"', "b1 = br'\\n'", 'c = rb"""first', 'second"""',
+    "d = b'''binary'''", 'e = b"//pkg:bytes"', 'f = br"//pkg:raw"',
+    'g = r"//pkg:rule"', "bravo = 1",
+  ], {
+    "\\x41": "constant.character.escape",
+    "\\n": "string.quoted.raw.single",
+    rb: "storage.type.string",
+    first: "string.quoted.raw.multi",
+    second: "string.quoted.raw.multi",
+    binary: "string.quoted.multi",
+    "//pkg:bytes": "string.quoted.single",
+    "//pkg:raw": "string.quoted.raw.single",
+    "//pkg:rule": "constant.other.label",
+    bravo: "variable.other",
+  });
+  await check("starlark", ['a = b"abc"', 'b1 = br"""raw"""'], {
+    b: "storage.type.string",
+    br: "storage.type.string",
+  });
+});
+
+test("lambda parameters end at the colon and leave the enclosing call intact", async () => {
+  await check("starlark", [
+    "items = sorted(xs, key = lambda item: item_id(item), reverse = True)",
+    "transform = lambda first, second = 2: result",
+  ], [
+    ["lambda", "keyword.control.flow"],
+    ["item", "variable.parameter"],
+    ["item_id", "entity.name.function"],
+    ["item", "variable.other"],
+    ["reverse", "meta.parameter.keyword"],
+    ["lambda", "keyword.control.flow"],
+    ["first", "variable.parameter"],
+    ["second", "variable.parameter"],
+    ["result", "variable.other"],
+  ]);
+});
+
+test("Bazel labels accept target punctuation and stay within the string", async () => {
+  await check("starlark", [
+    'target = Label("//pkg:foo=bar")',
+    'deps = [":node_modules/@types/node", "//package=invalid"]',
+    "more = [':a,b', '@@rules+//pkg:bin[dbg]', '//pkg:bad target', 'prefix //pkg:foo']",
+  ], {
+    Label: "support.function.bazel",
+    "//pkg:foo=bar": "constant.other.label",
+    ":node_modules/@types/node": "constant.other.label",
+    "//package=invalid": "string.quoted.single",
+    ":a,b": "constant.other.label",
+    "@@rules+//pkg:bin[dbg]": "constant.other.label",
+    "//pkg:bad target": "string.quoted.single",
+    "prefix //pkg:foo": "string.quoted.single",
+  });
+  await check("starlark", ["other = pkg.Label(value)"], { Label: "entity.name.type" });
+});
+
+test("bazelrc carries arguments across continuations and resumes at the next command", async () => {
+  await check("bazelrc", [
+    "build -c opt --test_arg \\",
+    "  continued --copt=-DNAME=a\\ b --foo=a#b # comment",
+    "test --config=\"debug\"",
+  ], {
+    opt: "string.unquoted.value",
+    continued: "string.unquoted.value",
+    "-DNAME=a\\ b": "string.unquoted.value",
+    "a#b": "string.unquoted.value",
+    "# comment": "comment.line.number-sign",
+    test: "entity.name.section.command",
+    debug: "entity.name.type.config",
+  });
+});
+
+test("bazelrc compiler arguments stay whole alongside short Bazel flags", async () => {
+  await check("bazelrc", [
+    "build:asan --copt -fsanitize=address --linkopt -fno-omit-frame-pointer",
+    "test -c opt -j8",
+  ], {
+    "--copt": "variable.parameter.flag",
+    "-fsanitize=address": "string.unquoted.value",
+    "--linkopt": "variable.parameter.flag",
+    "-fno-omit-frame-pointer": "string.unquoted.value",
+    "-c": "variable.parameter.flag.short",
+    "-j": "variable.parameter.flag.short",
+  });
+});
+
+test("bazelrc recovers after unfinished quotes and escaped backslashes", async () => {
+  await check("bazelrc", [
+    'build --test_env="unfinished',
+    "test --flag=path\\\\",
+    "run --//pkg:setting=ok",
+  ], {
+    test: "entity.name.section.command",
+    "path\\\\": "string.unquoted.value",
+    run: "entity.name.section.command",
+    "--//pkg:setting": "entity.name.tag.starlark-flag",
+  });
+});
+
+test("bazeliskrc scopes version values separately from booleans and paths", async () => {
+  await check("bazeliskrc", [
+    "USE_BAZEL_VERSION=9.*",
+    "USE_BAZEL_FALLBACK_VERSION=warn:latest-1",
+    "USE_BAZEL_VERSION=abcd01230123abcd01230123abcd01230123abcd",
+    "BAZELISK_HOME=/tools/1/latest",
+    "BAZELISK_NOJDK=false",
+  ], {
+    "9.*": "constant.numeric.version",
+    "latest-1": "constant.numeric.version",
+    abcd01230123abcd01230123abcd01230123abcd: "constant.numeric.version",
+    "/tools/1/latest": "string.unquoted.value",
+    false: "constant.language.boolean",
+  });
+});
+
+test("Starlark rules and macros use the theme's function scopes", () => {
+  const { contributes } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const mapping = contributes.semanticTokenScopes?.find(entry => entry.language === "starlark");
+  assert.ok(mapping);
+  for (const selector of ["function.bazelRule", "function.defaultLibrary.bazelRule"]) {
+    assert.deepEqual(mapping.scopes[selector], ["entity.name.function.rule.starlark"]);
+  }
+  assert.deepEqual(mapping.scopes.macro, ["entity.name.function.macro.starlark"]);
+  assert.deepEqual(mapping.scopes.method, ["entity.name.function.member.starlark"]);
+  assert.deepEqual(mapping.scopes["function.defaultLibrary"], ["support.function.starlark"]);
+  assert.ok(contributes.semanticTokenModifiers.some(modifier => modifier.id === "bazelRule"));
 });
 
 function luminance(hex) {

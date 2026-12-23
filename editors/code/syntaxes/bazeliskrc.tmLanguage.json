@@ -4,12 +4,41 @@
   "scopeName": "source.bazeliskrc",
   "patterns": [
     { "include": "#comment" },
+    { "include": "#version" },
+    { "include": "#boolean" },
     { "include": "#entry" }
   ],
   "repository": {
     "comment": {
       "match": "^\\s*#.*$",
       "name": "comment.line.number-sign.bazeliskrc"
+    },
+    "version": {
+      "begin": "^\\s*(USE_BAZEL_(?:FALLBACK_)?VERSION)\\s*(=)\\s*",
+      "beginCaptures": {
+        "1": { "name": "support.constant.option.bazeliskrc" },
+        "2": { "name": "keyword.operator.assignment.bazeliskrc" }
+      },
+      "end": "$",
+      "contentName": "string.unquoted.value.bazeliskrc",
+      "patterns": [
+        {
+          "match": "\\G(?:warn|error|silent)(?=:|$)",
+          "name": "keyword.other.fallback.bazeliskrc"
+        },
+        {
+          "match": "(?:\\G|(?<=[:'\"/]))(?:latest(?:-[0-9]+)?|last_green|last_rc|rolling|[0-9]+\\.[x*]|[0-9]+\\.[0-9]+\\.[0-9]+[A-Za-z0-9._+-]*|[0-9a-fA-F]{40})(?=['\"]?\\s*$)",
+          "name": "constant.numeric.version.bazeliskrc"
+        }
+      ]
+    },
+    "boolean": {
+      "match": "^\\s*(BAZELISK_(?:NOJDK|SKIP_WRAPPER|SHUTDOWN|CLEAN))\\s*(=)\\s*[\"']?((?i:true|false|yes|no|on|off|1|0))[\"']?\\s*$",
+      "captures": {
+        "1": { "name": "support.constant.option.bazeliskrc" },
+        "2": { "name": "keyword.operator.assignment.bazeliskrc" },
+        "3": { "name": "constant.language.boolean.bazeliskrc" }
+      }
     },
     "entry": {
       "begin": "^\\s*(?:(USE_BAZEL_VERSION|USE_BAZEL_FALLBACK_VERSION|BAZELISK_BASE_URL|BAZELISK_FORMAT_URL|BAZELISK_VERIFY_SHA256|BAZELISK_HOME|BAZELISK_HOME_LINUX|BAZELISK_HOME_DARWIN|BAZELISK_HOME_WINDOWS|BAZELISK_GITHUB_TOKEN|BAZELISK_SKIP_WRAPPER|BAZELISK_NOJDK|BAZELISK_SHUTDOWN|BAZELISK_CLEAN|BAZELISK_INCOMPATIBLE_FLAGS|BAZELISK_USER_AGENT|NETRC)|([A-Za-z_][A-Za-z0-9_]*))\\s*(=)",
@@ -25,18 +54,11 @@
           "name": "constant.character.format.placeholder.bazeliskrc"
         },
         {
-          "match": "\\b(?:latest|last_green|last_rc|rolling|[0-9]+\\.x|[0-9]+\\.[0-9]+\\.[0-9]+(?:[A-Za-z0-9._+-]*)?)\\b",
-          "name": "constant.numeric.version.bazeliskrc"
-        },
-        {
-          "match": "\\b(?:true|false|yes|no|on|off|1|0)\\b",
-          "name": "constant.language.boolean.bazeliskrc"
-        },
-        {
           "match": "https?://[^\\s%]+",
           "name": "markup.underline.link.bazeliskrc"
         }
-      ]
+      ],
+      "contentName": "string.unquoted.value.bazeliskrc"
     }
   }
 }

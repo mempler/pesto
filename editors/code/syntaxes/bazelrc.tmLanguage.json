@@ -6,13 +6,7 @@
     { "include": "#comment" },
     { "include": "#import" },
     { "include": "#command" },
-    { "include": "#starlark-flag" },
-    { "include": "#config" },
-    { "include": "#long-flag" },
-    { "include": "#short-flag" },
-    { "include": "#string-double" },
-    { "include": "#string-single" },
-    { "include": "#continuation" }
+    { "include": "#arguments" }
   ],
   "repository": {
     "comment": {
@@ -27,15 +21,36 @@
       }
     },
     "command": {
-      "match": "^\\s*([a-z][a-z0-9_-]*)(?:(:)(?!\\s)([^\\s#]+))?",
-      "captures": {
+      "begin": "^\\s*([a-z][a-z0-9_-]*)(?:(:)(?!\\s)([^\\s#]+))?",
+      "beginCaptures": {
         "1": { "name": "entity.name.section.command.bazelrc" },
         "2": { "name": "punctuation.separator.config.bazelrc" },
         "3": { "name": "entity.name.type.config.bazelrc" }
-      }
+      },
+      "end": "(?=\\n)",
+      "patterns": [
+        { "include": "#arguments" }
+      ]
+    },
+    "arguments": {
+      "patterns": [
+        { "include": "#comment" },
+        { "include": "#starlark-flag" },
+        { "include": "#config" },
+        { "include": "#compiler-option" },
+        { "include": "#long-flag" },
+        { "include": "#short-flag" },
+        { "include": "#string-double" },
+        { "include": "#string-single" },
+        { "include": "#continuation" },
+        {
+          "match": "(?:[^\\s\"'\\\\]|\\\\.)+",
+          "name": "string.unquoted.value.bazelrc"
+        }
+      ]
     },
     "starlark-flag": {
-      "match": "(--(?:no)?(?:@@|@|//)[^\\s=#]+)(?:(=)((?:[^\\s#\"'\\\\]|\\\\(?!$))*))?",
+      "match": "(--(?:no)?(?:@@|@|//)[^\\s=#]+)(?:(=)((?:[^\\s\"'\\\\]|\\\\.)*))?",
       "captures": {
         "1": { "name": "entity.name.tag.starlark-flag.bazelrc" },
         "2": { "name": "keyword.operator.assignment.bazelrc" },
@@ -43,15 +58,24 @@
       }
     },
     "config": {
-      "match": "(--config)(?:(=)|[ \\t]+)([^\\s#\"'\\\\]+)",
+      "match": "(--config)(?:(=)|[ \\t]+)(?:([\"'])([^\"'\\n]+)\\3|((?:[^\\s#\"'\\\\]|\\\\.)+))",
       "captures": {
         "1": { "name": "variable.parameter.flag.bazelrc" },
         "2": { "name": "keyword.operator.assignment.bazelrc" },
-        "3": { "name": "entity.name.type.config.bazelrc" }
+        "4": { "name": "entity.name.type.config.bazelrc" },
+        "5": { "name": "entity.name.type.config.bazelrc" }
+      }
+    },
+    "compiler-option": {
+      "comment": "A separated compiler argument such as -O2 belongs to the preceding option.",
+      "match": "(--(?:host_)?(?:c|cxx|conly|link|asm)opt)[ \\t]+(-(?:[^\\s\"'\\\\]|\\\\.)+)",
+      "captures": {
+        "1": { "name": "variable.parameter.flag.bazelrc" },
+        "2": { "name": "string.unquoted.value.bazelrc" }
       }
     },
     "long-flag": {
-      "match": "(--[A-Za-z_][A-Za-z0-9_-]*)(?:(=)((?:[^\\s#\"'\\\\]|\\\\(?!$))*))?",
+      "match": "(--[A-Za-z_][A-Za-z0-9_-]*)(?:(=)((?:[^\\s\"'\\\\]|\\\\.)*))?",
       "captures": {
         "1": { "name": "variable.parameter.flag.bazelrc" },
         "2": { "name": "keyword.operator.assignment.bazelrc" },
@@ -59,7 +83,7 @@
       }
     },
     "short-flag": {
-      "match": "(?<=\\s)(-[A-Za-z])(?:(=)((?:[^\\s#\"'\\\\]|\\\\(?!$))*))?",
+      "match": "(?<=\\s)(-[A-Za-z])(?:(=)((?:[^\\s\"'\\\\]|\\\\.)*))?",
       "captures": {
         "1": { "name": "variable.parameter.flag.short.bazelrc" },
         "2": { "name": "keyword.operator.assignment.bazelrc" },
@@ -68,9 +92,10 @@
     },
     "string-double": {
       "begin": "\"",
-      "end": "\"",
+      "end": "\"|(?=\\n)",
       "name": "string.quoted.double.bazelrc",
       "patterns": [
+        { "include": "#continuation" },
         {
           "match": "\\\\.",
           "name": "constant.character.escape.bazelrc"
@@ -79,11 +104,12 @@
     },
     "string-single": {
       "begin": "'",
-      "end": "'",
+      "end": "'|$",
       "name": "string.quoted.single.bazelrc"
     },
     "continuation": {
-      "match": "\\\\$",
+      "comment": "Consume the newline to keep the current command active for the next physical line.",
+      "match": "\\\\\\n",
       "name": "constant.character.escape.line-continuation.bazelrc"
     }
   }

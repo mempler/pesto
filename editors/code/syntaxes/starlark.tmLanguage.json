@@ -220,6 +220,9 @@
                   "include": "#load"
               },
               {
+                  "include": "#lambda-parameters"
+              },
+              {
                   "include": "#function-call"
               },
               {
@@ -401,10 +404,10 @@
       },
       "assignment-operator": {
           "name": "keyword.operator.assignment.starlark",
-          "match": "//=|\\+=|-=|/=|\\*=|%=|=(?!=)"
+          "match": "//=|<<=|>>=|[+*/%&|^-]=|=(?!=)"
       },
       "operator": {
-          "match": "\\b(?<!\\.)(?:(and|or|not|in)(?# 1)|(for|if|else)(?# 2))(?!\\s*:)\\b|(\\*|\\+|-|%|//|/)(?# 3)|(!=|==|>=|<=|<|>)(?# 4)",
+          "match": "\\b(?<!\\.)(?:(and|or|not|in)(?# 1)|(for|if|else)(?# 2))(?!\\s*:)\\b|(\\*|\\+|-|%|//|/)(?# 3)|(<<|>>|[&|^~])(?# 4)|(!=|==|>=|<=|<|>)(?# 5)",
           "captures": {
               "1": {
                   "name": "keyword.operator.logical.starlark"
@@ -416,6 +419,9 @@
                   "name": "keyword.operator.arithmetic.starlark"
               },
               "4": {
+                  "name": "keyword.operator.bitwise.starlark"
+              },
+              "5": {
                   "name": "keyword.operator.comparison.starlark"
               }
           }
@@ -485,7 +491,7 @@
       },
       "string-raw-quoted-single-line": {
           "name": "string.quoted.raw.single.starlark",
-          "begin": "\\b(r)(['\"])",
+          "begin": "\\b(rb?|br)(['\"])",
           "end": "(\\2)|((?<!\\\\)\\n)",
           "beginCaptures": {
               "1": {
@@ -514,10 +520,13 @@
       },
       "string-quoted-single-line": {
           "name": "string.quoted.single.starlark",
-          "begin": "(['\"])",
-          "end": "(\\1)|((?<!\\\\)\\n)",
+          "begin": "(\\bb)?(['\"])",
+          "end": "(\\2)|((?<!\\\\)\\n)",
           "beginCaptures": {
               "1": {
+                  "name": "storage.type.string.starlark"
+              },
+              "2": {
                   "name": "punctuation.definition.string.begin.starlark"
               }
           },
@@ -540,7 +549,7 @@
       },
       "string-raw-quoted-multi-line": {
           "name": "string.quoted.raw.multi.starlark",
-          "begin": "\\b(r)('''|\"\"\")",
+          "begin": "\\b(rb?|br)('''|\"\"\")",
           "end": "(\\2)",
           "beginCaptures": {
               "1": {
@@ -563,10 +572,13 @@
       },
       "string-quoted-multi-line": {
           "name": "string.quoted.multi.starlark",
-          "begin": "('''|\"\"\")",
-          "end": "(\\1)",
+          "begin": "(\\bb)?('''|\"\"\")",
+          "end": "(\\2)",
           "beginCaptures": {
               "1": {
+                  "name": "storage.type.string.starlark"
+              },
+              "2": {
                   "name": "punctuation.definition.string.begin.starlark"
               }
           },
@@ -583,7 +595,8 @@
       },
       "label": {
           "name": "constant.other.label.starlark",
-          "match": "(?<=['\"])(?:(?:@@?[\\w.+~-]*)?//(?:[\\w.+~/-]*:)?|:)[\\w.+~/-]+(?=['\"])"
+          "match": "\\G(?<!b['\"])(?<!br['\"])(?<=(['\"]))(?:(?:@@?[\\w.+~-]*)?//(?!\\1)[\\w.@+~/-]*|(?=:))(?::[\\w.!%@^#$&()*+,;<=>?\\[\\]{|}~/-]+)?(?=\\1)",
+          "comment": "Match a whole string from its opening quote. Byte strings cannot be labels."
       },
       "string-content": {
           "patterns": [
@@ -637,6 +650,42 @@
               {
                   "name": "constant.character.format.placeholder.other.starlark",
                   "match": "\\{(?:[0-9]+|[[:alpha:]_][[:alnum:]_]*)?\\}"
+              }
+          ]
+      },
+      "lambda-parameters": {
+          "begin": "\\blambda\\b",
+          "end": "(:)|(?=[)\\]}]|$)",
+          "beginCaptures": {
+              "0": {
+                  "name": "keyword.control.flow.starlark"
+              }
+          },
+          "endCaptures": {
+              "1": {
+                  "name": "punctuation.section.function.begin.starlark"
+              }
+          },
+          "patterns": [
+              {
+                  "match": "(?:\\G|(,))[ \\t]*(\\*\\*?)?([[:alpha:]_]\\w*)",
+                  "captures": {
+                      "1": {
+                          "name": "punctuation.separator.parameters.starlark"
+                      },
+                      "2": {
+                          "name": "keyword.operator.unpacking.parameter.starlark"
+                      },
+                      "3": {
+                          "name": "variable.parameter.starlark"
+                      }
+                  }
+              },
+              {
+                  "include": "#assignment-operator"
+              },
+              {
+                  "include": "#expression"
               }
           ]
       },
@@ -857,13 +906,13 @@
       "function-call-name": {
           "patterns": [
               {
+                  "include": "#bazel-builtin-function"
+              },
+              {
                   "include": "#type-identifier"
               },
               {
                   "include": "#builtin-function"
-              },
-              {
-                  "include": "#bazel-builtin-function"
               },
               {
                   "name": "entity.name.function.starlark",
@@ -951,7 +1000,7 @@
       },
       "illegal-name": {
           "name": "keyword.control.flow.starlark",
-          "match": "\\b(and|as|assert|break|class|continue|def|del|elif|else|except|finally|for|from|global|if|import|in|is|lambda|load|nonlocal|not|or|pass|raise|return|try|while|with|yield)\\b"
+          "match": "\\b(and|as|assert|break|class|continue|def|del|elif|else|except|finally|for|from|global|if|import|in|is|load|nonlocal|not|or|pass|raise|return|try|while|with|yield)\\b"
       },
       "illegal-operator": {
           "patterns": [
