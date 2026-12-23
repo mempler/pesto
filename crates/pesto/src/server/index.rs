@@ -1,0 +1,312 @@
+//! Local files are available independently of Bazel startup. Discovering the
+//! output base only adds an external scan, even if the local one is in flight.
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+
+use log::info;
+use rustc_hash::FxHashSet;
+
+use super::Server;
+use crate::document::api_context_for_workspace_path;
+use crate::event_loop::Task;
+
+type RepoMap = HashMap<String, String>;
+
+#[derive(Default)]
+pub(super) struct Index {
+    local: Option<Scan>,
+    pub(super) local_complete: bool,
+    external_output_base: Option<PathBuf>,
+    external: Option<(Scan, Arc<RepoMap>)>,
+}
+
+struct Scan {
+    root: PathBuf,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        // Replacing a scope invalidates both an active walk and a completed
+        // result still in the event queue. Shutdown drops both scopes.
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct IndexedFiles {
+    files: Vec<(PathBuf, String)>,
+    cancelled: Arc<AtomicBool>,
+    // Only the local scan can unblock target renames.
+    local_complete: Option<bool>,
+}
+
+impl Server {
+    pub(crate) fn spawn_workspace_indexing(
+        &mut self,
+        workspace: PathBuf,
+        external_output_base: PathBuf,
+    ) {
+        if self
+            .index
+            .local
+            .as_ref()
+            .is_none_or(|scan| scan.root != workspace)
+        {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            self.index = Index {
+                local: Some(Scan {
+                    root: workspace.clone(),
+                    cancelled: Arc::clone(&cancelled),
+                }),
+                ..Default::default()
+            };
+            self.bg_task_pool.spawn(move || {
+                let (files, complete) = collect_workspace_starlark_files(&workspace, &cancelled);
+                Task::WorkspaceFilesIndexed(IndexedFiles {
+                    files,
+                    cancelled,
+                    local_complete: Some(complete),
+                })
+            });
+        }
+        self.index.external_output_base =
+            (self.bzlmod_enabled && !self.config.args.local_only).then_some(external_output_base);
+        self.start_external_indexing();
+    }
+
+    pub(crate) fn start_external_indexing(&mut self) {
+        let (Some(local), Some(base)) = (&self.index.local, &self.index.external_output_base)
+        else {
+            self.index.external = None;
+            return;
+        };
+        // Reuse the editor's mapping prefetch. A miss queues the lookup and
+        // MappingsLoaded will revisit this method once data is available.
+        let Some(mapping) = self.loader.repository_mapping("") else {
+            self.index.external = None;
+            return;
+        };
+        if self
+            .index
+            .external
+            .as_ref()
+            .is_some_and(|(scan, previous)| {
+                scan.root == *base && (Arc::ptr_eq(previous, &mapping) || *previous == mapping)
+            })
+        {
+            return;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.index.external = Some((
+            Scan {
+                root: base.clone(),
+                cancelled: Arc::clone(&cancelled),
+            },
+            Arc::clone(&mapping),
+        ));
+        let workspace = local.root.clone();
+        let base = base.clone();
+        self.bg_task_pool.spawn(move || {
+            let files = collect_external_repo_bzl_files(&mapping, &cancelled, &workspace, &base);
+            Task::WorkspaceFilesIndexed(IndexedFiles {
+                files,
+                cancelled,
+                local_complete: None,
+            })
+        });
+    }
+
+    pub(crate) fn apply_indexed_files(&mut self, result: IndexedFiles) {
+        if result.cancelled.load(Ordering::Relaxed) {
+            return;
+        }
+        let count = result.files.len();
+        if let Some(complete) = result.local_complete {
+            self.index.local_complete = complete;
+            info!("indexed {count} workspace Starlark files");
+        } else {
+            info!("indexed {count} external .bzl/.scl files");
+        }
+        let mut documents = self.document_manager.write();
+        for (path, contents) in result.files {
+            documents.load_indexed_file(path, contents);
+        }
+    }
+}
+
+const MAX_EXTERNAL_INDEXED_FILES: usize = 300;
+const MAX_INDEXED_FILES: usize = 5_000;
+const MAX_INDEXED_FILE_BYTES: u64 = 1_048_576;
+
+fn load_bazelignore(workspace: &Path) -> Vec<PathBuf> {
+    let Ok(contents) = fs::read_to_string(workspace.join(".bazelignore")) else {
+        return Vec::new();
+    };
+    contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| PathBuf::from(line.trim_end_matches('/')))
+        .collect()
+}
+
+fn should_skip_dir(workspace: &Path, ignored: &[PathBuf], entry: &walkdir::DirEntry) -> bool {
+    if entry.depth() == 0 || !entry.file_type().is_dir() {
+        return false;
+    }
+    let name = entry.file_name().to_string_lossy();
+    if name.starts_with('.')
+        || name.starts_with("bazel-")
+        || name == "target"
+        || name == "node_modules"
+    {
+        return true;
+    }
+    if let Ok(rel) = entry.path().strip_prefix(workspace)
+        && ignored.iter().any(|prefix| rel.starts_with(prefix))
+    {
+        return true;
+    }
+    false
+}
+
+fn collect_workspace_starlark_files(
+    workspace: &Path,
+    cancelled: &AtomicBool,
+) -> (Vec<(PathBuf, String)>, bool) {
+    let mut complete = true;
+    let ignored = load_bazelignore(workspace);
+    let mut files = Vec::new();
+
+    let walker = walkdir::WalkDir::new(workspace)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| !should_skip_dir(workspace, &ignored, entry));
+
+    for entry in walker {
+        if cancelled.load(Ordering::Relaxed) {
+            return (Vec::new(), false);
+        }
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if api_context_for_workspace_path(workspace, path).is_none() {
+            continue;
+        }
+        if files.len() >= MAX_INDEXED_FILES {
+            complete = false;
+            break;
+        }
+        if !entry
+            .metadata()
+            .is_ok_and(|metadata| metadata.len() <= MAX_INDEXED_FILE_BYTES)
+        {
+            complete = false;
+            continue;
+        }
+        match fs::read_to_string(path) {
+            Ok(contents) => files.push((path.to_path_buf(), contents)),
+            Err(_) => complete = false,
+        }
+    }
+
+    (files, complete)
+}
+
+fn collect_external_repo_bzl_files(
+    mapping: &RepoMap,
+    cancelled: &AtomicBool,
+    workspace: &Path,
+    external_output_base: &Path,
+) -> Vec<(PathBuf, String)> {
+    if !external_output_base.is_dir() {
+        return Vec::new();
+    }
+    let canonical_workspace = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let mut seen_repos = FxHashSet::default();
+    let mut files = Vec::new();
+
+    for (apparent, canonical) in mapping {
+        if cancelled.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        if files.len() >= MAX_EXTERNAL_INDEXED_FILES {
+            break;
+        }
+        if apparent.is_empty()
+            || canonical.is_empty()
+            || canonical == "_main"
+            || canonical == "__main__"
+            || !seen_repos.insert(canonical)
+        {
+            continue;
+        }
+        let repo_dir = external_output_base.join(canonical);
+        if !repo_dir.is_dir() {
+            continue;
+        }
+        let canon_repo_dir = repo_dir.canonicalize().unwrap_or_else(|_| repo_dir.clone());
+        if !canonical_workspace.as_os_str().is_empty()
+            && canon_repo_dir.starts_with(&canonical_workspace)
+        {
+            continue;
+        }
+        let walker = walkdir::WalkDir::new(&repo_dir)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| {
+                if entry.depth() == 0 || !entry.file_type().is_dir() {
+                    return true;
+                }
+                let name = entry.file_name().to_string_lossy();
+                !(name.starts_with('.')
+                    || matches!(
+                        name.as_ref(),
+                        "private" | "internal" | "tests" | "test" | "examples" | "docs"
+                    ))
+            });
+        for entry in walker.flatten() {
+            if cancelled.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            if files.len() >= MAX_EXTERNAL_INDEXED_FILES {
+                break;
+            }
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if !matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("bzl" | "scl")
+            ) {
+                continue;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.len() > MAX_INDEXED_FILE_BYTES {
+                continue;
+            }
+            if let Ok(contents) = fs::read_to_string(path) {
+                let canon_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                files.push((canon_path, contents));
+            }
+        }
+    }
+
+    files
+}

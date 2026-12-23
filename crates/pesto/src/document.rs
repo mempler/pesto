@@ -6,12 +6,14 @@ use std::path::MAIN_SEPARATOR;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use anyhow::anyhow;
 use anyhow::bail;
 use crossbeam_channel::Sender;
 use dashmap::DashMap;
 use indexmap::IndexSet;
+use parking_lot::Mutex;
 use parking_lot::RwLock;
 use pesto_bazel::APIContext;
 use pesto_bazel::Label;
@@ -358,22 +360,27 @@ struct LoaderWorkspaceInfo {
     bzlmod_enabled: bool,
 }
 
-struct NestedWorkspace {
-    workspace: PathBuf,
-    workspace_name: Option<String>,
-    external_output_base: PathBuf,
-    bzlmod_enabled: bool,
-    bazel_client: Arc<dyn BazelClient>,
+mod mappings;
+
+pub(crate) use mappings::MappingBatch;
+use mappings::NestedWorkspace;
+
+// In-flight readers may finish after a module change or a repository fetch.
+// Swapping this cache as a unit keeps those readers from repopulating it with
+// stale symlink targets, paths or apparent names.
+#[derive(Default)]
+struct LoadCache {
+    paths: DashMap<(FileId, String), PathBuf>,
+    reverse_repo_map: OnceLock<FxHashMap<String, String>>,
+    local_repo_roots: OnceLock<Vec<(PathBuf, String)>>,
 }
 
 pub(crate) struct DefaultFileLoader {
     bazel_client: Arc<dyn BazelClient>,
     interner: Arc<PathInterner>,
     info: RwLock<LoaderWorkspaceInfo>,
-    cached_load_results: DashMap<String, PathBuf>,
-    reverse_repo_map: RwLock<Option<FxHashMap<String, String>>>,
-    local_repo_roots: RwLock<Option<Vec<(PathBuf, String)>>>,
-    nested_workspaces: DashMap<PathBuf, Option<Arc<NestedWorkspace>>>,
+    loads: RwLock<Arc<LoadCache>>,
+    mappings: Mutex<mappings::Cache>,
     fetch_repo_sender: Sender<Task>,
 }
 
@@ -396,10 +403,8 @@ impl DefaultFileLoader {
                 external_output_base,
                 bzlmod_enabled,
             }),
-            cached_load_results: Default::default(),
-            reverse_repo_map: RwLock::new(None),
-            local_repo_roots: RwLock::new(None),
-            nested_workspaces: Default::default(),
+            loads: Default::default(),
+            mappings: Default::default(),
             fetch_repo_sender,
         }
     }
@@ -417,22 +422,16 @@ impl DefaultFileLoader {
             external_output_base,
             bzlmod_enabled,
         };
-        self.cached_load_results.clear();
-        *self.reverse_repo_map.write() = None;
-        *self.local_repo_roots.write() = None;
-        self.nested_workspaces.clear();
+        self.clear_repo_map_cache();
     }
 
     pub(crate) fn clear_repo_map_cache(&self) {
-        self.cached_load_results.clear();
-        *self.reverse_repo_map.write() = None;
-        *self.local_repo_roots.write() = None;
-        self.nested_workspaces.clear();
+        self.mappings.lock().invalidate();
+        self.clear_load_cache();
     }
 
     pub(crate) fn clear_load_cache(&self) {
-        self.cached_load_results.clear();
-        *self.local_repo_roots.write() = None;
+        *self.loads.write() = Arc::default();
     }
 
     fn local_repo_for_path(&self, path: &Path) -> Option<(PathBuf, String)> {
@@ -444,7 +443,8 @@ impl DefaultFileLoader {
         };
 
         let canonical_candidate = path.canonicalize().ok();
-        if let Some(roots) = self.local_repo_roots.read().as_ref() {
+        let loads = Arc::clone(&self.loads.read());
+        if let Some(roots) = loads.local_repo_roots.get() {
             if let Some(hit) = find_match(roots, path) {
                 return Some(hit);
             }
@@ -497,7 +497,7 @@ impl DefaultFileLoader {
                 .as_deref()
                 .and_then(|canon| find_match(&roots, canon))
         });
-        *self.local_repo_roots.write() = Some(roots);
+        let _ = loads.local_repo_roots.set(roots);
         found
     }
 
@@ -533,46 +533,48 @@ impl DefaultFileLoader {
         if self.local_repo_for_path(root).is_some() {
             return None;
         }
-        if let Some(entry) = self.nested_workspaces.get(root) {
-            return entry.clone();
-        }
-        let exe = self.bazel_client.executable()?.to_path_buf();
-        let nested_client: Arc<dyn BazelClient> =
-            Arc::new(pesto_bazel::client::BazelCLI::with_working_dir(exe, root));
-        let nested = nested_client.info().ok().map(|info| {
-            let bzlmod_enabled =
-                crate::bazel::is_bzlmod_enabled(&info.release, &info.starlark_semantics);
-            Arc::new(NestedWorkspace {
-                workspace: info.workspace,
-                workspace_name: info.workspace_name,
-                external_output_base: info.output_base.join("external"),
-                bzlmod_enabled,
-                bazel_client: nested_client,
-            })
-        });
-        self.nested_workspaces
-            .insert(root.to_path_buf(), nested.clone());
-        nested
+        self.nested_workspace(root)
     }
 
     fn apparent_repo_for_canonical(&self, canonical: &str) -> Option<String> {
-        if let Some(map) = self.reverse_repo_map.read().as_ref() {
+        let loads = Arc::clone(&self.loads.read());
+        if let Some(map) = loads.reverse_repo_map.get() {
             return map.get(canonical).cloned();
         }
-        let mapping = self.bazel_client.dump_repo_mapping("").ok()?;
+        let mapping = self.repository_mapping("")?;
         let mut reverse = FxHashMap::default();
-        for (apparent, canon) in mapping {
+        for (apparent, canon) in mapping.iter() {
             if !apparent.is_empty() && !canon.is_empty() {
-                reverse.entry(canon).or_insert(apparent);
+                reverse
+                    .entry(canon.clone())
+                    .or_insert_with(|| apparent.clone());
             }
         }
         let found = reverse.get(canonical).cloned();
-        *self.reverse_repo_map.write() = Some(reverse);
+        let _ = loads.reverse_repo_map.set(reverse);
         found
+    }
+
+    fn request_fetch(&self, file_id: FileId, repo: String) {
+        if self.mappings.lock().local_only() {
+            return;
+        }
+        let _ =
+            self.fetch_repo_sender
+                .send(Task::FetchExternalRepoRequest(FetchExternalRepoRequest {
+                    file_id,
+                    repo,
+                }));
     }
 
     fn maybe_fetch_repo_for_label(&self, label: &Label<'_>, from: FileId) {
         if !label.has_leading_slashes() || label.repo().is_empty() {
+            return;
+        }
+        let from_path = self.interner.lookup_by_file_id(from);
+        // A partial nested label must never trigger the parent root's mapping
+        // or fetch. The fetch queue currently targets only the parent client.
+        if self.standalone_nested_root(&from_path).is_some() {
             return;
         }
         let (external_output_base, bzlmod_enabled) = {
@@ -582,12 +584,10 @@ impl DefaultFileLoader {
         let canonical = match label.kind() {
             RepoKind::Canonical => Some(label.repo().to_string()),
             RepoKind::Apparent if bzlmod_enabled => {
-                let from_path = self.interner.lookup_by_file_id(from);
                 self.repo_for_path(&from_path).and_then(|from_repo| {
-                    self.bazel_client
-                        .resolve_repo_from_mapping(label.repo(), &from_repo)
-                        .ok()
-                        .flatten()
+                    self.repository_mapping(&from_repo)?
+                        .get(label.repo())
+                        .cloned()
                 })
             }
             RepoKind::Apparent => Some(label.repo().to_string()),
@@ -601,40 +601,15 @@ impl DefaultFileLoader {
                 .ok()
                 .unwrap_or_default()
         {
-            let _ = self.fetch_repo_sender.send(Task::FetchExternalRepoRequest(
-                FetchExternalRepoRequest {
-                    file_id: from,
-                    repo,
-                },
-            ));
+            self.request_fetch(from, repo);
         }
-    }
-
-    fn make_cache_key(repo_kind: &RepoKind, path: &str, from: FileId) -> String {
-        format!("{repo_kind:?}-{path:?}-{:?}", from.0)
-    }
-
-    fn read_cache_result(&self, repo_kind: &RepoKind, path: &str, from: FileId) -> Option<PathBuf> {
-        let key = Self::make_cache_key(repo_kind, path, from);
-        self.cached_load_results
-            .get(&key)
-            .map(|path_buf| path_buf.clone())
-    }
-
-    fn record_cache_result(
-        &self,
-        repo_kind: &RepoKind,
-        path: &str,
-        from: FileId,
-        resolved_path: PathBuf,
-    ) {
-        let key = Self::make_cache_key(repo_kind, path, from);
-        self.cached_load_results.insert(key, resolved_path);
     }
 }
 
 struct ResolvedLabel {
     resolved_path: PathBuf,
+    // Eligible for a fetch from the main workspace. Standalone nested roots
+    // resolve already materialized dependencies using their own output base.
     canonical_repo: Option<String>,
 }
 
@@ -670,15 +645,12 @@ impl DefaultFileLoader {
                 };
                 match &repo_kind {
                     RepoKind::Apparent if nested.bzlmod_enabled => {
-                        let canonical_repo = nested
-                            .bazel_client
-                            .resolve_repo_from_mapping(label.repo(), "")?;
+                        let canonical_repo = nested.mapping.get(label.repo()).cloned();
                         match canonical_repo {
                             Some(canonical_repo) => (
                                 if canonical_repo.is_empty() {
                                     nested.workspace.clone()
                                 } else {
-                                    canonical_repo_res = Some(canonical_repo.clone());
                                     nested.external_output_base.join(canonical_repo)
                                 },
                                 PathBuf::new(),
@@ -692,7 +664,6 @@ impl DefaultFileLoader {
                         }
                     }
                     _ => {
-                        canonical_repo_res = Some(label.repo().to_string());
                         if nested.workspace_name.as_deref() == Some(label.repo()) {
                             (nested.workspace.clone(), PathBuf::new())
                         } else {
@@ -708,9 +679,10 @@ impl DefaultFileLoader {
                 let Some(from_repo) = self.repo_for_path(&from_path) else {
                     return Ok(None);
                 };
-                let canonical_repo = self
-                    .bazel_client
-                    .resolve_repo_from_mapping(label.repo(), &from_repo)?;
+                let Some(mapping) = self.repository_mapping(&from_repo) else {
+                    return Ok(None);
+                };
+                let canonical_repo = mapping.get(label.repo()).cloned();
                 match canonical_repo {
                     Some(canonical_repo) => (
                         if canonical_repo.is_empty() {
@@ -793,12 +765,7 @@ impl DefaultFileLoader {
                             .ok()
                             .unwrap_or_default()
                     {
-                        let _ = self.fetch_repo_sender.send(Task::FetchExternalRepoRequest(
-                            FetchExternalRepoRequest {
-                                file_id: from,
-                                repo: canonical_repo,
-                            },
-                        ));
+                        self.request_fetch(from, canonical_repo);
                     }
                     return Err(err.into());
                 }
@@ -860,12 +827,7 @@ impl FileLoader for DefaultFileLoader {
                         .ok()
                         .unwrap_or_default()
                 {
-                    let _ = self.fetch_repo_sender.send(Task::FetchExternalRepoRequest(
-                        FetchExternalRepoRequest {
-                            file_id: from,
-                            repo: canonical_repo,
-                        },
-                    ));
+                    self.request_fetch(from, canonical_repo);
                 }
                 return Ok(None);
             }
@@ -881,12 +843,7 @@ impl FileLoader for DefaultFileLoader {
                         .ok()
                         .unwrap_or_default()
                 {
-                    let _ = self.fetch_repo_sender.send(Task::FetchExternalRepoRequest(
-                        FetchExternalRepoRequest {
-                            file_id: from,
-                            repo: canonical_repo,
-                        },
-                    ));
+                    self.request_fetch(from, canonical_repo);
                 }
                 return Ok(None);
             };
@@ -924,17 +881,18 @@ impl FileLoader for DefaultFileLoader {
             bail!("cannot load a non-bzl file");
         }
 
-        let repo_kind = label.kind();
-        let (uncanon_path, canonical_repo, from_cache) =
-            if let Some(path) = self.read_cache_result(&repo_kind, path, from) {
-                (path, None, true)
-            } else {
-                let Some(res) = self.resolve_label(&label, from)? else {
-                    return Ok(None);
-                };
-                let resolved_path = res.resolved_path.join(label.target());
-                (resolved_path, res.canonical_repo, false)
+        let loads = Arc::clone(&self.loads.read());
+        let key = (from, path.to_owned());
+        let cached_path = loads.paths.get(&key).map(|p| p.clone());
+        let (uncanon_path, canonical_repo, from_cache) = if let Some(path) = cached_path {
+            (path, None, true)
+        } else {
+            let Some(res) = self.resolve_label(&label, from)? else {
+                return Ok(None);
             };
+            let resolved_path = res.resolved_path.join(label.target());
+            (resolved_path, res.canonical_repo, false)
+        };
 
         // Compute `is_external` before canonicalizing so vendored external repos keep
         // their external classification even when symlinks resolve into the workspace.
@@ -960,7 +918,7 @@ impl FileLoader for DefaultFileLoader {
 
         let (file_id, contents) = self.maybe_intern_file(resolved_path, from, canonical_repo)?;
         if !from_cache {
-            self.record_cache_result(&repo_kind, path, from, uncanon_path);
+            loads.paths.insert(key, uncanon_path);
         }
         Ok(Some(LoadFileResult {
             file_id,
@@ -1009,9 +967,9 @@ impl FileLoader for DefaultFileLoader {
                     if nested.bzlmod_enabled {
                         Some(
                             nested
-                                .bazel_client
-                                .repo_mapping_keys("")?
-                                .into_iter()
+                                .mapping
+                                .keys()
+                                .cloned()
                                 .map(|repo| LoadItemCandidate {
                                     kind: LoadItemCandidateKind::Directory,
                                     path: repo,
@@ -1025,17 +983,17 @@ impl FileLoader for DefaultFileLoader {
                 }
                 RepoKind::Apparent if bzlmod_enabled => {
                     let from_repo = self.repo_for_path(&from_path).unwrap_or_default();
-                    Some(
-                        self.bazel_client
-                            .repo_mapping_keys(&from_repo)?
-                            .into_iter()
+                    self.repository_mapping(&from_repo).map(|mapping| {
+                        mapping
+                            .keys()
+                            .cloned()
                             .map(|repo| LoadItemCandidate {
                                 kind: LoadItemCandidateKind::Directory,
                                 path: repo,
                                 replace_trailing_slash: false,
                             })
-                            .collect(),
-                    )
+                            .collect()
+                    })
                 }
                 RepoKind::Canonical | RepoKind::Apparent => Some(
                     fs::read_dir(&external_output_base)?
@@ -1072,16 +1030,12 @@ impl FileLoader for DefaultFileLoader {
                 };
                 match label.kind() {
                     RepoKind::Apparent if nested.bzlmod_enabled => {
-                        let Some(canonical_repo) = nested
-                            .bazel_client
-                            .resolve_repo_from_mapping(label.repo(), "")?
-                        else {
+                        let Some(canonical_repo) = nested.mapping.get(label.repo()).cloned() else {
                             return Ok(None);
                         };
                         root = if canonical_repo.is_empty() {
                             nested.workspace.clone()
                         } else {
-                            canonical_repo_for_fetch = Some(canonical_repo.clone());
                             nested.external_output_base.join(canonical_repo)
                         };
                     }
@@ -1089,7 +1043,6 @@ impl FileLoader for DefaultFileLoader {
                         root = if nested.workspace_name.as_deref() == Some(label.repo()) {
                             nested.workspace.clone()
                         } else {
-                            canonical_repo_for_fetch = Some(label.repo().to_string());
                             nested.external_output_base.join(label.repo())
                         };
                     }
@@ -1100,8 +1053,8 @@ impl FileLoader for DefaultFileLoader {
                     return Ok(None);
                 };
                 let Some(canonical_repo) = self
-                    .bazel_client
-                    .resolve_repo_from_mapping(label.repo(), &from_repo)?
+                    .repository_mapping(&from_repo)
+                    .and_then(|mapping| mapping.get(label.repo()).cloned())
                 else {
                     return Ok(None);
                 };
@@ -1174,12 +1127,7 @@ impl FileLoader for DefaultFileLoader {
             && let Some(repo) = canonical_repo_for_fetch
             && !root.try_exists().ok().unwrap_or_default()
         {
-            let _ = self.fetch_repo_sender.send(Task::FetchExternalRepoRequest(
-                FetchExternalRepoRequest {
-                    file_id: from,
-                    repo,
-                },
-            ));
+            self.request_fetch(from, repo);
         }
         res
     }
@@ -1569,6 +1517,248 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    // Keep the event loop stopped so no background mapping result can race
+    // these assertions. A real request handler only has access to the loader.
+    fn offline_server(base: &Path, client: Arc<dyn BazelClient>) -> crate::server::Server {
+        let workspace = base.join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("MODULE.bazel"), "").unwrap();
+        let mut config = crate::config::ServerConfig::default();
+        config.args.disable_bcr_network = true;
+        config.args.disable_workspace_indexing = true;
+        config.bcr_cache_dir = Some(base.join("bcr"));
+        let (_client, connection) = lsp_server::Connection::memory();
+        let server = crate::server::Server::new_with_bazel_context(
+            connection,
+            config,
+            client,
+            crate::bazel::BazelContext {
+                info: pesto_bazel::client::BazelInfo {
+                    workspace: workspace.clone(),
+                    output_base: base.join("out"),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        // Simulate a newly configured Bzlmod workspace without startup prefetch.
+        server
+            .loader
+            .update_workspace_info(workspace, None, base.join("out/external"), true);
+        server
+    }
+
+    #[test]
+    fn editor_mapping_misses_are_deferred_and_coalesced() {
+        let base = make_temp_dir("deferred_mapping");
+        let dep = base.join("out/external/dep_for_root+/x");
+        fs::create_dir_all(&dep).unwrap();
+        fs::write(dep.join("y.bzl"), "Y = 3\n").unwrap();
+        let server = offline_server(&base, Arc::new(NestedMockBazelClient));
+        let loader = &server.loader;
+        let build = base.join("ws/BUILD.bazel");
+        fs::write(&build, "").unwrap();
+        let from = loader.interner.intern_path(build);
+        for _ in 0..10 {
+            assert!(loader.load_file("@dep//x:y.bzl", from).unwrap().is_none());
+            assert!(
+                loader
+                    .resolve_path("@dep//x:y.bzl", from)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                loader
+                    .apparent_repo_for_canonical("dep_for_root+")
+                    .is_none()
+            );
+        }
+        let events = &server.task_pool_handle.receiver;
+        assert!(matches!(events.try_recv(), Ok(Task::MappingRequested)));
+        let old_job = loader.take_mapping_job().unwrap();
+        assert!(loader.load_file("@dep//x:y.bzl", from).unwrap().is_none());
+        assert!(events.is_empty(), "in-flight request was duplicated");
+
+        // A new module configuration can reuse the same repository name.
+        loader.clear_repo_map_cache();
+        loader.request_root_mapping();
+        assert!(events.is_empty());
+        assert!(!loader.apply_mappings(old_job.run()));
+        assert!(
+            loader
+                .apparent_repo_for_canonical("dep_for_root+")
+                .is_none()
+        );
+        assert!(matches!(events.try_recv(), Ok(Task::MappingRequested)));
+        let new_job = loader.take_mapping_job().unwrap();
+        assert!(loader.apply_mappings(new_job.run()));
+        let loaded = loader.load_file("@dep//x:y.bzl", from).unwrap().unwrap();
+        assert_eq!(loaded.contents.as_deref(), Some("Y = 3\n"));
+        assert_eq!(
+            loader
+                .apparent_repo_for_canonical("dep_for_root+")
+                .as_deref(),
+            Some("dep")
+        );
+        assert!(
+            loader
+                .list_load_candidates("@d", from)
+                .unwrap()
+                .unwrap()
+                .iter()
+                .any(|c| c.path == "dep")
+        );
+        assert!(events.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prefetching_direct_dependencies_avoids_cascading_invalidations() {
+        let base = make_temp_dir("prefetch_mapping");
+        let server = offline_server(&base, Arc::new(NestedMockBazelClient));
+        let loader = &server.loader;
+        let events = &server.task_pool_handle.receiver;
+        loader.request_root_mapping();
+        assert!(matches!(events.try_recv(), Ok(Task::MappingRequested)));
+        assert!(loader.apply_mappings(loader.take_mapping_job().unwrap().run()));
+        loader.prefetch_direct_dependencies();
+        assert!(matches!(events.try_recv(), Ok(Task::MappingRequested)));
+        // No importer has asked for these mappings yet. Completing the warmup
+        // must not cancel a hover or restart all diagnostics.
+        assert!(!loader.apply_mappings(loader.take_mapping_job().unwrap().run()));
+        assert_eq!(
+            loader.repository_mapping("sub+").unwrap()["dep"],
+            "dep_for_sub+"
+        );
+        assert!(events.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn editor_mapping_queue_limits_outstanding_work_and_retries_after_drain() {
+        let base = make_temp_dir("bounded_mappings");
+        let server = offline_server(&base, Arc::new(NestedMockBazelClient));
+        let loader = &server.loader;
+        let events = &server.task_pool_handle.receiver;
+        for n in 0..mappings::MAX_OUTSTANDING {
+            assert!(loader.repository_mapping(&format!("dep_{n}")).is_none());
+        }
+        loader.request_root_mapping();
+        let mut batches = 0;
+        while matches!(events.try_recv(), Ok(Task::MappingRequested)) {
+            assert!(events.is_empty());
+            assert!(loader.apply_mappings(loader.take_mapping_job().unwrap().run()));
+            batches += 1;
+        }
+        assert_eq!(
+            batches,
+            mappings::MAX_OUTSTANDING.div_ceil(mappings::BATCH_SIZE)
+        );
+        // A subsequent analysis must be able to retry a miss at capacity.
+        loader.request_root_mapping();
+        assert!(matches!(events.try_recv(), Ok(Task::MappingRequested)));
+        assert!(loader.apply_mappings(loader.take_mapping_job().unwrap().run()));
+        assert!(loader.repository_mapping("").is_some());
+        assert!(events.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn local_only_never_queues_mappings_or_repository_fetches() {
+        let base = make_temp_dir("local_only_mapping");
+        let server = offline_server(&base, Arc::new(NestedMockBazelClient));
+        let loader = &server.loader;
+        loader.request_root_mapping();
+        assert!(matches!(
+            server.task_pool_handle.receiver.try_recv(),
+            Ok(Task::MappingRequested)
+        ));
+        let pending = loader.take_mapping_job().unwrap();
+        loader.enable_background_mappings(true);
+        assert!(!loader.apply_mappings(pending.run()));
+        let build = base.join("ws/BUILD.bazel");
+        fs::write(&build, "").unwrap();
+        let from = loader.interner.intern_path(build);
+        loader.request_root_mapping();
+        assert!(loader.nested_workspace(&base.join("ws/nested")).is_none());
+        assert!(loader.load_file("@dep//x:y.bzl", from).unwrap().is_none());
+        assert!(loader.load_file("@@missing+//x:y.bzl", from).is_err());
+        assert!(server.task_pool_handle.receiver.is_empty());
+        assert!(loader.take_mapping_job().is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn editor_mapping_misses_never_run_nested_bazel_on_the_request_thread() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = make_temp_dir("deferred_nested_mapping");
+        let tool = base.join("fake-bazel");
+        fs::write(
+            &tool,
+            r#"#!/bin/sh
+if [ ! -f invoked ]; then
+    touch invoked
+    exit 1
+fi
+case "$1" in
+    info)
+        echo "output_base: $PWD/out"
+        echo "release: release 9.0.0"
+        echo "starlark-semantics: default"
+        echo "workspace: $PWD"
+        ;;
+    mod) echo '{"dep":"nested_dep+"}' ;;
+    *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let server = offline_server(&base, Arc::new(pesto_bazel::client::BazelCLI::new(tool)));
+        let loader = &server.loader;
+        let nested = base.join("ws/nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("MODULE.bazel"), "").unwrap();
+        fs::write(nested.join("BUILD"), "").unwrap();
+        fs::write(nested.join("defs.bzl"), "X = 1\n").unwrap();
+        let from = loader.interner.intern_path(nested.join("BUILD"));
+        assert!(loader.load_file("//:defs.bzl", from).unwrap().is_some());
+        assert!(loader.load_file("@dep//:defs.bzl", from).unwrap().is_none());
+        assert!(!nested.join("invoked").exists());
+        let events = &server.task_pool_handle.receiver;
+        assert!(matches!(events.try_recv(), Ok(Task::MappingRequested)));
+        let job = loader.take_mapping_job().unwrap();
+        assert!(loader.apply_mappings(job.run()));
+        assert!(nested.join("invoked").exists());
+        assert!(loader.load_file("@dep//:defs.bzl", from).unwrap().is_none());
+        assert!(
+            events.is_empty(),
+            "failed lookup must not trigger a retry loop"
+        );
+
+        // A module change should allow a retry using this root's own mapping.
+        let dep = nested.join("out/external/nested_dep+");
+        fs::create_dir_all(&dep).unwrap();
+        fs::write(dep.join("defs.bzl"), "X = 2\n").unwrap();
+        loader.clear_repo_map_cache();
+        assert!(loader.load_file("@dep//:defs.bzl", from).unwrap().is_none());
+        assert!(matches!(events.try_recv(), Ok(Task::MappingRequested)));
+        assert!(loader.apply_mappings(loader.take_mapping_job().unwrap().run()));
+        let loaded = loader.load_file("@dep//:defs.bzl", from).unwrap().unwrap();
+        assert_eq!(loaded.contents.as_deref(), Some("X = 2\n"));
+        assert!(loader.load_file("@dep//:defs", from).is_err());
+        assert!(loader.load_file("@@missing+//:defs.bzl", from).is_err());
+        assert!(
+            events.is_empty(),
+            "nested misses must not probe or fetch through the parent workspace"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

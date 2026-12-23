@@ -961,11 +961,12 @@ pub(crate) fn workspace_symbols(
 
 pub(crate) fn formatting(
     input: Option<BuildifierInput>,
+    cancelled: impl Fn() -> bool,
 ) -> anyhow::Result<Option<Vec<lsp_types::TextEdit>>> {
     let Some(input) = input else {
         return Ok(None);
     };
-    let output = match input.run(&[]) {
+    let output = match input.run(&[], cancelled) {
         Ok(output) => output,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),

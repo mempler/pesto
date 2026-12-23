@@ -84,6 +84,20 @@ pub(crate) fn is_bzlmod_enabled(release: &str, starlark_semantics: &str) -> bool
 }
 
 impl BazelContext {
+    /// Initial workspace identity available before the first Bazel process.
+    pub(crate) fn local(start: std::path::PathBuf) -> anyhow::Result<Self> {
+        let workspace = pesto_bazel::resolve_workspace(&start)?.map_or(start, |(root, _)| root);
+        Ok(Self {
+            info: BazelInfo {
+                // An empty path would classify every source as external.
+                output_base: workspace.join("bazel-out"),
+                workspace,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
     pub(crate) fn new(client: &dyn BazelClient) -> anyhow::Result<Self> {
         Self::new_inner(client, true)
     }

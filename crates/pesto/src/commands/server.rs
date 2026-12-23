@@ -91,6 +91,14 @@ pub(crate) struct ServerCommand {
     #[clap(long = "disable_workspace_indexing", default_value_t = false)]
     pub(crate) disable_workspace_indexing: bool,
 
+    /// Disable automatic fetching of missing external repositories.
+    #[clap(long = "no_fetch")]
+    pub(crate) no_fetch: bool,
+
+    /// Use local files only. Do not start Bazel or request registry data.
+    #[clap(long = "local_only")]
+    pub(crate) local_only: bool,
+
     /// Disable network requests to the Bazel Central Registry for MODULE.bazel features.
     #[clap(long = "disable_bcr_network", default_value_t = false)]
     pub(crate) disable_bcr_network: bool,

@@ -47,6 +47,10 @@ pub(crate) struct CheckCommand {
     #[clap(long = "no_fetch", default_value_t = false)]
     pub(crate) no_fetch: bool,
 
+    /// Use local files only. Do not start Bazel or request registry data.
+    #[clap(long = "local_only")]
+    pub(crate) local_only: bool,
+
     /// Path to the Bazel output base.
     #[clap(long = "output_base")]
     pub(crate) output_base: Option<String>,
@@ -65,9 +69,17 @@ pub(crate) struct CheckCommand {
 
 impl CheckCommand {
     pub(crate) fn run(self) -> anyhow::Result<()> {
-        let bazel_client: Arc<dyn BazelClient> = Arc::new(BazelCLI::new(self.bazel_path));
-        let bazel_cx = BazelContext::new(&*bazel_client)
-            .map_err(|err| anyhow!("failed to initialize Bazel context: {err}"))?;
+        let bazel_client: Arc<dyn BazelClient> = Arc::new(if self.local_only {
+            BazelCLI::local_only()
+        } else {
+            BazelCLI::new(self.bazel_path)
+        });
+        let bazel_cx = if self.local_only {
+            BazelContext::local(std::env::current_dir()?)?
+        } else {
+            BazelContext::new(&*bazel_client)
+                .map_err(|err| anyhow!("failed to initialize Bazel context: {err}"))?
+        };
         let mut builtins = load_bazel_builtins();
         if !self.stub_paths.is_empty() {
             let extra = crate::stubs::load_stub_builtins(&self.stub_paths);
@@ -85,6 +97,9 @@ impl CheckCommand {
             bazel_cx.bzlmod_enabled,
         ));
 
+        if self.local_only {
+            loader.enable_background_mappings(true);
+        }
         let loader_for_analysis = Arc::clone(&loader);
         let mut analysis = Analysis::new(
             loader_for_analysis,
@@ -101,7 +116,7 @@ impl CheckCommand {
             bazel_cx.info.workspace.clone(),
             false,
         ));
-        analysis.set_module_registry(Arc::new(BcrModuleRegistry(bcr_client)));
+        analysis.set_module_registry(Arc::new(BcrModuleRegistry::new(bcr_client, None)));
 
         let mut checker = Checker::new(
             analysis,
@@ -109,7 +124,7 @@ impl CheckCommand {
             loader,
             fetch_repo_receiver,
             bazel_cx.bzlmod_enabled,
-            self.no_fetch,
+            self.no_fetch || self.local_only,
             bazel_cx.info,
             interner,
             self.paths,

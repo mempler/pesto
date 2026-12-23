@@ -1,11 +1,12 @@
-use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use crossbeam_channel::select;
 use log::debug;
 use lsp_server::Connection;
 use lsp_types::InitializeParams;
 use lsp_types::WorkDoneProgressCreateParams;
+use pesto_bazel::APIContext;
 use pesto_common::FileId;
 use rustc_hash::FxHashSet;
 
@@ -53,9 +54,11 @@ pub(crate) enum RefreshAllWorkspaceTargetsProgress {
 
 #[derive(Debug)]
 pub(crate) enum Task {
-    AnalysisRequested(Vec<FileId>),
-    /// A new set of diagnostics has been processed and is ready for forwarding.
-    DiagnosticsReady(Vec<Diagnostics>),
+    MappingRequested,
+    MappingsLoaded(crate::document::MappingBatch),
+    /// Release the diagnostic slot on every completion, even after cancellation.
+    DiagnosticsReady(Option<Diagnostics>),
+    LintReady(Diagnostics),
     /// No response means Salsa cancelled the request during analysis.
     ResponseReady(Box<RequestWork>, Option<lsp_server::Response>),
     /// Events from fetching external repositories.
@@ -65,13 +68,10 @@ pub(crate) enum Task {
     /// Events from refreshing targets for the current workspace.
     RefreshAllWorkspaceTargets(RefreshAllWorkspaceTargetsProgress),
     /// Background-indexed Starlark files from the workspace.
-    WorkspaceFilesIndexed {
-        run: u64,
-        files: Vec<(PathBuf, String)>,
-        complete: bool,
-    },
+    WorkspaceFilesIndexed(crate::server::IndexedFiles),
     /// BCR metadata / lockfile / mod-graph refresh completed.
-    BcrMetadataLoaded(Vec<FileId>),
+    BcrMetadataRequested,
+    BcrMetadataLoaded,
     /// Background retry of `BazelContext::new` completed.
     BazelReinitialized(Box<Result<crate::bazel::BazelContext, String>>),
     /// Live Bazel flag catalog refreshed from `bazel help flags-as-proto`.
@@ -81,6 +81,7 @@ pub(crate) enum Task {
 #[derive(Debug)]
 pub(crate) enum Event {
     TargetsRefreshDue,
+    DiagnosticsDue,
     Message(lsp_server::Message),
     Task(Task),
 }
@@ -97,7 +98,22 @@ pub(crate) fn process_connection(
         .and_then(|opts| opts.get("builtinVirtualDocs"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    // A client per folder can still advertise the entire multi-root workspace.
+    // Prefer its explicit root. Never reroute a second server to the first folder.
+    #[allow(deprecated)]
+    let root = initialize_params
+        .root_uri
+        .as_ref()
+        .and_then(|uri| crate::convert::path_buf_from_url(uri).ok())
+        .or_else(|| {
+            let folders = initialize_params.workspace_folders.as_deref()?;
+            match folders {
+                [folder] => crate::convert::path_buf_from_url(&folder.uri).ok(),
+                _ => None, // Multi-root clients launch each process in its own root.
+            }
+        });
     let config = ServerConfig {
+        root,
         args,
         caps: initialize_params.capabilities,
         supports_virtual_builtins,
@@ -136,7 +152,9 @@ impl Server {
             }
             _ => crossbeam_channel::never(),
         };
+        let diagnostics = self.analysis_debouncer.timer();
         let event = select! {
+            recv(diagnostics) -> _ => Some(Event::DiagnosticsDue),
             recv(refresh) -> _ => Some(Event::TargetsRefreshDue),
             recv(self.connection.receiver) -> req => req.ok().map(Event::Message),
             recv(self.task_pool_handle.receiver) -> task => Some(Event::Task(task.unwrap())),
@@ -144,9 +162,10 @@ impl Server {
         event
     }
 
-    fn handle_event(&mut self, event: Event) {
+    pub(crate) fn handle_event(&mut self, event: Event) {
         match event {
             Event::TargetsRefreshDue => self.refresh_all_workspace_targets(),
+            Event::DiagnosticsDue => {} // Admit diagnostic work below, after changes.
             Event::Message(lsp_server::Message::Request(req)) => {
                 self.handle_request(req, false);
             }
@@ -167,47 +186,46 @@ impl Server {
             self.fetch_bazel_external_repos();
         }
 
-        // Update our diagnostics if a triggering event (e.g. document open/close/change) occured.
-        // This is done asynchronously, so any new diagnostics resulting from this won't be seen until the next turn
-        // of the event loop.
-        let (changed_file_ids, should_request_analysis) = self.process_changes();
-        if should_request_analysis {
-            self.analysis_requested_for_files = None;
-            if self.force_analysis_for_files.is_empty() {
-                let _ = self.analysis_debouncer.sender.send(changed_file_ids);
-            } else {
-                self.update_diagnostics(changed_file_ids);
-            }
-        } else if let Some(files) = self.analysis_requested_for_files.take() {
-            self.update_diagnostics(files);
+        if let Some(files) = self.process_changes() {
+            self.buildifier.invalidate(self.generation);
+            self.analysis_debouncer.schedule(
+                files,
+                !self.force_analysis_for_files.is_empty(),
+                Instant::now(),
+            );
         }
         self.force_analysis_for_files.clear();
+        self.admit_requests();
+        self.update_diagnostics();
     }
 
-    fn update_diagnostics(&self, file_ids: Vec<FileId>) {
-        let documents = {
-            let dm = self.document_manager.read();
-            file_ids
-                .into_iter()
-                .filter_map(|id| dm.stamp(id))
-                .collect::<Vec<_>>()
-        };
-        if documents.is_empty() {
-            return;
+    fn update_diagnostics(&mut self) {
+        while let Some(file_id) = self.analysis_debouncer.next(Instant::now()) {
+            let documents = self.document_manager.read();
+            let Some(document) = documents.stamp(file_id) else {
+                self.analysis_debouncer.completed();
+                continue;
+            };
+            let registry_revision = documents
+                .get(file_id)
+                .filter(|doc| doc.info.api_context == APIContext::Module)
+                .map(|_| self.analysis_debouncer.registry_revision);
+            drop(documents);
+            let generation = self.generation;
+            let needs_lint = self.config.args.enable_buildifier_lint;
+            let snapshot = self.analysis.snapshot();
+            self.task_pool_handle.spawn(move || {
+                let diagnostics = Diagnostics::collect(
+                    &snapshot,
+                    needs_lint,
+                    generation,
+                    document,
+                    registry_revision,
+                );
+                Task::DiagnosticsReady(diagnostics.ok().flatten())
+            });
+            break;
         }
-        let generation = self.generation;
-        let snapshot = self.snapshot();
-        self.task_pool_handle.spawn(move || {
-            let mut results = Vec::new();
-            for document in documents {
-                match Diagnostics::collect(&snapshot, generation, document) {
-                    Ok(Some(diagnostics)) => results.push(diagnostics),
-                    Ok(None) => {}
-                    Err(_) => break,
-                }
-            }
-            Task::DiagnosticsReady(results)
-        });
     }
 
     pub(crate) fn handle_request(&mut self, req: lsp_server::Request, retried: bool) {
@@ -255,6 +273,7 @@ impl Server {
                     };
                     if let Some(pending) = self.pending.remove(&id) {
                         pending.store(true, Ordering::Relaxed);
+                        self.requests.cancel(&id);
                         self.send(lsp_server::Response::new_err(
                             id,
                             lsp_server::ErrorCode::RequestCanceled as i32,
@@ -275,13 +294,32 @@ impl Server {
 
     fn handle_task(&mut self, task: Task) {
         match task {
-            Task::AnalysisRequested(file_ids) => self.analysis_requested_for_files = Some(file_ids),
-            Task::DiagnosticsReady(results) => {
-                for result in results {
+            Task::MappingRequested => {
+                if let Some(job) = self.loader.take_mapping_job() {
+                    self.bg_task_pool
+                        .spawn(move || Task::MappingsLoaded(job.run()));
+                }
+            }
+            Task::MappingsLoaded(batch) => {
+                if self.loader.apply_mappings(batch) {
+                    self.loader.prefetch_direct_dependencies();
+                    self.start_external_indexing();
+                    self.analysis.invalidate_type_inference();
+                    self.force_analysis_for_files
+                        .extend(self.document_manager.read().open_file_ids());
+                }
+            }
+            Task::DiagnosticsReady(result) => {
+                self.analysis_debouncer.completed();
+                if let Some(result) = result {
                     result.publish(self);
                 }
             }
-            Task::ResponseReady(work, response) => work.finish(self, response),
+            Task::LintReady(result) => result.publish(self),
+            Task::ResponseReady(work, response) => {
+                self.requests.completed(&work);
+                work.finish(self, response);
+            }
             Task::FetchExternalRepos(progress) => {
                 let token = "FetchExternalRepos".to_string();
                 let send_progress = self.config.has_work_done_progress_support();
@@ -348,9 +386,19 @@ impl Server {
                 }
             }
             Task::FetchExternalRepoRequest(FetchExternalRepoRequest { file_id, repo }) => {
-                if !self.fetched_repos.contains(&repo) {
-                    self.pending_repos.insert(repo);
-                    self.pending_files.insert(file_id);
+                if self.bazel_ready && !self.fetched_repos.contains(&repo) {
+                    if self.config.args.no_fetch {
+                        self.workspace_status(
+                            "partial",
+                            &format!(
+                                "Missing @@{repo}. Automatic repository fetching is disabled."
+                            ),
+                        );
+                        self.fetched_repos.insert(repo);
+                    } else {
+                        self.pending_repos.insert(repo);
+                        self.pending_files.insert(file_id);
+                    }
                 }
             }
             Task::RefreshAllWorkspaceTargets(progress) => {
@@ -374,15 +422,20 @@ impl Server {
                     }
                     RefreshAllWorkspaceTargetsProgress::End(targets) => {
                         self.is_refreshing_all_workspace_targets = false;
-                        self.last_targets_refresh = Some(std::time::Instant::now());
-                        if let Some(targets) = targets {
+                        // Only saves start a cooldown. Startup must not delay the first save.
+                        if self.last_targets_refresh.is_some() {
+                            self.last_targets_refresh = Some(Instant::now());
+                        }
+                        if self.targets_refresh_pending {
+                            // A newer save supersedes this result.
+                            self.targets_refresh_pending = false;
+                            should_rerun = true;
+                        } else if let Some(targets) = targets {
                             self.analysis.set_all_workspace_targets(targets);
                             self.force_analysis_for_files
                                 .extend(self.document_manager.read().open_file_ids());
-                        }
-                        if self.targets_refresh_pending {
-                            self.targets_refresh_pending = false;
-                            should_rerun = true;
+                        } else {
+                            self.workspace_status("partial", "Target query failed. Completions may be stale until the next save.");
                         }
 
                         lsp_types::WorkDoneProgress::End(lsp_types::WorkDoneProgressEnd {
@@ -405,64 +458,76 @@ impl Server {
                     self.refresh_all_workspace_targets();
                 }
             }
-            Task::WorkspaceFilesIndexed {
-                run,
-                files,
-                complete,
-            } => {
-                if run != self.index_run {
+            Task::WorkspaceFilesIndexed(result) => self.apply_indexed_files(result),
+            Task::BcrMetadataRequested => self.run_registry_batch(),
+            Task::BcrMetadataLoaded => {
+                if !self.registry_batch_finished() {
                     return;
                 }
-                self.workspace_index_pending = !complete;
-                let mut document_manager = self.document_manager.write();
-                for (path, contents) in files {
-                    document_manager.load_indexed_file(path, contents);
-                }
-            }
-            Task::BcrMetadataLoaded(file_ids) => {
-                self.force_analysis_for_files.extend(file_ids);
+                // Registry updates do not invalidate reads in unrelated BUILD files.
+                let documents = self.document_manager.read();
+                let modules = documents.open_file_ids().into_iter().filter(|id| {
+                    documents
+                        .get(*id)
+                        .is_some_and(|doc| doc.info.api_context == APIContext::Module)
+                });
+                self.analysis_debouncer.registry_changed(modules);
+                drop(documents);
                 if self.config.has_inlay_hint_refresh_support() {
                     self.send_request::<lsp_types::request::InlayHintRefreshRequest>(());
                 }
             }
             Task::BazelReinitialized(res) => {
-                self.is_reinitializing_bazel = false;
-                let end_msg = match *res {
-                    Ok(bazel_cx) => {
-                        self.has_bazel_init_err = false;
-                        self.bzlmod_enabled = bazel_cx.bzlmod_enabled;
-                        let workspace = bazel_cx.info.workspace.clone();
-                        let external_output_base = bazel_cx.info.output_base.join("external");
-                        self.loader.update_workspace_info(
-                            workspace.clone(),
-                            bazel_cx.info.workspace_name,
-                            external_output_base.clone(),
-                            bazel_cx.bzlmod_enabled,
-                        );
-                        self.document_manager
-                            .write()
-                            .update_workspace(workspace.clone(), external_output_base.clone());
-                        let mut builtins = crate::server::load_bazel_builtins();
-                        if !self.config.args.stub_paths.is_empty() {
-                            let extra =
-                                crate::stubs::load_stub_builtins(&self.config.args.stub_paths);
-                            crate::stubs::merge_builtins(&mut builtins, extra);
+                let retry = self.initializing.needs_retry();
+                let end_msg = if retry {
+                    "Workspace configuration changed. Retrying.".to_string()
+                } else {
+                    match *res {
+                        Ok(bazel_cx) => {
+                            self.bazel_ready = true;
+                            self.bzlmod_enabled = bazel_cx.bzlmod_enabled;
+                            let workspace = bazel_cx.info.workspace.clone();
+                            let external_output_base = bazel_cx.info.output_base.join("external");
+                            self.loader.update_workspace_info(
+                                workspace.clone(),
+                                bazel_cx.info.workspace_name,
+                                external_output_base.clone(),
+                                bazel_cx.bzlmod_enabled,
+                            );
+                            self.document_manager
+                                .write()
+                                .update_workspace(workspace.clone(), external_output_base.clone());
+                            let mut builtins = crate::server::load_bazel_builtins();
+                            if !self.config.args.stub_paths.is_empty() {
+                                let extra =
+                                    crate::stubs::load_stub_builtins(&self.config.args.stub_paths);
+                                crate::stubs::merge_builtins(&mut builtins, extra);
+                            }
+                            self.analysis.set_builtin_defs(builtins, bazel_cx.rules);
+                            self.loader.enable_background_mappings(false);
+                            self.analysis.invalidate_type_inference();
+                            self.refresh_flag_catalog();
+                            if self.bzlmod_enabled {
+                                let names = std::fs::read_to_string(workspace.join("MODULE.bazel"))
+                                    .map_or_default(|text| {
+                                        crate::server::extract_module_names_from_text(&text)
+                                    });
+                                self.registry.request(names, true);
+                            }
+                            self.force_analysis_for_files
+                                .extend(self.document_manager.read().open_file_ids());
+                            self.start_initial_target_query();
+                            self.spawn_repo_mapping_prefetch();
+                            if !self.config.args.disable_workspace_indexing && workspace.is_dir() {
+                                self.spawn_workspace_indexing(workspace, external_output_base);
+                            }
+                            self.workspace_status("ready", "Workspace configuration loaded.");
+                            "Bazel configuration loaded".to_string()
                         }
-                        self.analysis.set_builtin_defs(builtins, bazel_cx.rules);
-                        self.analysis.set_flag_catalog(bazel_cx.flag_catalog);
-                        self.force_analysis_for_files
-                            .extend(self.document_manager.read().open_file_ids());
-                        self.last_targets_refresh = None;
-                        self.refresh_all_workspace_targets();
-                        self.spawn_repo_mapping_prefetch();
-                        if !self.config.args.disable_workspace_indexing && workspace.is_dir() {
-                            self.spawn_workspace_indexing(workspace, external_output_base);
+                        Err(err) => {
+                            self.workspace_status("failed", &format!("{err}. Using local analysis. Save a workspace configuration file to retry."));
+                            "Bazel initialization failed".to_string()
                         }
-                        "Bazel configuration recovered".to_string()
-                    }
-                    Err(err) => {
-                        log::error!("failed to re-initialize Bazel context: {err}");
-                        "Bazel re-initialization failed".to_string()
                     }
                 };
                 if self.config.has_work_done_progress_support() {
@@ -477,8 +542,15 @@ impl Server {
                         },
                     );
                 }
+                if retry {
+                    self.retry_bazel_init();
+                }
             }
             Task::FlagCatalogRefreshed(catalog) => {
+                if self.refreshing_flags.needs_retry() {
+                    self.refresh_flag_catalog();
+                    return;
+                }
                 self.analysis.set_flag_catalog(catalog);
                 let rc_ids = self.document_manager.read().rc_file_ids();
                 self.force_analysis_for_files.extend(rc_ids);

@@ -1,40 +1,56 @@
+use pesto_ide::AnalysisSnapshot;
+
 use crate::buildifier::BuildifierInput;
 use crate::convert;
 use crate::document::DocumentStamp;
-use crate::event_loop::Task;
 use crate::server::Server;
-use crate::server::ServerSnapshot;
 
 #[derive(Debug)]
 pub(crate) struct Diagnostics {
-    generation: u64,
+    pub(crate) generation: u64,
     document: DocumentStamp,
+    registry_revision: Option<u64>,
     messages: Vec<lsp_types::Diagnostic>,
     needs_lint: bool,
 }
 
 impl Diagnostics {
     pub(crate) fn collect(
-        snapshot: &ServerSnapshot,
+        snapshot: &AnalysisSnapshot,
+        needs_lint: bool,
         generation: u64,
         document: DocumentStamp,
+        registry_revision: Option<u64>,
     ) -> Result<Option<Self>, pesto_ide::Cancelled> {
         let file = document.file_id;
-        let Some(index) = snapshot.analysis_snapshot.line_index(file)? else {
+        let Some(index) = snapshot.line_index(file)? else {
             return Ok(None);
         };
         let diagnostics = snapshot
-            .analysis_snapshot
             .diagnostics(file)?
             .into_iter()
             .filter_map(|d| convert::lsp_diagnostic_from_native(d, index))
             .collect();
         Ok(Some(Self {
             generation,
+            registry_revision,
             document,
             messages: diagnostics,
-            needs_lint: snapshot.config.args.enable_buildifier_lint,
+            needs_lint,
         }))
+    }
+
+    pub(crate) fn lint(mut self, input: BuildifierInput, cancelled: impl Fn() -> bool) -> Self {
+        match input.run(&["-mode=check", "-lint=warn", "-format=json"], cancelled) {
+            Ok(output) => {
+                if let Ok(stdout) = std::str::from_utf8(&output.stdout) {
+                    self.messages.extend(parse_buildifier_warnings(stdout));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => log::warn!("Buildifier lint failed: {err}"),
+        }
+        self
     }
 
     /// Check freshness at both handoffs. A close/reopen can reuse a version
@@ -42,6 +58,9 @@ impl Diagnostics {
     pub(crate) fn publish(mut self, server: &Server) {
         let file = self.document.file_id;
         if self.generation != server.generation
+            || self
+                .registry_revision
+                .is_some_and(|revision| revision != server.analysis_debouncer.registry_revision)
             || server.document_manager.read().stamp(file) != Some(self.document)
         {
             return;
@@ -51,15 +70,12 @@ impl Diagnostics {
             && let Some(input) = BuildifierInput::new(server, file)
         {
             self.needs_lint = false;
-            server.bg_task_pool.spawn(move || {
-                if let Ok(output) = input.run(&["-mode=check", "-lint=warn", "-format=json"])
-                    && let Ok(stdout) = std::str::from_utf8(&output.stdout)
-                {
-                    self.messages.extend(parse_buildifier_warnings(stdout));
-                }
-                Task::DiagnosticsReady(vec![self])
-            });
-            return;
+            // On overload deliver native diagnostics rather than delaying
+            // them or dropping an empty publication that clears stale errors.
+            match server.buildifier.lint(self, input) {
+                Ok(()) => return,
+                Err(native) => self = native,
+            }
         }
 
         let path = server.document_manager.read().lookup_by_file_id(file);
@@ -91,30 +107,17 @@ fn parse_buildifier_warnings(json: &str) -> Vec<lsp_types::Diagnostic> {
             let Some(message) = w.get("message").and_then(|v| v.as_str()) else {
                 continue;
             };
-            let start_line = w
-                .get("start")
-                .and_then(|s| s.get("line"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(1)
-                .saturating_sub(1) as u32;
-            let start_col = w
-                .get("start")
-                .and_then(|s| s.get("column"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(1)
-                .saturating_sub(1) as u32;
-            let end_line = w
-                .get("end")
-                .and_then(|s| s.get("line"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or_else(|| u64::from(start_line + 1))
-                .saturating_sub(1) as u32;
-            let end_col = w
-                .get("end")
-                .and_then(|s| s.get("column"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or_else(|| u64::from(start_col + 1))
-                .saturating_sub(1) as u32;
+            let coordinate = |position: &str, field: &str, default| {
+                w.get(position)
+                    .and_then(|s| s.get(field))
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .map_or(default, |value| value.saturating_sub(1))
+            };
+            let start_line = coordinate("start", "line", 0);
+            let start_col = coordinate("start", "column", 0);
+            let end_line = coordinate("end", "line", start_line);
+            let end_col = coordinate("end", "column", start_col);
             let code = w
                 .get("category")
                 .and_then(|v| v.as_str())
@@ -144,6 +147,13 @@ fn parse_buildifier_warnings(json: &str) -> Vec<lsp_types::Diagnostic> {
 #[cfg(test)]
 mod tests {
     use super::parse_buildifier_warnings;
+
+    #[test]
+    fn malformed_buildifier_coordinates_do_not_kill_the_lint_worker() {
+        let json = r#"{"files":[{"warnings":[{"message":"warning","start":{"line":4294967296,"column":4294967296}}]}]}"#;
+        let warnings = parse_buildifier_warnings(json);
+        assert_eq!(warnings[0].range, lsp_types::Range::default());
+    }
 
     #[test]
     fn test_parse_buildifier_warnings() {

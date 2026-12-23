@@ -827,7 +827,6 @@ use_repo(rust, "")
 
 #[test]
 fn test_lsp_bazelrc_and_bazeliskrc_e2e() {
-    use lsp_types::notification::PublishDiagnostics;
     use lsp_types::request::GotoDefinition;
     use pesto_bazel::bazel_flags::BazelFlag;
     use pesto_bazel::bazel_flags::FlagCatalog;
@@ -947,6 +946,18 @@ BAZELISK_VERIFY_SHA256=bad
         },
     });
 
+    // send_request consumes intervening notifications, including diagnostics
+    // that finish while a completion or hover is running.
+    let published = client.diagnostics(&isk_uri);
+    assert_eq!(published.version, Some(1));
+    assert!(
+        published
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("64-character")),
+        "expected SHA-256 diagnostic for .bazeliskrc: {published:?}"
+    );
+
     // Completion on `--test_output=`
     let comp = client
         .send_request::<Completion>(lsp_types::CompletionParams {
@@ -1002,9 +1013,7 @@ BAZELISK_VERIFY_SHA256=bad
     let hover = client
         .send_request::<HoverRequest>(lsp_types::HoverParams {
             text_document_position_params: lsp_types::TextDocumentPositionParams {
-                text_document: lsp_types::TextDocumentIdentifier {
-                    uri: isk_uri.clone(),
-                },
+                text_document: lsp_types::TextDocumentIdentifier { uri: isk_uri },
                 position: lsp_types::Position::new(0, 4),
             },
             work_done_progress_params: Default::default(),
@@ -1014,30 +1023,6 @@ BAZELISK_VERIFY_SHA256=bad
         lsp_types::HoverContents::Markup(m) => assert!(m.value.contains("USE_BAZEL_VERSION")),
         other => panic!("unexpected hover: {other:?}"),
     }
-
-    // Wait briefly for published diagnostics on `.bazeliskrc`
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut saw_sha_error = false;
-    while Instant::now() < deadline && !saw_sha_error {
-        if let Ok(Message::Notification(not)) = client
-            .conn
-            .receiver
-            .recv_timeout(Duration::from_millis(200))
-            && not.method == <PublishDiagnostics as lsp_types::notification::Notification>::METHOD
-        {
-            let params: lsp_types::PublishDiagnosticsParams =
-                serde_json::from_value(not.params).unwrap();
-            if params.uri == isk_uri
-                && params
-                    .diagnostics
-                    .iter()
-                    .any(|d| d.message.contains("64-character"))
-            {
-                saw_sha_error = true;
-            }
-        }
-    }
-    assert!(saw_sha_error, "expected SHA-256 diagnostic for .bazeliskrc");
 
     // Rename `ci` config across `.bazelrc` and `ci.bazelrc`
     let edit = client
@@ -1706,6 +1691,264 @@ mod lifecycle {
     }
 
     #[test]
+    fn registry_warmup_does_not_change_the_document_generation() {
+        use crate::event_loop::Event;
+        use crate::event_loop::Task;
+
+        let ws = TempWorkspace::new("registry_revision");
+        let (client, mut server) = make_server(&ws, false);
+        let uri = url_from_path_buf(ws.write("MODULE.bazel", "")).unwrap();
+        client.open(&uri, "bazel_dep(name = 'rules_demo', version = '1.0.0')");
+        server.handle_event(Event::Message(
+            server.connection.receiver.try_recv().unwrap(),
+        ));
+        let generation = server.generation;
+        loop {
+            let task = server
+                .task_pool_handle
+                .receiver
+                .recv_timeout(TIMEOUT)
+                .unwrap();
+            let done = matches!(task, Task::BcrMetadataLoaded);
+            server.handle_event(Event::Task(task));
+            if done {
+                break;
+            }
+        }
+        assert_eq!(
+            server.generation, generation,
+            "a metadata lookup must not invalidate an in-flight read of the same version"
+        );
+    }
+
+    #[test]
+    fn registry_requests_are_coalesced_until_the_owner_receives_the_result() {
+        use crate::event_loop::Task;
+
+        let ws = TempWorkspace::new("registry_coalescing");
+        let (_, server) = make_server(&ws, false);
+        let events = &server.task_pool_handle.receiver;
+        server.registry.request(vec!["rules_demo".into()], false);
+        assert!(matches!(events.try_recv(), Ok(Task::BcrMetadataRequested)));
+        server.run_registry_batch();
+        for _ in 0..100 {
+            server.registry.request(vec!["rules_demo".into()], false);
+        }
+        assert!(matches!(
+            events.recv_timeout(TIMEOUT),
+            Ok(Task::BcrMetadataLoaded)
+        ));
+        assert!(server.registry_batch_finished());
+        // A second batch would invalidate the very hover that triggered the
+        // cache miss. The next distinct request should start from idle.
+        server.registry.request(vec!["other".into()], false);
+        assert!(matches!(events.try_recv(), Ok(Task::BcrMetadataRequested)));
+    }
+
+    #[test]
+    fn bazel_initialization_reuses_the_local_index_and_defers_external_reads() {
+        let ws = TempWorkspace::new("index_coalescing");
+        let (_, mut server) = make_server(&ws, false);
+        server.spawn_workspace_indexing(ws.root.clone(), ws.root.join("unconfigured"));
+        let crate::event_loop::Task::WorkspaceFilesIndexed(local) = server
+            .task_pool_handle
+            .receiver
+            .recv_timeout(TIMEOUT)
+            .unwrap()
+        else {
+            panic!("expected local index");
+        };
+        // Simulate learning the actual output base before the local index
+        // result is consumed, then receiving a duplicate configuration.
+        let output = ws.root.join("out/external");
+        fs::create_dir_all(&output).unwrap();
+        server.bzlmod_enabled = true;
+        for _ in 0..2 {
+            server.spawn_workspace_indexing(ws.root.clone(), output.clone());
+        }
+        assert!(server.snapshot().workspace_index_pending);
+        server.apply_indexed_files(local);
+        assert!(
+            !server.snapshot().workspace_index_pending,
+            "repeated local scan"
+        );
+        assert!(server.loader.take_mapping_job().is_some());
+
+        // An external refresh after local completion must not put local
+        // target rename back into the pending state.
+        server.spawn_workspace_indexing(ws.root.clone(), output);
+        assert!(!server.snapshot().workspace_index_pending);
+    }
+
+    #[test]
+    fn external_index_and_stale_local_result_cannot_unblock_target_rename() {
+        use crate::event_loop::Task;
+
+        let ws = TempWorkspace::new("index_scope");
+        let (_, mut server) = make_server(&ws, false);
+        let output = ws.root.join("out/external");
+        server.spawn_workspace_indexing(ws.root.clone(), output.clone());
+        let Task::WorkspaceFilesIndexed(stale) = server
+            .task_pool_handle
+            .receiver
+            .recv_timeout(TIMEOUT)
+            .unwrap()
+        else {
+            panic!("expected local index");
+        };
+
+        // The new local scope contains an unreadable Starlark file.
+        let other = TempWorkspace::new("incomplete_index");
+        fs::write(other.root.join("invalid.bzl"), [0xff]).unwrap();
+        server.bzlmod_enabled = true;
+        server.spawn_workspace_indexing(other.root.clone(), output);
+        server.apply_indexed_files(stale);
+        assert!(server.snapshot().workspace_index_pending);
+        let mapping = server.loader.take_mapping_job().unwrap().run();
+        assert!(server.loader.apply_mappings(mapping));
+        server.start_external_indexing();
+
+        // Deliver both results, in whichever order the workers finish.
+        let deadline = Instant::now() + TIMEOUT;
+        let mut received = 0;
+        while received < 2 {
+            if let Task::WorkspaceFilesIndexed(result) = server
+                .task_pool_handle
+                .receiver
+                .recv_deadline(deadline)
+                .unwrap()
+            {
+                server.apply_indexed_files(result);
+                assert!(server.snapshot().workspace_index_pending);
+                received += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn completed_format_requests_are_bounded_until_the_owner_receives_results() {
+        use crate::buildifier::FORMAT_QUEUE_CAPACITY;
+        use crate::event_loop::Task;
+
+        let ws = TempWorkspace::new("format_backpressure");
+        let (client, mut server) = make_server(&ws, false);
+        let uri = url_from_path_buf(ws.root.join("unopened.bzl")).unwrap();
+        let limit = i32::try_from(FORMAT_QUEUE_CAPACITY + 1).unwrap();
+        for id in 0..=limit {
+            server.handle_request(
+                Request::new(
+                    id.into(),
+                    "textDocument/formatting".into(),
+                    json!({"textDocument":{"uri":uri},"options":{"tabSize":4, "insertSpaces":true}}),
+                ),
+                false,
+            );
+            if id < limit {
+                // Simulate rapid tool completions before the owner processes
+                // any results. The formatter's own channel never fills up.
+                while !matches!(
+                    server
+                        .task_pool_handle
+                        .receiver
+                        .recv_timeout(TIMEOUT)
+                        .unwrap(),
+                    Task::ResponseReady(..)
+                ) {}
+            }
+        }
+        assert_eq!(server.pending.len(), FORMAT_QUEUE_CAPACITY + 1);
+        assert_eq!(
+            client.request_error(limit),
+            lsp_server::ErrorCode::RequestFailed as i32
+        );
+    }
+
+    #[test]
+    fn queued_cpu_requests_do_not_pin_snapshots() {
+        let ws = TempWorkspace::new("queued_cpu_snapshots");
+        let (client, mut server) = make_server(&ws, false);
+        let (workers, release) = server.task_pool_handle.park_workers();
+
+        // Every ServerSnapshot holds one config reference. While the workers
+        // are parked only admitted jobs may retain those snapshots.
+        let baseline = Arc::strong_count(&server.config);
+        for id in 1..=32 {
+            server.handle_request(
+                Request::new(id.into(), "workspace/symbol".into(), json!({"query":"x"})),
+                false,
+            );
+        }
+        let retained = Arc::strong_count(&server.config) - baseline;
+        assert!(
+            retained < workers,
+            "{retained} bulk snapshots for {workers} workers"
+        );
+        let uri = url_from_path_buf(ws.root.join("BUILD.bazel")).unwrap();
+        server.handle_request(
+            Request::new(
+                33.into(),
+                "textDocument/hover".into(),
+                json!({"textDocument": {"uri": uri}, "position": {"line": 0, "character": 0}}),
+            ),
+            false,
+        );
+        assert_eq!(
+            Arc::strong_count(&server.config) - baseline,
+            retained + 1,
+            "hover should get an active slot even with many bulk requests waiting"
+        );
+        drop(release);
+
+        let handle = thread::spawn(move || server.run().unwrap());
+        let deadline = Instant::now() + TIMEOUT;
+        let mut responses = std::collections::HashSet::new();
+        while responses.len() < 33 {
+            if let Message::Response(response) =
+                client.conn.receiver.recv_deadline(deadline).unwrap()
+            {
+                assert!(response.response_result.is_ok(), "{response:?}");
+                assert!(responses.insert(response.id));
+            }
+        }
+        stop(client, handle);
+    }
+
+    #[test]
+    fn request_burst_bounds_pending_work_and_answers_every_id() {
+        let ws = TempWorkspace::new("cpu_backpressure");
+        let (client, mut server) = make_server(&ws, false);
+        // Keep responses in the worker channel, simulating a busy owner.
+        for id in 1..=256 {
+            server.handle_request(
+                Request::new(id.into(), "workspace/symbol".into(), json!({"query":"x"})),
+                false,
+            );
+        }
+        assert!(
+            server.pending.len() <= 72,
+            "{} pending",
+            server.pending.len()
+        );
+        let handle = thread::spawn(move || server.run().unwrap());
+        let deadline = Instant::now() + TIMEOUT;
+        let mut responses = std::collections::HashSet::new();
+        let mut rejected = 0;
+        while responses.len() < 256 {
+            if let Message::Response(response) =
+                client.conn.receiver.recv_deadline(deadline).unwrap()
+            {
+                if let Err(error) = response.response_result {
+                    assert_eq!(error.code, lsp_server::ErrorCode::RequestFailed as i32);
+                    rejected += 1;
+                }
+                assert!(responses.insert(response.id));
+            }
+        }
+        assert!(rejected > 0);
+        stop(client, handle);
+    }
+
+    #[test]
     fn idle_refresh_runs_after_a_save_during_cooldown() {
         let ws = TempWorkspace::new("trailing_refresh");
         let (client, mut server) = make_server(&ws, false);
@@ -1734,36 +1977,75 @@ mod lifecycle {
 
     #[test]
     fn shutdown_with_queued_requests_ignores_late_results() {
-        use crate::event_loop::Task;
-
         let ws = TempWorkspace::new("queued_shutdown");
-        let (client, server) = make_server(&ws, false);
-        let (began, started) = crossbeam_channel::bounded(4);
-        let (release, blocked) = crossbeam_channel::bounded::<()>(0);
-        // Keep all four background workers busy while a formatting request queues.
-        for _ in 0..4 {
-            let began = began.clone();
-            let blocked = blocked.clone();
-            server.bg_task_pool.spawn(move || {
-                began.send(()).unwrap();
-                let _ = blocked.recv();
-                Task::AnalysisRequested(Vec::new())
-            });
-        }
-        for _ in 0..4 {
-            started.recv_timeout(TIMEOUT).unwrap();
+        let (client, mut server) = make_server(&ws, false);
+        let (_, release) = server.task_pool_handle.park_workers();
+        for id in 2..=32 {
+            server.handle_request(
+                Request::new(id.into(), "workspace/symbol".into(), json!({"query":"x"})),
+                false,
+            );
         }
         let handle = thread::spawn(move || server.run().unwrap());
-        let uri = url_from_path_buf(ws.write("defs.bzl", "")).unwrap();
-        client.open(&uri, "a = 1\n");
-        client.format(&uri);
         stop(client, handle);
         drop(release);
-        drop(began);
-        assert!(matches!(
-            started.recv_timeout(TIMEOUT),
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
-        ));
+    }
+
+    #[test]
+    fn cancelling_a_queued_request_frees_capacity_and_allows_id_reuse() {
+        let ws = TempWorkspace::new("queued_cancel");
+        let (client, mut server) = make_server(&ws, false);
+        let (_, release) = server.task_pool_handle.park_workers();
+        let symbol =
+            |id: i32| Request::new(id.into(), "workspace/symbol".into(), json!({"query":"x"}));
+        // Fill all bulk slots. The last accepted request is still in the queue.
+        for id in 1..=128 {
+            server.handle_request(symbol(id), false);
+            if !server.pending.contains_key(&id.into()) {
+                break;
+            }
+        }
+        let last = i32::try_from(server.pending.len()).unwrap();
+        assert!(last < 128);
+        let handle = thread::spawn(move || server.run().unwrap());
+        client.notify("$/cancelRequest", json!({"id":last}));
+        assert_eq!(
+            client.request_error(last),
+            lsp_server::ErrorCode::RequestCanceled as i32
+        );
+        client
+            .conn
+            .sender
+            .send(Message::Request(symbol(last)))
+            .unwrap();
+
+        // The owner handles unknown methods immediately. If the replacement
+        // were rejected for overload its error would precede this response.
+        client
+            .conn
+            .sender
+            .send(Message::Request(Request::new(
+                0.into(),
+                "test/barrier".into(),
+                json!({}),
+            )))
+            .unwrap();
+        let Message::Response(response) = client.conn.receiver.recv_timeout(TIMEOUT).unwrap()
+        else {
+            panic!("expected response to barrier");
+        };
+        assert_eq!(response.id, RequestId::from(0));
+        drop(release);
+        let mut responses = std::collections::HashSet::new();
+        let deadline = Instant::now() + TIMEOUT;
+        while responses.len() < last as usize {
+            if let Message::Response(r) = client.conn.receiver.recv_deadline(deadline).unwrap() {
+                assert!(r.response_result.is_ok(), "{r:?}");
+                assert!(responses.insert(r.id));
+            }
+        }
+        assert!(responses.contains(&RequestId::from(last)));
+        stop(client, handle);
     }
 
     fn stop(mut client: TestClient, handle: thread::JoinHandle<()>) {
@@ -1788,7 +2070,10 @@ mod lifecycle {
         fn edit(&self, uri: &lsp_types::Uri, text: &str, version: i32) {
             self.notify("textDocument/didChange", json!({"textDocument": {"uri":uri,"version":version},"contentChanges":[{"text":text}]}));
         }
-        fn diagnostics(&self, uri: &lsp_types::Uri) -> lsp_types::PublishDiagnosticsParams {
+        pub(super) fn diagnostics(
+            &self,
+            uri: &lsp_types::Uri,
+        ) -> lsp_types::PublishDiagnosticsParams {
             let deadline = Instant::now() + TIMEOUT;
             loop {
                 if let Message::Notification(n) =
@@ -1804,25 +2089,30 @@ mod lifecycle {
             }
         }
         fn format(&self, uri: &lsp_types::Uri) {
-            self
-            .conn
-            .sender
-            .send(Message::Request(Request::new(
-                0.into(),
+            self.format_with_id(uri, 0);
+        }
+
+        fn format_with_id(&self, uri: &lsp_types::Uri, id: i32) {
+            self.conn.sender.send(Message::Request(Request::new(
+                id.into(),
                 "textDocument/formatting".into(),
                 json!({"textDocument":{"uri":uri},"options":{"tabSize":4, "insertSpaces":true}}),
-            )))
-            .unwrap();
+            ))).unwrap();
         }
-        fn request_error(&self, id: i32) -> i32 {
+
+        fn response(&self, id: i32) -> lsp_server::Response {
             let deadline = Instant::now() + TIMEOUT;
             loop {
                 if let Message::Response(r) = self.conn.receiver.recv_deadline(deadline).unwrap()
                     && r.id == RequestId::from(id)
                 {
-                    return r.response_result.unwrap_err().code;
+                    return r;
                 }
             }
+        }
+
+        fn request_error(&self, id: i32) -> i32 {
+            self.response(id).response_result.unwrap_err().code
         }
     }
 
@@ -1946,10 +2236,13 @@ mod lifecycle {
         let path = ws.write("buildifier", r#"#!/bin/sh
 cd "${0%/*}" || exit 1
 text=$(cat)
-case "$text" in
-  *old_marker*)
+case "$1:$text" in
+  -type:*lint_only*) echo 'lint_only = 1' ;;
+  *old_marker*|*lint_only*)
+    echo "$$" > pid
     touch started
     while [ -e started ] && [ ! -e release ]; do sleep 0.01; done
+    if [ "$1" = "-type" ]; then echo 'old_marker = 1'; exit 0; fi
     echo '{"files":[{"warnings":[{"message":"stale","start":{"line":1,"column":1},"end":{"line":1,"column":2}}]}]}'
     ;;
   *) echo '{"files":[{"warnings":[]}]}' ;;
@@ -1965,6 +2258,38 @@ esac
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unrelated_edits_do_not_cancel_valid_formatting() {
+        let ws = TempWorkspace::new("unrelated_edit");
+        blocked_tool(&ws);
+        let (client, handle) = start(&ws, false);
+        let uri = url_from_path_buf(ws.write("defs.bzl", "")).unwrap();
+        let other = url_from_path_buf(ws.write("other.bzl", "")).unwrap();
+        client.open(&uri, "old_marker=1\n");
+        client.format(&uri);
+        wait_started(&ws);
+        client.open(&other, "other = 1\n");
+        // Diagnostics for the unrelated document prove the edit was handled.
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            match client.conn.receiver.recv_deadline(deadline).unwrap() {
+                Message::Response(r) => panic!("formatter terminated early: {r:?}"),
+                Message::Notification(n)
+                    if n.method == "textDocument/publishDiagnostics"
+                        && n.params["uri"] == json!(other) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        ws.write("release", "");
+        let edits = client.response(0).response_result.unwrap();
+        assert_eq!(edits[0]["newText"], "old_marker = 1\n");
+        stop(client, handle);
     }
 
     #[test]
@@ -1997,10 +2322,35 @@ esac
         wait_started(&ws);
         client.notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}));
         client.open(&uri, "fresh=2\n");
-        while client.diagnostics(&uri).version.is_some() {}
-        assert_eq!(client.diagnostics(&uri).version, Some(1));
-        ws.write("release", "");
-        assert_eq!(client.request_error(0), -32801);
+        // A cancelled tool may finish before or after either publication.
+        // Observe all three events without consuming the error while waiting
+        // for the diagnostics or unblocking the old formatter by hand.
+        let deadline = Instant::now() + TIMEOUT;
+        let mut closed = false;
+        let mut reopened = false;
+        let mut rejected = false;
+        while !reopened || !rejected {
+            match client.conn.receiver.recv_deadline(deadline).unwrap() {
+                Message::Response(r) if r.id == RequestId::from(0) => {
+                    assert_eq!(r.response_result.unwrap_err().code, -32801);
+                    rejected = true;
+                }
+                Message::Notification(n) if n.method == "textDocument/publishDiagnostics" => {
+                    let p: lsp_types::PublishDiagnosticsParams =
+                        serde_json::from_value(n.params).unwrap();
+                    if p.uri == uri {
+                        if closed {
+                            assert_eq!(p.version, Some(1));
+                            reopened = true;
+                        } else {
+                            closed = p.version.is_none();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_buildifier_reaped(&ws);
         stop(client, handle);
     }
 
@@ -2014,7 +2364,7 @@ esac
         client.open(&uri, "old_marker = 1\n");
         wait_started(&ws);
         client.edit(&uri, "fresh = 2\n", 2);
-        ws.write("release", "");
+        assert_buildifier_reaped(&ws);
         let mut result = client.diagnostics(&uri);
         // Version 1 is legitimate only if the result won the race with didChange.
         if result.version == Some(1) {
@@ -2022,6 +2372,114 @@ esac
         }
         assert_eq!(result.version, Some(2));
         assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        stop(client, handle);
+    }
+
+    #[cfg(unix)]
+    fn assert_buildifier_reaped(ws: &TempWorkspace) {
+        let pid = fs::read_to_string(ws.root.join("pid")).unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        while std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            if Instant::now() >= deadline {
+                // Release the fake even when run against a server without supervision.
+                ws.write("release", "");
+                panic!("Buildifier {} was still running", pid.trim());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_formatter_is_reaped_without_shutting_down() {
+        let ws = TempWorkspace::new("reap_formatter");
+        blocked_tool(&ws);
+        let (client, handle) = start(&ws, false);
+        let uri = url_from_path_buf(ws.write("defs.bzl", "")).unwrap();
+        client.open(&uri, "old_marker=1\n");
+        client.format(&uri);
+        wait_started(&ws);
+        client.notify("$/cancelRequest", json!({"id":0}));
+        assert_eq!(client.request_error(0), -32800);
+        assert_buildifier_reaped(&ws);
+        stop(client, handle);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocked_formatter_bounds_the_queue_and_rejects_excess_requests() {
+        let ws = TempWorkspace::new("formatter_queue");
+        blocked_tool(&ws);
+        let (client, handle) = start(&ws, false);
+        let uri = url_from_path_buf(ws.write("defs.bzl", "")).unwrap();
+        client.open(&uri, "old_marker=1\n");
+        client.format(&uri);
+        wait_started(&ws);
+        for id in 2..=6 {
+            client.format_with_id(&uri, id);
+        }
+        assert_eq!(
+            client.request_error(6),
+            lsp_server::ErrorCode::RequestFailed as i32
+        );
+        stop(client, handle);
+        assert_buildifier_reaped(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn formatting_succeeds_while_lint_is_blocked() {
+        let ws = TempWorkspace::new("lint_and_format");
+        blocked_tool(&ws);
+        let (client, handle) = start(&ws, true);
+        let uri = url_from_path_buf(ws.write("defs.bzl", "")).unwrap();
+        client.open(&uri, "lint_only=1\n");
+        wait_started(&ws);
+        client.format(&uri);
+        let edits = client.response(0).response_result.unwrap();
+        assert_eq!(edits[0]["newText"], "lint_only = 1\n");
+        assert_eq!(edits[0]["range"]["end"], json!({"line":1, "character":0}));
+        stop(client, handle);
+        assert_buildifier_reaped(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_reaps_blocked_linter() {
+        let ws = TempWorkspace::new("reap_linter");
+        blocked_tool(&ws);
+        let (client, handle) = start(&ws, true);
+        let uri = url_from_path_buf(ws.write("defs.bzl", "")).unwrap();
+        client.open(&uri, "old_marker=1\n");
+        wait_started(&ws);
+        stop(client, handle);
+        assert_buildifier_reaped(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oversized_formatter_output_is_never_an_edit() {
+        use std::os::unix::fs::PermissionsExt;
+        let ws = TempWorkspace::new("formatter_output");
+        let path = ws.write(
+            "buildifier",
+            "#!/bin/sh\ncat >/dev/null\ndd if=/dev/zero bs=1048576 count=9\n",
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        let (client, handle) = start(&ws, false);
+        let uri = url_from_path_buf(ws.write("defs.bzl", "")).unwrap();
+        client.open(&uri, "x=1\n");
+        client.format(&uri);
+        assert_eq!(
+            client.request_error(0),
+            lsp_server::ErrorCode::RequestFailed as i32
+        );
         stop(client, handle);
     }
 }

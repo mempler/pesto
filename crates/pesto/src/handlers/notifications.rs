@@ -26,18 +26,15 @@ pub(crate) fn did_open_text_document(
         return Ok(());
     }
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
-    let is_module = is_module_bazel_path(&path);
-    let text = params.text_document.text.clone();
+    if is_module_bazel_path(&path) {
+        let names = extract_module_names_from_text(&params.text_document.text);
+        server.registry.request(names, false);
+    }
     server.document_manager.write().open(
-        path.clone(),
+        path,
         params.text_document.version,
         params.text_document.text,
     );
-    if is_module {
-        let file_id = server.document_manager.read().lookup_by_path_buf(&path);
-        let names = extract_module_names_from_text(&text);
-        server.prefetch_bcr_metadata(names, file_id.into_iter().collect(), false);
-    }
     Ok(())
 }
 
@@ -89,53 +86,61 @@ pub(crate) fn did_save_text_document(
         return Ok(());
     }
     let path = convert::path_buf_from_url(&params.text_document.uri)?;
-    if server
+    let tracked = server
         .document_manager
         .read()
         .lookup_by_path_buf(&path)
-        .is_some()
-    {
-        match path.file_name().and_then(|file_name| file_name.to_str()) {
-            Some(
-                "MODULE.bazel" | "REPO.bazel" | "VENDOR.bazel" | "WORKSPACE" | "WORKSPACE.bazel"
-                | "WORKSPACE.bzlmod",
-            ) => {}
-            Some(file_name) if file_name.ends_with(".MODULE.bazel") => {}
-            Some(file_name) if pesto_bazel::is_build_file_name(file_name) => {
-                server.refresh_all_workspace_targets();
-                return Ok(());
-            }
-            Some(file_name)
-                if file_name == ".bazelversion"
-                    || pesto_bazel::is_bazeliskrc_file_name(file_name) =>
-            {
-                server.refresh_flag_catalog();
-                return Ok(());
-            }
-            _ => return Ok(()),
-        }
-        server.bazel_client.clear_repo_mappings();
-        server.loader.clear_repo_map_cache();
-        server.analysis.invalidate_type_inference();
-        server.fetched_repos.clear();
-        let open_ids = server.document_manager.read().open_file_ids();
-        server.force_analysis_for_files.extend(open_ids);
-        server.spawn_repo_mapping_prefetch();
-        if server.has_bazel_init_err {
-            server.retry_bazel_init();
-        }
-        if is_module_bazel_path(&path) {
-            let dm = server.document_manager.read();
-            if let Some(file_id) = dm.lookup_by_path_buf(&path) {
-                let names = dm
-                    .get(file_id)
-                    .map_or_default(|doc| extract_module_names_from_text(&doc.contents));
-                drop(dm);
-                server.prefetch_bcr_metadata(names, vec![file_id], true);
-            }
-        }
+        .is_some();
+    if tracked {
+        configuration_saved(server, &path);
     }
     Ok(())
+}
+
+// The editor may report one write both as a save and as a filesystem event.
+fn configuration_saved(server: &mut Server, path: &std::path::PathBuf) {
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some(name) if pesto_bazel::is_build_file_name(name) => {
+            server.refresh_all_workspace_targets();
+            return;
+        }
+        Some(name) if name == ".bazelversion" || pesto_bazel::is_bazeliskrc_file_name(name) => {
+            if server.bazel_ready {
+                server.refresh_flag_catalog();
+            } else {
+                server.retry_bazel_init();
+            }
+            return;
+        }
+        Some(
+            "MODULE.bazel" | "MODULE.bazel.lock" | "REPO.bazel" | "VENDOR.bazel" | "WORKSPACE"
+            | "WORKSPACE.bazel" | "WORKSPACE.bzlmod" | ".bazelrc",
+        ) => {}
+        _ if is_module_bazel_path(path) => {}
+        _ => return,
+    }
+    server.bazel_client.clear_repo_mappings();
+    server.loader.clear_repo_map_cache();
+    server.analysis.invalidate_type_inference();
+    server.fetched_repos.clear();
+    server.pending_repos.clear();
+    server.pending_files.clear();
+    let open_ids = server.document_manager.read().open_file_ids();
+    server.force_analysis_for_files.extend(open_ids);
+    if server.bazel_ready {
+        server.spawn_repo_mapping_prefetch();
+        server.refresh_all_workspace_targets();
+    } else {
+        server.retry_bazel_init();
+    }
+    let dm = server.document_manager.read();
+    let file_id = dm.lookup_by_path_buf(path);
+    let names = file_id
+        .filter(|_| is_module_bazel_path(path))
+        .and_then(|id| dm.get(id))
+        .map_or_default(|doc| extract_module_names_from_text(&doc.contents));
+    drop(dm);
+    server.registry.request(names, true);
 }
 
 #[expect(clippy::unnecessary_wraps)]
@@ -162,71 +167,7 @@ pub(crate) fn did_change_watched_files(
             _ => continue,
         }
 
-        match path.file_name().and_then(|file_name| file_name.to_str()) {
-            Some(
-                "MODULE.bazel" | "REPO.bazel" | "VENDOR.bazel" | "WORKSPACE" | "WORKSPACE.bazel"
-                | "WORKSPACE.bzlmod",
-            ) => {
-                server.bazel_client.clear_repo_mappings();
-                server.loader.clear_repo_map_cache();
-                server.analysis.invalidate_type_inference();
-                server.fetched_repos.clear();
-                let open_ids = server.document_manager.read().open_file_ids();
-                server.force_analysis_for_files.extend(open_ids);
-                server.spawn_repo_mapping_prefetch();
-                if server.has_bazel_init_err {
-                    server.retry_bazel_init();
-                }
-                if is_module_bazel_path(&path) {
-                    let dm = server.document_manager.read();
-                    let file_id = dm.lookup_by_path_buf(&path);
-                    let names = file_id
-                        .and_then(|id| dm.get(id))
-                        .map_or_default(|doc| extract_module_names_from_text(&doc.contents));
-                    drop(dm);
-                    server.prefetch_bcr_metadata(names, file_id.into_iter().collect(), true);
-                }
-            }
-            Some("MODULE.bazel.lock") => {
-                server.bazel_client.clear_repo_mappings();
-                server.loader.clear_repo_map_cache();
-                server.analysis.invalidate_type_inference();
-                server.fetched_repos.clear();
-                let open_ids = server.document_manager.read().open_file_ids();
-                server.force_analysis_for_files.extend(open_ids);
-                server.spawn_repo_mapping_prefetch();
-                server.prefetch_bcr_metadata(Vec::new(), Vec::new(), true);
-            }
-            Some(file_name) if file_name.ends_with(".MODULE.bazel") => {
-                server.bazel_client.clear_repo_mappings();
-                server.loader.clear_repo_map_cache();
-                server.analysis.invalidate_type_inference();
-                server.fetched_repos.clear();
-                let open_ids = server.document_manager.read().open_file_ids();
-                server.force_analysis_for_files.extend(open_ids);
-                server.spawn_repo_mapping_prefetch();
-                if server.has_bazel_init_err {
-                    server.retry_bazel_init();
-                }
-                let dm = server.document_manager.read();
-                let file_id = dm.lookup_by_path_buf(&path);
-                let names = file_id
-                    .and_then(|id| dm.get(id))
-                    .map_or_default(|doc| extract_module_names_from_text(&doc.contents));
-                drop(dm);
-                server.prefetch_bcr_metadata(names, file_id.into_iter().collect(), true);
-            }
-            Some(file_name) if pesto_bazel::is_build_file_name(file_name) => {
-                server.refresh_all_workspace_targets();
-            }
-            Some(file_name)
-                if file_name == ".bazelversion"
-                    || pesto_bazel::is_bazeliskrc_file_name(file_name) =>
-            {
-                server.refresh_flag_catalog();
-            }
-            _ => {}
-        }
+        configuration_saved(server, &path);
     }
     Ok(())
 }

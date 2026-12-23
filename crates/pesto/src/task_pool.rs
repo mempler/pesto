@@ -60,4 +60,27 @@ impl<T> TaskPoolHandle<T> {
     {
         self.pool.spawn(f);
     }
+
+    /// Keep all workers parked until the test drops the sender. These jobs
+    /// bypass admission and must not emit spurious completion events.
+    #[cfg(test)]
+    pub(crate) fn park_workers(&self) -> (usize, Sender<()>) {
+        let workers = self.pool.inner.current_num_threads();
+        let (began, started) = crossbeam_channel::bounded(workers);
+        let (release, blocked) = crossbeam_channel::bounded(0);
+        for _ in 0..workers {
+            let began = began.clone();
+            let blocked = blocked.clone();
+            self.pool.inner.spawn(move || {
+                let _ = began.send(());
+                let _ = blocked.recv();
+            });
+        }
+        for _ in 0..workers {
+            started
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        }
+        (workers, release)
+    }
 }

@@ -9,6 +9,7 @@ pub(crate) struct ServerConfig {
     pub(crate) args: ServerCommand,
     pub(crate) caps: ClientCapabilities,
     pub(crate) supports_virtual_builtins: bool,
+    pub(crate) root: Option<PathBuf>,
     pub(crate) bcr_cache_dir: Option<PathBuf>,
 }
 
